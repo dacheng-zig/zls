@@ -1,13 +1,13 @@
 .{
     .name = .zls,
-    .version = "0.1.0",
-    .fingerprint = 0xa66330b94907e69b,
+    .version = "0.1.0-zig0.17",
+    .fingerprint = 0xa66330b94907e69b, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
-        "README.md",
+        "LICENSE",
     },
 }

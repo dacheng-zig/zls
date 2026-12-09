@@ -13,7 +13,7 @@ pub const BuildHost = @import("BuildHost.zig");
 pub const Features = @import("Features.zig");
 pub const Server = @import("Server.zig");
 
-pub const version = "0.1.0-zig0.17";
+pub const version = @import("build_options").version;
 
 test {
     @import("std").testing.refAllDecls(@This());

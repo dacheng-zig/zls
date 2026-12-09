@@ -461,5 +461,7 @@ fn runBench(gpa: std.mem.Allocator, io: Io, file_path: []const u8) !void {
 }
 
 test "main module compiles" {
-    try std.testing.expectEqualStrings("0.1.0-zig0.17", zls.version);
+    const parsed = try std.SemanticVersion.parse(zls.version);
+    try std.testing.expect(zls.version.len > 0);
+    _ = parsed;
 }

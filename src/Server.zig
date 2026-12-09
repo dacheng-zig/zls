@@ -4,6 +4,7 @@
 //! Decoupled from OS stdio so full LSP protocol sessions can run in-memory.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -777,7 +778,7 @@ fn handleInitialize(self: *Server, arena: Allocator, req_id: ?Transport.RequestI
         },
         .serverInfo = .{
             .name = "zls",
-            .version = "0.1.0-zig0.17",
+            .version = build_options.version,
         },
     });
 }
