@@ -244,6 +244,15 @@ pub const DiagnosticSeverity = enum(u8) {
     }
 };
 
+pub const DiagnosticTag = enum(u8) {
+    unnecessary = 1,
+    deprecated = 2,
+
+    pub fn jsonStringify(self: DiagnosticTag, jw: anytype) !void {
+        try jw.write(@backingInt(self));
+    }
+};
+
 pub const DiagnosticRelatedInformation = struct {
     location: Location,
     message: []const u8,
@@ -255,6 +264,7 @@ pub const Diagnostic = struct {
     code: ?[]const u8 = null,
     source: []const u8 = "zls",
     message: []const u8,
+    tags: ?[]const DiagnosticTag = null,
     relatedInformation: ?[]const DiagnosticRelatedInformation = null,
 };
 
@@ -388,9 +398,27 @@ pub const InlayHintKind = enum(u8) {
     }
 };
 
+pub const InlayHintLabelPart = struct {
+    value: []const u8,
+    tooltip: ?[]const u8 = null,
+    location: ?Location = null,
+};
+
+pub const InlayHintLabel = union(enum) {
+    string: []const u8,
+    parts: []const InlayHintLabelPart,
+
+    pub fn jsonStringify(self: InlayHintLabel, jw: anytype) !void {
+        switch (self) {
+            .string => |s| try jw.write(s),
+            .parts => |p| try jw.write(p),
+        }
+    }
+};
+
 pub const InlayHint = struct {
     position: Position,
-    label: []const u8,
+    label: InlayHintLabel,
     kind: ?InlayHintKind = null,
     paddingLeft: ?bool = null,
     paddingRight: ?bool = null,

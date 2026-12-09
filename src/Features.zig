@@ -25,6 +25,19 @@ pub const FeatureOptions = struct {
 // Diagnostics: AST Parse + Instant Zig 0.17 ZIR AstGen + BSP Compiler Errors
 // -----------------------------------------------------------------------------
 
+const unnecessary_diag_tags = [_]Transport.DiagnosticTag{.unnecessary};
+
+fn zirDiagnosticTags(msg: []const u8) ?[]const Transport.DiagnosticTag {
+    if (std.mem.indexOf(u8, msg, "unused local ") != null or
+        std.mem.indexOf(u8, msg, "unused function parameter") != null or
+        std.mem.indexOf(u8, msg, "unused capture") != null or
+        std.mem.indexOf(u8, msg, "pointless discard") != null)
+    {
+        return &unnecessary_diag_tags;
+    }
+    return null;
+}
+
 pub fn diagnostics(
     arena: Allocator,
     ws: *Workspace,
@@ -77,6 +90,7 @@ pub fn diagnostics(
                         .severity = .@"error",
                         .source = "zls.zir",
                         .message = try arena.dupe(u8, msg),
+                        .tags = zirDiagnosticTags(msg),
                     });
                 }
             }
@@ -178,10 +192,10 @@ pub fn hover(
             const tidx = try ws.ensureIndex(sym.doc_id);
             const decl = tidx.decls[@backingInt(sym.decl_index)];
 
-            const sig = try formatHoverSignature(arena, ttree, tidx, decl);
+            const sig = try formatHoverSignature(arena, ws, ttree, tidx, sym.doc_id, decl, sym.env_id);
             const doc_comment = try Workspace.extractDocComment(arena, ttree, ttree.firstToken(decl.node));
-            const resolved_ty = try ws.resolveDeclType(sym.doc_id, sym.decl_index, 0);
-            const ty_note = resolved_ty.formatBrief(arena);
+            const resolved_ty = try ws.resolveDeclTypeWithEnv(sym.doc_id, sym.decl_index, sym.env_id, 0);
+            const ty_note = if (resolved_ty.formatBrief(arena)) |raw| try formatCleanTypeDisplay(arena, raw) else null;
 
             var md: std.ArrayList(u8) = .empty;
             try md.appendSlice(arena, "```zig\n");
@@ -191,6 +205,25 @@ pub fn hover(
                 try md.appendSlice(arena, "\n\n*Resolved*: `");
                 try md.appendSlice(arena, note);
                 try md.appendSlice(arena, "`");
+            }
+            if (decl.kind != .function and decl.kind != .import_alias and decl.kind != .test_block and
+                resolved_ty != .unknown and resolved_ty != .function and
+                !(try isNamespaceOnlyContainer(ws, resolved_ty)))
+            {
+                if (try ws.computeTypeLayout(sym.doc_id, resolved_ty)) |layout| {
+                    const approx = if (!layout.is_exact) " (auto estimate)" else "";
+                    if (layout.padding > 0) {
+                        try md.appendSlice(arena, try arena.print(
+                            "\n\n*Layout*: `size = {d}, align = {d}, padding = {d}`{s}",
+                            .{ layout.size, layout.alignment, layout.padding, approx },
+                        ));
+                    } else {
+                        try md.appendSlice(arena, try arena.print(
+                            "\n\n*Layout*: `size = {d}, align = {d}`{s}",
+                            .{ layout.size, layout.alignment, approx },
+                        ));
+                    }
+                }
             }
             if (try ws.evalDeclComptimeValue(sym.doc_id, sym.decl_index)) |cval| {
                 const val_str: ?[]const u8 = switch (cval) {
@@ -222,13 +255,16 @@ pub fn hover(
 
 fn formatHoverSignature(
     arena: Allocator,
+    ws: *Workspace,
     tree: *const Ast,
     index: *const Workspace.DocumentIndex,
+    doc_id: Workspace.DocId,
     decl: Workspace.Decl,
+    env_id: Workspace.TypeEnvId,
 ) ![]const u8 {
     switch (decl.kind) {
         .type_struct, .type_enum, .type_union => {
-            const bs = decl.body_scope.unwrap() orelse return try formatDeclSignature(arena, tree, decl);
+            const bs = decl.body_scope.unwrap() orelse return try formatDeclSignatureWithEnv(arena, ws, tree, index, doc_id, decl, env_id);
             const s = index.scopes[@backingInt(bs)];
             const members = index.decls[s.decls_start..][0..s.decls_len];
 
@@ -244,7 +280,7 @@ fn formatHoverSignature(
             for (members) |m| {
                 if (m.kind == .container_field or m.kind == .enum_field) total_fields += 1;
             }
-            if (total_fields == 0) return try formatDeclSignature(arena, tree, decl);
+            if (total_fields == 0) return try formatDeclSignatureWithEnv(arena, ws, tree, index, doc_id, decl, env_id);
 
             var out: std.ArrayList(u8) = .empty;
             try out.appendSlice(arena, try arena.print("{s}const {s} = {s} {{\n", .{
@@ -256,7 +292,11 @@ fn formatHoverSignature(
             for (members) |m| {
                 if (m.kind != .container_field and m.kind != .enum_field) continue;
                 if (preview_count >= max_preview) break;
-                const line = std.mem.trim(u8, tree.getNodeSource(m.node), " \t\r\n,");
+                const raw_field = if (env_id != .none)
+                    try expandNodeSourceWithEnv(arena, ws, tree, index, doc_id, m, env_id, m.node)
+                else
+                    tree.getNodeSource(m.node);
+                const line = std.mem.trim(u8, raw_field, " \t\r\n,");
                 const one_line = if (std.mem.indexOfScalar(u8, line, '\n')) |nl|
                     std.mem.trimEnd(u8, line[0..nl], " \t")
                 else
@@ -270,8 +310,197 @@ fn formatHoverSignature(
             try out.appendSlice(arena, "}");
             return out.items;
         },
+        else => return try formatDeclSignatureWithEnv(arena, ws, tree, index, doc_id, decl, env_id),
+    }
+}
+
+fn formatDeclSignatureWithEnv(
+    arena: Allocator,
+    ws: *Workspace,
+    tree: *const Ast,
+    index: *const Workspace.DocumentIndex,
+    doc_id: Workspace.DocId,
+    decl: Workspace.Decl,
+    env_id: Workspace.TypeEnvId,
+) ![]const u8 {
+    if (env_id == .none) return try formatDeclSignature(arena, tree, decl);
+    switch (decl.kind) {
+        .function => {
+            const proto_node = if (tree.nodeTag(decl.node) == .fn_decl)
+                tree.nodeData(decl.node).node_and_node[0]
+            else
+                decl.node;
+            const expanded = try expandNodeSourceWithEnv(arena, ws, tree, index, doc_id, decl, env_id, proto_node);
+            return std.mem.trim(u8, expanded, " \t\r\n");
+        },
+        .parameter => {
+            if (decl.type_node.unwrap()) |tn| {
+                const expanded_ty = try expandNodeSourceWithEnv(arena, ws, tree, index, doc_id, decl, env_id, tn);
+                return try arena.print("{s}: {s}", .{ decl.name, std.mem.trim(u8, expanded_ty, " \t\r\n") });
+            }
+            return try arena.print("{s}: anytype", .{decl.name});
+        },
+        .container_field, .constant, .variable => {
+            const expanded = try expandNodeSourceWithEnv(arena, ws, tree, index, doc_id, decl, env_id, decl.node);
+            const raw = std.mem.trim(u8, expanded, " \t\r\n");
+            if (std.mem.indexOfScalar(u8, raw, '\n')) |nl| {
+                return try arena.print("{s} ...", .{std.mem.trimEnd(u8, raw[0..nl], " \t")});
+            }
+            return raw;
+        },
         else => return try formatDeclSignature(arena, tree, decl),
     }
+}
+
+/// Substitutes bound generic `TypeEnv` type parameters (and local container type aliases referencing
+/// them) inside an AST node's source text while preserving exact formatting and never renaming the
+/// declaration itself, parameter/field names before `:`, or member identifiers after `.`.
+fn expandNodeSourceWithEnv(
+    arena: Allocator,
+    ws: *Workspace,
+    tree: *const Ast,
+    index: *const Workspace.DocumentIndex,
+    doc_id: Workspace.DocId,
+    decl: Workspace.Decl,
+    env_id: Workspace.TypeEnvId,
+    node: Ast.Node.Index,
+) ![]const u8 {
+    if (env_id == .none) return try arena.dupe(u8, tree.getNodeSource(node));
+    const first_tok = tree.firstToken(node);
+    const last_tok = tree.lastToken(node);
+    if (first_tok > last_tok or last_tok >= tree.tokens.len) {
+        return try arena.dupe(u8, tree.getNodeSource(node));
+    }
+
+    const start_byte = tree.tokenStart(first_tok);
+    const end_byte = tree.tokenStart(last_tok) + @as(u32, @intCast(tree.tokenSlice(last_tok).len));
+    if (end_byte <= start_byte or end_byte > tree.source.len) {
+        return try arena.dupe(u8, tree.getNodeSource(node));
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    var cursor: u32 = start_byte;
+    var changed = false;
+
+    var t: Ast.TokenIndex = first_tok;
+    while (t <= last_tok) : (t += 1) {
+        if (tree.tokenTag(t) != .identifier) continue;
+        if (t == decl.name_token) continue;
+        if (t > first_tok and tree.tokenTag(t - 1) == .period) continue;
+        if (t + 1 <= last_tok and tree.tokenTag(t + 1) == .colon) continue;
+
+        const tok_name = tree.tokenSlice(t);
+        const replacement = try lookupHoverTypeSubstitution(arena, ws, tree, index, doc_id, decl, env_id, tok_name) orelse continue;
+        if (std.mem.eql(u8, replacement, tok_name)) continue;
+
+        const tok_start = tree.tokenStart(t);
+        const tok_end = tok_start + @as(u32, @intCast(tok_name.len));
+        if (tok_start < cursor or tok_end > end_byte) continue;
+
+        try out.appendSlice(arena, tree.source[cursor..tok_start]);
+        try out.appendSlice(arena, replacement);
+        cursor = tok_end;
+        changed = true;
+    }
+
+    if (!changed) return try arena.dupe(u8, tree.source[start_byte..end_byte]);
+    if (cursor < end_byte) try out.appendSlice(arena, tree.source[cursor..end_byte]);
+    return out.items;
+}
+
+fn lookupHoverTypeSubstitution(
+    arena: Allocator,
+    ws: *Workspace,
+    tree: *const Ast,
+    index: *const Workspace.DocumentIndex,
+    doc_id: Workspace.DocId,
+    decl: Workspace.Decl,
+    env_id: Workspace.TypeEnvId,
+    tok_name: []const u8,
+) !?[]const u8 {
+    // 1. Direct `TypeEnv` generic parameter binding (e.g. `RowT` -> `User`, `StateField` -> `*AppState`).
+    if (ws.lookupTypeEnvBinding(env_id, tok_name)) |bound_ty| {
+        if (try formatConcreteDisplayType(arena, bound_ty)) |disp| return disp;
+    }
+    // 2. Local container type alias referencing bound params (e.g. `const Row = Schema;`, `const Elem = T;`),
+    //    skipping `Self` to keep `self: Self` idiomatic.
+    if ((decl.kind == .function or decl.kind == .container_field) and !std.mem.eql(u8, tok_name, "Self")) {
+        if (Workspace.lookupInScopeChain(index, decl.scope, tok_name)) |alias_idx| {
+            const alias_decl = index.decls[@backingInt(alias_idx)];
+            if (alias_decl.kind == .constant and alias_decl.body_scope == .none) {
+                const is_type_alias = if (alias_decl.type_node.unwrap()) |tn|
+                    tree.nodeTag(tn) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(tn)), "type")
+                else
+                    true;
+                if (is_type_alias) {
+                    const alias_ty = try ws.resolveDeclTypeWithEnv(doc_id, alias_idx, env_id, 0);
+                    if (try formatConcreteDisplayType(arena, alias_ty)) |disp| {
+                        if (!std.mem.eql(u8, disp, tok_name)) return disp;
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn formatConcreteDisplayType(arena: Allocator, ty: Workspace.ResolvedType) !?[]const u8 {
+    const raw = ty.formatBrief(arena) orelse return null;
+    if (std.mem.eql(u8, raw, "type") or std.mem.eql(u8, raw, "container")) return null;
+    return try formatCleanTypeDisplay(arena, raw);
+}
+
+/// Strips directory prefixes and `.zig` suffixes from file-as-struct type names
+/// (e.g. `mem/Allocator.zig` -> `Allocator`, `*const Io.zig` -> `*const Io`).
+fn formatCleanTypeDisplay(arena: Allocator, raw: []const u8) ![]const u8 {
+    if (!std.mem.endsWith(u8, raw, ".zig")) return raw;
+    // Preserve leading type prefix (`!`, `?`, `*`, `[]`, `const `, etc.) before the path token.
+    var prefix_end: usize = 0;
+    while (prefix_end < raw.len) {
+        if (std.mem.startsWith(u8, raw[prefix_end..], "const ")) {
+            prefix_end += "const ".len;
+        } else if (std.mem.startsWith(u8, raw[prefix_end..], "volatile ")) {
+            prefix_end += "volatile ".len;
+        } else if (std.mem.startsWith(u8, raw[prefix_end..], "allowzero ")) {
+            prefix_end += "allowzero ".len;
+        } else if (raw[prefix_end] == '*' or raw[prefix_end] == '?' or raw[prefix_end] == '!' or
+            raw[prefix_end] == '[' or raw[prefix_end] == ']' or raw[prefix_end] == ' ')
+        {
+            prefix_end += 1;
+        } else {
+            break;
+        }
+    }
+    const base_with_ext = raw[prefix_end..];
+    if (!std.mem.endsWith(u8, base_with_ext, ".zig")) return raw;
+    const without_ext = base_with_ext[0 .. base_with_ext.len - ".zig".len];
+    const stem = if (std.mem.lastIndexOfAny(u8, without_ext, "/\\")) |sep|
+        without_ext[sep + 1 ..]
+    else
+        without_ext;
+    if (stem.len == 0) return raw;
+    if (prefix_end == 0) return stem;
+    return try arena.print("{s}{s}", .{ raw[0..prefix_end], stem });
+}
+
+fn isNamespaceOnlyContainer(ws: *Workspace, ty: Workspace.ResolvedType) !bool {
+    const ct = switch (ty) {
+        .container => |c| c,
+        else => return false,
+    };
+    const tidx = try ws.ensureIndex(ct.doc_id);
+    const tscope = tidx.scopes[@backingInt(ct.scope)];
+    if (tscope.kind != .container_struct and tscope.kind != .file_root) return false;
+    var field_count: usize = 0;
+    var other_count: usize = 0;
+    for (tidx.decls[tscope.decls_start..][0..tscope.decls_len]) |d| {
+        if (d.kind == .container_field) {
+            field_count += 1;
+        } else if (d.kind != .test_block) {
+            other_count += 1;
+        }
+    }
+    return field_count == 0 and other_count > 0;
 }
 
 fn formatDeclSignature(arena: Allocator, tree: *const Ast, decl: Workspace.Decl) ![]const u8 {
@@ -492,23 +721,81 @@ pub fn completionWithOptions(
         }
     }
 
-    // Context 2: Member access (`p.`) + postfix completions OR contextual `.enum_tag` completion after `.`.
+    // Context 2: Error-set (`error.`), member access (`p.`) + postfix completions, OR contextual `.enum_tag` completion after `.`.
     if (ctx.dot_offset) |dot_off| {
         if (Workspace.findTokenAtOffset(tree, dot_off)) |dot_tok| {
+            // `#2499`/`#2624`/`#3292`: `error.<Name>` completion inside `switch (err)` or `return error.`.
+            if (dot_tok > 0 and tree.tokenTag(dot_tok - 1) == .keyword_error) {
+                if (try ws.resolveSwitchContext(doc_id, dot_off)) |sw| {
+                    if (sw.is_error_set and sw.error_set.names().len > 0) {
+                        for (sw.error_set.names()) |ename| {
+                            if (sw.in_case_pattern and sw.isTagCovered(ename)) continue;
+                            if (ctx.prefix.len > 0 and !matchesPrefixCI(ename, ctx.prefix)) continue;
+                            if (seen.contains(ename)) continue;
+                            try seen.put(arena, ename, {});
+                            try items.append(arena, .{
+                                .label = ename,
+                                .kind = .enum_member,
+                                .detail = "error",
+                                .sortText = try arena.print("0_{s}", .{ename}),
+                            });
+                        }
+                        return .{ .items = items.items };
+                    }
+                }
+                if (try ws.resolveErrorSetForReturn(doc_id, dot_off)) |eset| {
+                    for (eset.names()) |ename| {
+                        if (ctx.prefix.len > 0 and !matchesPrefixCI(ename, ctx.prefix)) continue;
+                        if (seen.contains(ename)) continue;
+                        try seen.put(arena, ename, {});
+                        try items.append(arena, .{
+                            .label = ename,
+                            .kind = .enum_member,
+                            .detail = "error",
+                            .sortText = try arena.print("0_{s}", .{ename}),
+                        });
+                    }
+                }
+                return .{ .items = items.items };
+            }
+
+            const recv_span = Workspace.findDotReceiverSpan(tree, dot_tok);
             const scope = Workspace.findScopeAt(index, dot_off);
             const maybe_target = try ws.resolveDotChainBeforeToken(doc_id, scope, dot_tok);
             if (maybe_target) |target| {
+                const tdoc = ws.getDoc(target.doc_id);
                 const ttree = try ws.ensureAst(target.doc_id);
                 const tidx = try ws.ensureIndex(target.doc_id);
                 const tscope = tidx.scopes[@backingInt(target.scope)];
                 const decls = tidx.decls[tscope.decls_start..][0..tscope.decls_len];
                 const lazy_docs = decls.len > 16;
+                const is_cross_file = target.doc_id != doc_id;
+                const is_zon = ttree.mode == .zon;
 
                 var dummy_cache: DeclClassCache = .empty;
                 const receiver = try classifyDotReceiver(arena, ws, doc_id, tree, index, dot_tok, &dummy_cache);
-                const is_value_recv = receiver == .value;
+                const is_value_recv = receiver == .value or is_zon;
 
                 for (decls, 0..) |decl, local_idx| {
+                    if (decl.kind == .test_block) continue;
+                    // Cross-file visibility: hide private non-field declarations from other files.
+                    if (is_cross_file and !decl.is_pub and decl.kind != .container_field and decl.kind != .enum_field) {
+                        continue;
+                    }
+                    // Value vs Type/Namespace member filtering:
+                    // - Value instances expose fields + instance methods (`self` receiver).
+                    // - Type/module namespaces hide instance struct fields (keep enum tags, fns, types, consts, module vars).
+                    if (is_value_recv) {
+                        switch (decl.kind) {
+                            .container_field => {},
+                            .function => {
+                                if (!isInstanceMethod(ttree, tidx, tdoc, target.scope, decl)) continue;
+                            },
+                            else => continue,
+                        }
+                    } else {
+                        if (decl.kind == .container_field) continue;
+                    }
                     if (ctx.prefix.len > 0 and !matchesPrefixCI(decl.name, ctx.prefix)) continue;
                     if (seen.contains(decl.name)) continue;
                     try seen.put(arena, decl.name, {});
@@ -547,26 +834,37 @@ pub fn completionWithOptions(
             // Append postfix completions (`expr.try`, `.orelse`, `.catch`, `.if`, `.while`, `.switch`, `.&`, `.*`, `.?`)
             // ranked `2_...` below real members (`0_...`), strictly gated on `enable_snippets` and a real receiver span!
             if (opts.enable_snippets) {
-                if (Workspace.findDotReceiverSpan(tree, dot_tok)) |recv_span| {
-                    try appendPostfixCompletions(arena, doc, recv_span, offset, ctx.prefix, &items);
+                if (recv_span) |rspan| {
+                    try appendPostfixCompletions(arena, doc, rspan, offset, ctx.prefix, &items);
                 }
             }
-            if (maybe_target != null or items.items.len > 0) {
+            // Never fall through to contextual enum tags or lexical scope when `.` follows a dot receiver!
+            if (maybe_target != null or recv_span != null or items.items.len > 0) {
                 return .{ .items = items.items };
             }
         }
 
-        // Contextual enum / tagged-union literal `.tag` completion (pruning already-covered `switch` cases!).
-        if (try ws.resolveExpectedEnumContainer(doc_id, dot_off)) |enum_target| {
+        // Contextual enum / tagged-union / `std.meta.FieldEnum` / `std.meta.DeclEnum` literal `.tag` completion
+        // (pruning already-covered `switch` cases!).
+        if (try ws.resolveExpectedEnumTarget(doc_id, dot_off)) |enum_target| {
             const maybe_sw = try ws.resolveSwitchContext(doc_id, dot_off);
             const ttree = try ws.ensureAst(enum_target.doc_id);
             const tidx = try ws.ensureIndex(enum_target.doc_id);
             const tscope = tidx.scopes[@backingInt(enum_target.scope)];
             const decls = tidx.decls[tscope.decls_start..][0..tscope.decls_len];
             const lazy_docs = decls.len > 16;
+            const is_cross_file = enum_target.doc_id != doc_id;
 
             for (decls, 0..) |decl, local_idx| {
-                if (decl.kind != .enum_field and decl.kind != .container_field) continue;
+                const include = switch (enum_target.kind) {
+                    .enum_or_union => decl.kind == .enum_field or decl.kind == .container_field,
+                    .field_enum => decl.kind == .container_field,
+                    .decl_enum => decl.kind != .container_field and
+                        decl.kind != .enum_field and
+                        decl.kind != .test_block and
+                        (!is_cross_file or decl.is_pub),
+                };
+                if (!include) continue;
                 if (maybe_sw) |sw| {
                     if (sw.in_case_pattern and sw.isTagCovered(decl.name)) continue;
                 }
@@ -673,6 +971,116 @@ pub fn completionWithOptions(
     }
 
     return .{ .items = items.items };
+}
+
+/// Returns true if `decl` is an instance method on container `tscope` (i.e. its first parameter
+/// accepts `Self` / `@This()` / the owning container type / `anytype` named `self` or `_`).
+fn isInstanceMethod(
+    ttree: *const Ast,
+    tidx: *const Workspace.DocumentIndex,
+    tdoc: *const Workspace.Document,
+    tscope: Workspace.ScopeIndex,
+    decl: Workspace.Decl,
+) bool {
+    if (decl.kind != .function) return false;
+    const proto_node = if (ttree.nodeTag(decl.node) == .fn_decl)
+        ttree.nodeData(decl.node).node_and_node[0]
+    else
+        decl.node;
+    var pbuf: [1]Ast.Node.Index = undefined;
+    const proto = ttree.fullFnProto(&pbuf, proto_node) orelse return false;
+    var it = proto.iterate(ttree);
+    const first_param = it.next() orelse return false;
+
+    const param_name: ?[]const u8 = if (first_param.name_token) |nt| ttree.tokenSlice(nt) else null;
+
+    // `anytype` receiver (e.g. `self: anytype`, `_: anytype` on generic mixins/scopes).
+    if (first_param.type_expr == null and first_param.anytype_ellipsis3 != null) {
+        if (param_name) |pn| {
+            return std.mem.eql(u8, pn, "self") or std.mem.eql(u8, pn, "_");
+        }
+        return false;
+    }
+
+    const raw_te = first_param.type_expr orelse return false;
+    // Unwrap single-item pointer (`*T`, `*const T`, `*align(N) T`, etc.) — slices/multi-ptrs are not receivers.
+    const te = if (ttree.fullPtrType(raw_te)) |pt|
+        (if (pt.size == .one) pt.ast.child_type else return false)
+    else
+        raw_te;
+
+    switch (ttree.nodeTag(te)) {
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+            return std.mem.eql(u8, ttree.tokenSlice(ttree.nodeMainToken(te)), "@This");
+        },
+        .identifier => {
+            const type_ident = ttree.tokenSlice(ttree.nodeMainToken(te));
+            // 1. Matches the container's owning declaration name (e.g. `UserRepository`, `Session`, `Response`).
+            if (ownerDeclNameForScope(tidx, tscope)) |owner_name| {
+                if (std.mem.eql(u8, type_ident, owner_name)) return true;
+            }
+            // 2. Matches a `const Self = @This();` (or any `@This()` alias) inside `tscope`.
+            if (Workspace.lookupMember(tidx, tscope, type_ident)) |alias_idx| {
+                const ad = tidx.decls[@backingInt(alias_idx)];
+                if (ad.kind == .constant) {
+                    if (ad.init_node.unwrap()) |init_n| {
+                        switch (ttree.nodeTag(init_n)) {
+                            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                                if (std.mem.eql(u8, ttree.tokenSlice(ttree.nodeMainToken(init_n)), "@This")) return true;
+                            },
+                            else => {},
+                        }
+                    }
+                }
+            }
+            // 3. File-as-struct (`tscope == .root`, e.g. `Allocator.zig`, `Io.zig`, `Workspace.zig`).
+            if (tscope == .root) {
+                const base = std.fs.path.basename(tdoc.path);
+                if (std.mem.endsWith(u8, base, ".zig")) {
+                    const stem = base[0 .. base.len - ".zig".len];
+                    if (std.mem.eql(u8, type_ident, stem)) return true;
+                }
+            }
+            // 4. Conventional `"Self"` or explicit `self: <non-primitive>` receiver alias.
+            if (std.mem.eql(u8, type_ident, "Self")) return true;
+            if (param_name) |pn| {
+                if (std.mem.eql(u8, pn, "self") and !std.zig.primitives.isPrimitive(type_ident)) {
+                    // Guard against static helper taking an unrelated type named `self` unless in file-root.
+                    if (tscope == .root) return true;
+                }
+            }
+            return false;
+        },
+        .call_one, .call_one_comma, .call, .call_comma => {
+            // Generic struct method taking `self: *Box(T)` where enclosing fn is `fn Box(...) type`.
+            var cbuf: [1]Ast.Node.Index = undefined;
+            const call = ttree.fullCall(&cbuf, te) orelse return false;
+            const ctok = ttree.lastToken(call.ast.fn_expr);
+            if (ttree.tokenTag(ctok) != .identifier) return false;
+            const cname = ttree.tokenSlice(ctok);
+            var cur: ?Workspace.ScopeIndex = tidx.scopes[@backingInt(tscope)].parent.unwrap();
+            while (cur) |sidx| {
+                if (tidx.scopes[@backingInt(sidx)].kind == .function) {
+                    if (ownerDeclNameForScope(tidx, sidx)) |fn_name| {
+                        if (std.mem.eql(u8, cname, fn_name)) return true;
+                    }
+                    break;
+                }
+                cur = tidx.scopes[@backingInt(sidx)].parent.unwrap();
+            }
+            return false;
+        },
+        else => return false,
+    }
+}
+
+fn ownerDeclNameForScope(index: *const Workspace.DocumentIndex, target_scope: Workspace.ScopeIndex) ?[]const u8 {
+    const parent = index.scopes[@backingInt(target_scope)].parent.unwrap() orelse return null;
+    const ps = index.scopes[@backingInt(parent)];
+    for (index.decls[ps.decls_start..][0..ps.decls_len]) |d| {
+        if (d.body_scope.unwrap() == target_scope) return d.name;
+    }
+    return null;
 }
 
 fn appendPostfixCompletions(
@@ -1100,6 +1508,9 @@ pub fn inlayHintWithOptions(
     const start_byte = doc.line_index.positionToByteOffset(doc.source, range.start);
     const end_byte = doc.line_index.positionToByteOffset(doc.source, range.end);
 
+    // `#2174`: collect `// zig fmt: off` .. `// zig fmt: on` line spans to suppress hints inside them.
+    const fmt_off_spans = try collectFmtOffLineSpans(arena, doc);
+
     var out: std.ArrayList(Transport.InlayHint) = .empty;
 
     // 1. Inferred local `const`/`var` types + capture types (`|v|`, `|item|`).
@@ -1125,15 +1536,34 @@ pub fn inlayHintWithOptions(
             const name_start = tree.tokenStart(decl.name_token);
             if (name_start < start_byte or name_start > end_byte) continue;
 
+            const name_range = doc.tokenRange(decl.name_token);
+            if (isLineInSpans(fmt_off_spans, name_range.end.line)) continue;
+
             const decl_idx: Workspace.DeclIndex = @fromBackingInt(@as(u32, @intCast(di_usize)));
             const resolved_ty = try ws.resolveDeclType(doc_id, decl_idx, 0);
             if (resolved_ty == .unknown or resolved_ty == .function) continue;
-            const ty_str = resolved_ty.formatBrief(arena) orelse continue;
+            const raw_ty_str = resolved_ty.formatBrief(arena) orelse continue;
+            const clean_ty_str = try formatCleanTypeDisplay(arena, raw_ty_str);
+            const ty_str = try truncateInlayLabel(arena, clean_ty_str, 48);
 
-            const name_range = doc.tokenRange(decl.name_token);
+            // LSP 3.17 clickable `InlayHintLabelPart.location` jumping straight to the type declaration
+            // using the already-resolved `resolved_ty` (zero duplicate type resolution!).
+            const type_loc = try resolveTypeLocationFromType(ws, resolved_ty);
+            const label: Transport.InlayHintLabel = if (type_loc) |loc| blk: {
+                const parts = try arena.alloc(Transport.InlayHintLabelPart, 2);
+                parts[0] = .{ .value = ": " };
+                parts[1] = .{
+                    .value = ty_str,
+                    .location = loc,
+                };
+                break :blk .{ .parts = parts };
+            } else .{
+                .string = try arena.print(": {s}", .{ty_str}),
+            };
+
             try out.append(arena, .{
                 .position = name_range.end,
-                .label = try arena.print(": {s}", .{ty_str}),
+                .label = label,
                 .kind = .type,
             });
         }
@@ -1176,9 +1606,12 @@ pub fn inlayHintWithOptions(
                 const arg_byte = tree.tokenStart(arg_tok);
                 if (arg_byte < start_byte or arg_byte > end_byte) continue;
 
+                const arg_pos = doc.line_index.byteOffsetToPosition(doc.source, arg_byte);
+                if (isLineInSpans(fmt_off_spans, arg_pos.line)) continue;
+
                 try out.append(arena, .{
-                    .position = doc.line_index.byteOffsetToPosition(doc.source, arg_byte),
-                    .label = try arena.print("{s}:", .{pname}),
+                    .position = arg_pos,
+                    .label = .{ .string = try arena.print("{s}:", .{pname}) },
                     .kind = .parameter,
                     .paddingRight = true,
                 });
@@ -1187,6 +1620,62 @@ pub fn inlayHintWithOptions(
     }
 
     return out.items;
+}
+
+const LineSpan = struct {
+    start_line: u32,
+    end_line: u32,
+};
+
+fn collectFmtOffLineSpans(arena: Allocator, doc: *const Workspace.Document) ![]const LineSpan {
+    const line_count = doc.line_index.lineCount();
+    var spans: std.ArrayList(LineSpan) = .empty;
+    var off_start: ?u32 = null;
+
+    for (0..line_count) |li_usize| {
+        const line: u32 = @intCast(li_usize);
+        const s = doc.line_index.line_starts[line];
+        const e: u32 = if (line + 1 < line_count)
+            doc.line_index.line_starts[line + 1]
+        else
+            @intCast(doc.source.len);
+        const trimmed = std.mem.trim(u8, doc.source[s..e], " \t\r\n");
+        if (std.mem.startsWith(u8, trimmed, "//")) {
+            const body = std.mem.trimStart(u8, trimmed[2..], " \t");
+            if (std.mem.startsWith(u8, body, "zig fmt: off")) {
+                if (off_start == null) off_start = line;
+            } else if (std.mem.startsWith(u8, body, "zig fmt: on")) {
+                if (off_start) |st| {
+                    try spans.append(arena, .{ .start_line = st, .end_line = line });
+                    off_start = null;
+                }
+            }
+        }
+    }
+    if (off_start) |st| {
+        try spans.append(arena, .{ .start_line = st, .end_line = line_count });
+    }
+    return spans.items;
+}
+
+fn isLineInSpans(spans: []const LineSpan, line: u32) bool {
+    for (spans) |sp| {
+        if (line >= sp.start_line and line <= sp.end_line) return true;
+    }
+    return false;
+}
+
+fn truncateInlayLabel(arena: Allocator, label: []const u8, max_bytes: usize) ![]const u8 {
+    if (label.len <= max_bytes) return label;
+    // Reserve 3 bytes for UTF-8 ellipsis `…` (`\xe2\x80\xa6`), backing off to a valid UTF-8 boundary.
+    var cut = if (max_bytes > 3) max_bytes - 3 else 0;
+    while (cut > 0 and (label[cut] & 0xC0) == 0x80) : (cut -= 1) {}
+    return try arena.print("{s}\xe2\x80\xa6", .{label[0..cut]});
+}
+
+fn resolveTypeLocationFromType(ws: *Workspace, ty: Workspace.ResolvedType) !?Transport.Location {
+    const target = (try ws.resolveTypeTarget(ty)) orelse return null;
+    return try cursorTargetToLocation(ws, target);
 }
 
 /// Suppresses redundant local variable type hints when the RHS already spells out
@@ -1335,21 +1824,38 @@ fn collectScopeSymbols(
     var out: std.ArrayList(Transport.DocumentSymbol) = .empty;
     for (decls) |decl| {
         const children: ?[]const Transport.DocumentSymbol = switch (decl.kind) {
-            .type_struct, .type_enum, .type_union, .type_opaque => if (decl.body_scope.unwrap()) |bs|
+            .type_struct, .type_enum, .type_union, .type_opaque, .container_field => if (decl.body_scope.unwrap()) |bs|
                 try collectScopeSymbols(arena, doc, index, bs)
             else
                 null,
             else => null,
         };
+        const sel_range = doc.tokenRange(decl.name_token);
+        const raw_range = doc.nodeRange(decl.node);
+        // Ensure `range` always encloses `selectionRange` (required by LSP, especially for `.zon` fields).
+        const range: Transport.Range = .{
+            .start = minPos(raw_range.start, sel_range.start),
+            .end = maxPos(raw_range.end, sel_range.end),
+        };
         try out.append(arena, .{
             .name = decl.name,
             .kind = declKindToSymbolKind(decl.kind),
-            .range = doc.nodeRange(decl.node),
-            .selectionRange = doc.tokenRange(decl.name_token),
+            .range = range,
+            .selectionRange = sel_range,
             .children = if (children) |ch| (if (ch.len > 0) ch else null) else null,
         });
     }
     return out.items;
+}
+
+fn minPos(a: Transport.Position, b: Transport.Position) Transport.Position {
+    if (a.line < b.line or (a.line == b.line and a.character <= b.character)) return a;
+    return b;
+}
+
+fn maxPos(a: Transport.Position, b: Transport.Position) Transport.Position {
+    if (a.line > b.line or (a.line == b.line and a.character >= b.character)) return a;
+    return b;
 }
 
 /// Case- and underscore-insensitive workspace symbol search across loaded documents.
@@ -1688,8 +2194,20 @@ pub fn codeAction(
     range: Transport.Range,
     client_diags: []const Transport.Diagnostic,
 ) ![]Transport.CodeAction {
+    return try codeActionWithContext(arena, ws, doc_id, range, client_diags, &.{});
+}
+
+pub fn codeActionWithContext(
+    arena: Allocator,
+    ws: *Workspace,
+    doc_id: Workspace.DocId,
+    range: Transport.Range,
+    client_diags: []const Transport.Diagnostic,
+    only_kinds: []const []const u8,
+) ![]Transport.CodeAction {
     const doc = ws.getDoc(doc_id);
     const tree = try ws.ensureAst(doc_id);
+    const index = try ws.ensureIndex(doc_id);
 
     // Gather diagnostics overlapping `range` from both client context and live ZIR diagnostics.
     var diags: std.ArrayList(Transport.Diagnostic) = .empty;
@@ -1813,7 +2331,9 @@ pub fn codeAction(
         }
     }
 
-    // Structural refactor/quickfix actions at cursor: Fill missing switch cases & struct fields.
+    // Structural refactor/quickfix actions at cursor:
+    // Fill missing switch cases, fill missing struct fields, unnest qualified ident,
+    // create missing method/fn stub, and auto-import missing symbol.
     const cursor_off = doc.line_index.positionToByteOffset(doc.source, range.start);
     if (try buildFillSwitchCasesAction(arena, ws, doc, doc_id, cursor_off)) |sw_act| {
         try actions.append(arena, sw_act);
@@ -1821,9 +2341,17 @@ pub fn codeAction(
     if (try buildFillStructFieldsAction(arena, ws, doc, doc_id, cursor_off)) |st_act| {
         try actions.append(arena, st_act);
     }
+    if (try buildUnnestQualifiedAction(arena, ws, doc, doc_id, tree, index, cursor_off)) |unnest_act| {
+        try actions.append(arena, unnest_act);
+    }
+    if (try buildCreateMissingMethodAction(arena, ws, doc_id, tree, index, cursor_off)) |stub_act| {
+        try actions.append(arena, stub_act);
+    }
+    try appendAutoImportActions(arena, ws, doc, doc_id, tree, cursor_off, &actions);
 
-    // Source action: `source.organizeImports` (comment-safe sorting of top-level `@import` groups).
-    if (try buildOrganizeImportsAction(arena, doc, tree)) |org_action| {
+    // Source action: `source.organizeImports` (scoped to import block unless explicitly requested in `only_kinds`, + dedup!).
+    const explicit_organize = requestsActionKind(only_kinds, "source.organizeImports");
+    if (try buildOrganizeImportsAction(arena, doc, tree, range, explicit_organize)) |org_action| {
         try actions.append(arena, org_action);
     }
 
@@ -1851,35 +2379,56 @@ fn buildFillSwitchCasesAction(
     const sw = (try ws.resolveSwitchContext(doc_id, cursor_off)) orelse return null;
     if (sw.has_else) return null;
 
-    const ctree = try ws.ensureAst(sw.container.doc_id);
-    const decls = try ws.containerSummaryDecls(sw.container.doc_id, sw.container.scope);
-
-    var missing: std.ArrayList(Workspace.Decl) = .empty;
-    for (decls) |d| {
-        if (d.kind != .enum_field and d.kind != .container_field) continue;
-        if (sw.isTagCovered(d.name)) continue;
-        try missing.append(arena, d);
-    }
-    if (missing.items.len == 0) return null;
-
     const close_pos = doc.line_index.byteOffsetToPosition(doc.source, sw.insert_offset);
     const open_pos = doc.line_index.byteOffsetToPosition(doc.source, sw.brace_span.start);
     const base_indent = lineIndent(doc, open_pos.line);
     const arm_indent = try arena.print("{s}    ", .{base_indent});
+    const is_single_line = open_pos.line == close_pos.line;
 
     var buf: std.ArrayList(u8) = .empty;
-    const is_single_line = open_pos.line == close_pos.line;
-    if (!sw.is_empty and !sw.has_trailing_comma and needsLeadingCommaBefore(doc.source, sw.insert_offset)) {
-        try buf.append(arena, ',');
-    }
-    if (is_single_line) try buf.append(arena, '\n');
+    var missing_count: usize = 0;
 
-    for (missing.items) |d| {
-        const has_payload = sw.is_tagged_union and hasNonVoidFieldPayload(ctree, d);
-        if (has_payload) {
-            try buf.appendSlice(arena, try arena.print("{s}.{s} => |payload| {{ _ = payload; }},\n", .{ arm_indent, d.name }));
-        } else {
-            try buf.appendSlice(arena, try arena.print("{s}.{s} => {{}},\n", .{ arm_indent, d.name }));
+    if (sw.is_error_set) {
+        var missing_errors: std.ArrayList([]const u8) = .empty;
+        for (sw.error_set.names()) |ename| {
+            if (sw.isTagCovered(ename)) continue;
+            try missing_errors.append(arena, ename);
+        }
+        if (missing_errors.items.len == 0) return null;
+        missing_count = missing_errors.items.len;
+
+        if (!sw.is_empty and !sw.has_trailing_comma and needsLeadingCommaBefore(doc.source, sw.insert_offset)) {
+            try buf.append(arena, ',');
+        }
+        if (is_single_line) try buf.append(arena, '\n');
+        for (missing_errors.items) |ename| {
+            try buf.appendSlice(arena, try arena.print("{s}error.{s} => {{}},\n", .{ arm_indent, ename }));
+        }
+    } else {
+        const ctree = try ws.ensureAst(sw.container.doc_id);
+        const decls = try ws.containerSummaryDecls(sw.container.doc_id, sw.container.scope);
+
+        var missing: std.ArrayList(Workspace.Decl) = .empty;
+        for (decls) |d| {
+            if (d.kind != .enum_field and d.kind != .container_field) continue;
+            if (sw.isTagCovered(d.name)) continue;
+            try missing.append(arena, d);
+        }
+        if (missing.items.len == 0) return null;
+        missing_count = missing.items.len;
+
+        if (!sw.is_empty and !sw.has_trailing_comma and needsLeadingCommaBefore(doc.source, sw.insert_offset)) {
+            try buf.append(arena, ',');
+        }
+        if (is_single_line) try buf.append(arena, '\n');
+
+        for (missing.items) |d| {
+            const has_payload = sw.is_tagged_union and hasNonVoidFieldPayload(ctree, d);
+            if (has_payload) {
+                try buf.appendSlice(arena, try arena.print("{s}.{s} => |payload| {{ _ = payload; }},\n", .{ arm_indent, d.name }));
+            } else {
+                try buf.appendSlice(arena, try arena.print("{s}.{s} => {{}},\n", .{ arm_indent, d.name }));
+            }
         }
     }
     if (is_single_line) try buf.appendSlice(arena, base_indent);
@@ -1897,7 +2446,7 @@ fn buildFillSwitchCasesAction(
     const files = try arena.alloc(Transport.FileEdits, 1);
     files[0] = .{ .uri = doc.uri, .edits = edits };
     return .{
-        .title = try arena.print("Fill missing switch cases ({d})", .{missing.items.len}),
+        .title = try arena.print("Fill missing switch cases ({d})", .{missing_count}),
         .kind = "quickfix",
         .edit = .{ .files = files },
     };
@@ -2046,10 +2595,438 @@ fn importSortTier(spec: []const u8) u8 {
     return 2;
 }
 
+fn requestsActionKind(only_kinds: []const []const u8, target: []const u8) bool {
+    for (only_kinds) |k| {
+        if (std.mem.eql(u8, k, target) or std.mem.startsWith(u8, target, k)) return true;
+    }
+    return false;
+}
+
+/// Finds the line immediately after the file's top-level import/alias block (for inserting new imports/aliases).
+fn findTopImportInsertPos(doc: *const Workspace.Document, tree: *const Ast) Transport.Position {
+    var last_import_line: ?u32 = null;
+    for (tree.rootDecls()) |decl_node| {
+        if (extractTopLevelImportDecl(doc, tree, decl_node)) |item| {
+            last_import_line = item.end_line;
+        } else if (last_import_line != null) {
+            break;
+        }
+    }
+    if (last_import_line) |ll| {
+        if (ll + 1 < doc.line_index.lineCount()) {
+            return .{ .line = ll + 1, .character = 0 };
+        }
+        return doc.line_index.byteOffsetToPosition(doc.source, @intCast(doc.source.len));
+    }
+    // Skip leading `//!` module doc comments so inserted imports stay valid Zig.
+    var line: u32 = 0;
+    const lc = doc.line_index.lineCount();
+    while (line < lc) : (line += 1) {
+        const s = doc.line_index.line_starts[line];
+        const e: u32 = if (line + 1 < lc) doc.line_index.line_starts[line + 1] else @intCast(doc.source.len);
+        const trimmed = std.mem.trimStart(u8, doc.source[s..e], " \t");
+        if (!std.mem.startsWith(u8, trimmed, "//!")) break;
+    }
+    return .{ .line = line, .character = 0 };
+}
+
+/// `#3294`: Unnest qualified identifier (`std.mem.Allocator` -> `const Allocator = std.mem.Allocator;`).
+fn buildUnnestQualifiedAction(
+    arena: Allocator,
+    ws: *Workspace,
+    doc: *const Workspace.Document,
+    doc_id: Workspace.DocId,
+    tree: *const Ast,
+    index: *const Workspace.DocumentIndex,
+    cursor_off: u32,
+) !?Transport.CodeAction {
+    if (tree.mode != .zig) return null;
+    const tok = Workspace.findTokenAtOffset(tree, cursor_off) orelse return null;
+    if (tree.tokenTag(tok) != .identifier) return null;
+    if (tok < 2 or tree.tokenTag(tok - 1) != .period) return null;
+
+    // Only trigger on the final segment of a qualified type/namespace chain (not a field before `.`, not a method call `(`).
+    const next_tag: ?std.zig.Token.Tag = if (tok + 1 < tree.tokens.len) tree.tokenTag(tok + 1) else null;
+    if (next_tag == .period or next_tag == .l_paren) return null;
+
+    var dummy_cache: DeclClassCache = .empty;
+    const recv_kind = try classifyDotReceiver(arena, ws, doc_id, tree, index, tok - 1, &dummy_cache);
+    if (recv_kind != .namespace_or_type) return null;
+
+    // Walk backward across `ident . ident . ...` to locate the start of the full qualified chain.
+    var first_chain_tok: Ast.TokenIndex = tok;
+    while (first_chain_tok >= 2 and
+        tree.tokenTag(first_chain_tok - 1) == .period and
+        tree.tokenTag(first_chain_tok - 2) == .identifier)
+    {
+        first_chain_tok -= 2;
+    }
+    if (first_chain_tok == tok) return null;
+
+    const chain_start = tree.tokenStart(first_chain_tok);
+    const leaf_name = tree.tokenSlice(tok);
+    const chain_end = tree.tokenStart(tok) + @as(u32, @intCast(leaf_name.len));
+    if (chain_end <= chain_start or chain_end > doc.source.len) return null;
+    const full_chain = doc.source[chain_start..chain_end];
+
+    // Don't offer unnest if cursor is already inside `const <leaf_name> = <full_chain>;`.
+    if (first_chain_tok >= 3 and
+        tree.tokenTag(first_chain_tok - 1) == .equal and
+        tree.tokenTag(first_chain_tok - 2) == .identifier and
+        std.mem.eql(u8, tree.tokenSlice(first_chain_tok - 2), leaf_name))
+    {
+        return null;
+    }
+
+    // Check if `leaf_name` is already bound in root scope (avoid shadowing a different decl!).
+    var need_alias_insert = true;
+    var existing_alias_decl_line: ?u32 = null;
+    if (Workspace.lookupMember(index, .root, leaf_name)) |existing_didx| {
+        const existing_decl = index.decls[@backingInt(existing_didx)];
+        const init_n = existing_decl.init_node.unwrap() orelse return null;
+        const init_src = std.mem.trim(u8, tree.getNodeSource(init_n), " \t\r\n");
+        if (!std.mem.eql(u8, init_src, full_chain)) return null;
+        need_alias_insert = false;
+        existing_alias_decl_line = doc.tokenRange(existing_decl.name_token).start.line;
+    }
+
+    var edits: std.ArrayList(Transport.TextEdit) = .empty;
+    if (need_alias_insert) {
+        const ins_pos = findTopImportInsertPos(doc, tree);
+        try edits.append(arena, .{
+            .range = .{ .start = ins_pos, .end = ins_pos },
+            .newText = try arena.print("const {s} = {s};\n", .{ leaf_name, full_chain }),
+        });
+    }
+
+    // Replace all exact AST token-chain occurrences of `first_chain_tok..tok` in this document
+    // (never touches string literals or `//` comments!).
+    const seg_count: usize = (@as(usize, tok) - @as(usize, first_chain_tok)) / 2 + 1;
+    const chain_tok_len: usize = seg_count * 2 - 1;
+    var ti: usize = 0;
+    while (ti + chain_tok_len <= tree.tokens.len) {
+        if (tree.tokenTag(@intCast(ti)) != .identifier) {
+            ti += 1;
+            continue;
+        }
+        if (ti > 0 and tree.tokenTag(@intCast(ti - 1)) == .period) {
+            ti += 1;
+            continue;
+        }
+        const end_ti = ti + chain_tok_len - 1;
+        if (end_ti + 1 < tree.tokens.len and tree.tokenTag(@intCast(end_ti + 1)) == .period) {
+            ti += 1;
+            continue;
+        }
+
+        var matched = true;
+        var k: usize = 0;
+        while (k < chain_tok_len) : (k += 1) {
+            const cand_tok: Ast.TokenIndex = @intCast(ti + k);
+            const ref_tok: Ast.TokenIndex = first_chain_tok + @as(Ast.TokenIndex, @intCast(k));
+            if ((k & 1) == 1) {
+                if (tree.tokenTag(cand_tok) != .period) {
+                    matched = false;
+                    break;
+                }
+            } else {
+                if (tree.tokenTag(cand_tok) != .identifier or
+                    !std.mem.eql(u8, tree.tokenSlice(cand_tok), tree.tokenSlice(ref_tok)))
+                {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if (!matched) {
+            ti += 1;
+            continue;
+        }
+
+        const start_byte = tree.tokenStart(@intCast(ti));
+        const end_tok: Ast.TokenIndex = @intCast(end_ti);
+        const end_byte = tree.tokenStart(end_tok) + @as(u32, @intCast(tree.tokenSlice(end_tok).len));
+        const match_range = doc.byteRange(start_byte, end_byte);
+        if (existing_alias_decl_line) |al| {
+            if (match_range.start.line == al) {
+                ti = end_ti + 1;
+                continue;
+            }
+        }
+        try edits.append(arena, .{
+            .range = match_range,
+            .newText = leaf_name,
+        });
+        ti = end_ti + 1;
+    }
+    if (edits.items.len == 0) return null;
+
+    const files = try arena.alloc(Transport.FileEdits, 1);
+    files[0] = .{ .uri = doc.uri, .edits = edits.items };
+    return .{
+        .title = try arena.print("Unnest '{s}' to const {s} = {s}", .{ leaf_name, leaf_name, full_chain }),
+        .kind = "refactor.rewrite",
+        .edit = .{ .files = files },
+    };
+}
+
+/// `#3316`: Create missing method or static function stub on resolved workspace container.
+fn buildCreateMissingMethodAction(
+    arena: Allocator,
+    ws: *Workspace,
+    doc_id: Workspace.DocId,
+    tree: *const Ast,
+    index: *const Workspace.DocumentIndex,
+    cursor_off: u32,
+) !?Transport.CodeAction {
+    if (tree.mode != .zig) return null;
+    const tok = Workspace.findTokenAtOffset(tree, cursor_off) orelse return null;
+    if (tree.tokenTag(tok) != .identifier) return null;
+    if (tok < 2 or tree.tokenTag(tok - 1) != .period) return null;
+    if (tok + 1 >= tree.tokens.len or tree.tokenTag(tok + 1) != .l_paren) return null;
+
+    // Only trigger when the method/function is genuinely unresolved!
+    if ((try ws.resolveSymbolAt(doc_id, tree.tokenStart(tok))) != null) return null;
+
+    const scope = Workspace.findScopeAt(index, tree.tokenStart(tok - 1));
+    const target = (try ws.resolveDotChainBeforeToken(doc_id, scope, tok - 1)) orelse return null;
+    if (isStdLibDoc(ws, target.doc_id)) return null;
+
+    const tdoc = ws.getDoc(target.doc_id);
+    _ = try ws.ensureAst(target.doc_id);
+    const tidx = try ws.ensureIndex(target.doc_id);
+    const tscope = tidx.scopes[@backingInt(target.scope)];
+
+    var container_name: []const u8 = "@This()";
+    if (target.scope != .root) {
+        for (tidx.decls) |d| {
+            if (d.body_scope.unwrap() == target.scope) {
+                container_name = d.name;
+                break;
+            }
+        }
+    }
+
+    var dummy_cache: DeclClassCache = .empty;
+    const is_value_recv = (try classifyDotReceiver(arena, ws, doc_id, tree, index, tok - 1, &dummy_cache)) == .value;
+    const fn_name = tree.tokenSlice(tok);
+
+    // Find enclosing call AST node ending its `fn_expr` at `tok` to infer parameter names & types.
+    var param_list: std.ArrayList(u8) = .empty;
+    if (is_value_recv) {
+        try param_list.appendSlice(arena, try arena.print("self: *{s}", .{container_name}));
+    }
+
+    const lparen_tok = tok + 1;
+    for (1..tree.nodes.len) |ni_usize| {
+        const node: Ast.Node.Index = @fromBackingInt(@as(u32, @intCast(ni_usize)));
+        switch (tree.nodeTag(node)) {
+            .call_one, .call_one_comma, .call, .call_comma => {},
+            else => continue,
+        }
+        var cbuf: [1]Ast.Node.Index = undefined;
+        const call = tree.fullCall(&cbuf, node) orelse continue;
+        if (call.ast.lparen != lparen_tok) continue;
+
+        for (call.ast.params, 0..) |arg_node, ai| {
+            if (param_list.items.len > 0) try param_list.appendSlice(arena, ", ");
+            const pname: []const u8 = switch (tree.nodeTag(arg_node)) {
+                .identifier => tree.tokenSlice(tree.nodeMainToken(arg_node)),
+                .field_access => tree.tokenSlice(tree.nodeData(arg_node).node_and_token[1]),
+                else => try arena.print("arg{d}", .{ai}),
+            };
+            const arg_ty = try ws.resolveExprType(doc_id, scope, arg_node, 0);
+            const raw_ty = arg_ty.formatBrief(arena) orelse "anytype";
+            const clean_ty: []const u8 = if (std.mem.eql(u8, raw_ty, "comptime_int"))
+                "usize"
+            else if (std.mem.eql(u8, raw_ty, "comptime_float"))
+                "f64"
+            else
+                raw_ty;
+            try param_list.appendSlice(arena, try arena.print("{s}: {s}", .{ pname, clean_ty }));
+        }
+        break;
+    }
+
+    // Insertion point: right before closing `}` of container scope (or end of file for `.root`).
+    var insert_pos: Transport.Position = undefined;
+    var indent: []const u8 = "";
+    if (target.scope == .root) {
+        insert_pos = tdoc.line_index.byteOffsetToPosition(tdoc.source, @intCast(tdoc.source.len));
+    } else {
+        const close_byte = if (tscope.end_byte > 0 and tscope.end_byte <= tdoc.source.len and tdoc.source[tscope.end_byte - 1] == '}')
+            tscope.end_byte - 1
+        else
+            tscope.end_byte;
+        const close_pos = tdoc.line_index.byteOffsetToPosition(tdoc.source, close_byte);
+        const container_indent = lineIndent(tdoc, close_pos.line);
+        indent = try arena.print("{s}    ", .{container_indent});
+        insert_pos = if (isOnlyWhitespaceBeforeOnLine(tdoc, close_byte))
+            .{ .line = close_pos.line, .character = 0 }
+        else
+            close_pos;
+    }
+
+    const stub_text = if (is_value_recv)
+        try arena.print("\n{s}pub fn {s}({s}) void {{\n{s}    _ = self;\n{s}}}\n", .{
+            indent, fn_name, param_list.items, indent, indent,
+        })
+    else
+        try arena.print("\n{s}pub fn {s}({s}) void {{\n{s}}}\n", .{
+            indent, fn_name, param_list.items, indent,
+        });
+
+    const edits = try arena.alloc(Transport.TextEdit, 1);
+    edits[0] = .{
+        .range = .{ .start = insert_pos, .end = insert_pos },
+        .newText = stub_text,
+    };
+    const files = try arena.alloc(Transport.FileEdits, 1);
+    files[0] = .{ .uri = tdoc.uri, .edits = edits };
+    return .{
+        .title = try arena.print("Create {s} '{s}' on {s}", .{
+            if (is_value_recv) "method" else "function",
+            fn_name,
+            container_name,
+        }),
+        .kind = "quickfix",
+        .edit = .{ .files = files },
+    };
+}
+
+/// `#74`: Auto-import unresolved identifier from `std`, `builtin`, registered BSP modules, or indexed workspace `.zig` files.
+fn appendAutoImportActions(
+    arena: Allocator,
+    ws: *Workspace,
+    doc: *const Workspace.Document,
+    doc_id: Workspace.DocId,
+    tree: *const Ast,
+    cursor_off: u32,
+    actions: *std.ArrayList(Transport.CodeAction),
+) !void {
+    if (tree.mode != .zig) return;
+    const tok = Workspace.findTokenAtOffset(tree, cursor_off) orelse return;
+    if (tree.tokenTag(tok) != .identifier) return;
+    if (tok > 0 and tree.tokenTag(tok - 1) == .period) return;
+
+    const name = tree.tokenSlice(tok);
+    if (name.len == 0 or std.mem.eql(u8, name, "_") or std.zig.primitives.isPrimitive(name)) return;
+    if ((try ws.resolveSymbolAt(doc_id, tree.tokenStart(tok))) != null) return;
+
+    const ins_pos = findTopImportInsertPos(doc, tree);
+    var emitted: usize = 0;
+    var seen_specs: std.StringHashMapUnmanaged(void) = .empty;
+
+    // 1. Direct `std` / `builtin` import
+    if (std.mem.eql(u8, name, "std") or std.mem.eql(u8, name, "builtin")) {
+        const edits = try arena.alloc(Transport.TextEdit, 1);
+        edits[0] = .{
+            .range = .{ .start = ins_pos, .end = ins_pos },
+            .newText = try arena.print("const {s} = @import(\"{s}\");\n", .{ name, name }),
+        };
+        const files = try arena.alloc(Transport.FileEdits, 1);
+        files[0] = .{ .uri = doc.uri, .edits = edits };
+        try actions.append(arena, .{
+            .title = try arena.print("Import '{s}' from '{s}'", .{ name, name }),
+            .kind = "quickfix",
+            .isPreferred = true,
+            .edit = .{ .files = files },
+        });
+        return;
+    }
+
+    // 2. Direct BSP module name match (scoped or global)
+    if (findScopedImportTarget(ws, doc.path, name) != null or ws.module_roots.contains(name)) {
+        try seen_specs.put(arena, name, {});
+        const edits = try arena.alloc(Transport.TextEdit, 1);
+        edits[0] = .{
+            .range = .{ .start = ins_pos, .end = ins_pos },
+            .newText = try arena.print("const {s} = @import(\"{s}\");\n", .{ name, name }),
+        };
+        const files = try arena.alloc(Transport.FileEdits, 1);
+        files[0] = .{ .uri = doc.uri, .edits = edits };
+        try actions.append(arena, .{
+            .title = try arena.print("Import '{s}' from '{s}'", .{ name, name }),
+            .kind = "quickfix",
+            .edit = .{ .files = files },
+        });
+        emitted += 1;
+    }
+
+    // 3. Indexed workspace `.zig` files: file-as-struct match (`Foo.zig` -> `Foo`) or `pub` root decl match.
+    const doc_dir = std.fs.path.dirname(doc.path) orelse ".";
+    for (ws.docs.items) |other| {
+        if (emitted >= 5) break;
+        if (other.id == doc_id) continue;
+        if (isStdLibDoc(ws, other.id)) continue;
+        if (!std.mem.endsWith(u8, other.path, ".zig")) continue;
+
+        const base = std.fs.path.basename(other.path);
+        const stem = base[0 .. base.len - ".zig".len];
+        const is_file_struct_match = std.mem.eql(u8, stem, name);
+
+        var is_pub_decl_match = false;
+        if (!is_file_struct_match) {
+            const oidx = try ws.ensureIndex(other.id);
+            if (Workspace.lookupMember(oidx, .root, name)) |didx| {
+                const od = oidx.decls[@backingInt(didx)];
+                if (od.is_pub) is_pub_decl_match = true;
+            }
+        }
+        if (!is_file_struct_match and !is_pub_decl_match) continue;
+
+        const spec = try bestImportSpecifierForTarget(arena, ws, doc.path, doc_dir, other.path);
+        if (seen_specs.contains(spec)) continue;
+        try seen_specs.put(arena, spec, {});
+
+        const new_text = if (is_file_struct_match)
+            try arena.print("const {s} = @import(\"{s}\");\n", .{ name, spec })
+        else
+            try arena.print("const {s} = @import(\"{s}\").{s};\n", .{ name, spec, name });
+
+        const edits = try arena.alloc(Transport.TextEdit, 1);
+        edits[0] = .{
+            .range = .{ .start = ins_pos, .end = ins_pos },
+            .newText = new_text,
+        };
+        const files = try arena.alloc(Transport.FileEdits, 1);
+        files[0] = .{ .uri = doc.uri, .edits = edits };
+        try actions.append(arena, .{
+            .title = try arena.print("Import '{s}' from '{s}'", .{ name, spec }),
+            .kind = "quickfix",
+            .edit = .{ .files = files },
+        });
+        emitted += 1;
+    }
+}
+
+fn bestImportSpecifierForTarget(
+    arena: Allocator,
+    ws: *const Workspace,
+    from_path: []const u8,
+    from_dir: []const u8,
+    target_path: []const u8,
+) ![]const u8 {
+    // Prefer a scoped or global BSP module alias if `target_path` is a registered module root.
+    for (ws.scoped_imports.items) |edge| {
+        if (!std.mem.eql(u8, edge.target_root_path, target_path)) continue;
+        if (findScopedImportTarget(ws, from_path, edge.import_name)) |resolved| {
+            if (std.mem.eql(u8, resolved, target_path)) return edge.import_name;
+        }
+    }
+    var it = ws.module_roots.iterator();
+    while (it.next()) |entry| {
+        if (std.mem.eql(u8, entry.value_ptr.*, target_path)) return entry.key_ptr.*;
+    }
+    return std.fs.path.relativeAlloc(arena, from_dir, null, from_dir, target_path) catch target_path;
+}
+
 fn buildOrganizeImportsAction(
     arena: Allocator,
     doc: *const Workspace.Document,
     tree: *const Ast,
+    request_range: Transport.Range,
+    explicit_request: bool,
 ) !?Transport.CodeAction {
     if (tree.mode != .zig or tree.errors.len != 0) return null;
     const root_decls = tree.rootDecls();
@@ -2057,21 +3034,27 @@ fn buildOrganizeImportsAction(
 
     var all_edits: std.ArrayList(Transport.TextEdit) = .empty;
     var group: std.ArrayList(ImportDeclItem) = .empty;
+    var cursor_near_imports = false;
 
     for (root_decls) |decl_node| {
         const maybe_item = extractTopLevelImportDecl(doc, tree, decl_node);
         if (maybe_item) |item| {
-            // Break group on blank line separation.
             if (group.items.len > 0 and item.start_line > group.items[group.items.len - 1].end_line + 1) {
+                if (groupTouchesRange(group.items, request_range)) cursor_near_imports = true;
                 try flushImportGroupEdit(arena, doc, &group, &all_edits);
             }
             try group.append(arena, item);
         } else {
+            if (group.items.len > 0 and groupTouchesRange(group.items, request_range)) cursor_near_imports = true;
             try flushImportGroupEdit(arena, doc, &group, &all_edits);
         }
     }
+    if (group.items.len > 0 and groupTouchesRange(group.items, request_range)) cursor_near_imports = true;
     try flushImportGroupEdit(arena, doc, &group, &all_edits);
 
+    // `#3258`: Only surface `Organize imports` on generic code-action requests when cursor is
+    // inside or adjacent to the import block (always surface when explicitly requested via `context.only`).
+    if (!explicit_request and !cursor_near_imports) return null;
     if (all_edits.items.len == 0) return null;
     const files = try arena.alloc(Transport.FileEdits, 1);
     files[0] = .{ .uri = doc.uri, .edits = all_edits.items };
@@ -2080,6 +3063,16 @@ fn buildOrganizeImportsAction(
         .kind = "source.organizeImports",
         .edit = .{ .files = files },
     };
+}
+
+fn groupTouchesRange(items: []const ImportDeclItem, range: Transport.Range) bool {
+    if (items.len == 0) return false;
+    const g_start = items[0].start_line;
+    const g_end = items[items.len - 1].end_line;
+    // Adjacent within 1 line counts as near the import block.
+    const low = if (g_start > 0) g_start - 1 else 0;
+    const high = g_end + 1;
+    return !(range.end.line < low or range.start.line > high);
 }
 
 fn extractTopLevelImportDecl(
@@ -2138,17 +3131,33 @@ fn flushImportGroupEdit(
     const sorted = try arena.dupe(ImportDeclItem, group.items);
     std.mem.sort(ImportDeclItem, sorted, {}, ImportDeclItem.lessThan);
 
-    var changed = false;
-    for (group.items, sorted) |orig, s| {
-        if (!std.mem.eql(u8, orig.text, s.text)) {
-            changed = true;
-            break;
+    // `#2240`: deduplicate identical import statements while preserving comments on first copy.
+    var deduped: std.ArrayList(ImportDeclItem) = .empty;
+    for (sorted) |item| {
+        const trimmed_item = std.mem.trim(u8, item.text, " \t\r\n");
+        var is_dup = false;
+        for (deduped.items) |prev| {
+            if (std.mem.eql(u8, std.mem.trim(u8, prev.text, " \t\r\n"), trimmed_item)) {
+                is_dup = true;
+                break;
+            }
+        }
+        if (!is_dup) try deduped.append(arena, item);
+    }
+
+    var changed = deduped.items.len != group.items.len;
+    if (!changed) {
+        for (group.items, deduped.items) |orig, s| {
+            if (!std.mem.eql(u8, orig.text, s.text)) {
+                changed = true;
+                break;
+            }
         }
     }
     if (!changed) return;
 
     var buf: std.ArrayList(u8) = .empty;
-    for (sorted, 0..) |item, i| {
+    for (deduped.items, 0..) |item, i| {
         if (i > 0) try buf.append(arena, '\n');
         try buf.appendSlice(arena, item.text);
     }
@@ -2639,6 +3648,8 @@ fn classifyDotReceiver(
                     const cname = tree.tokenSlice(before_lparen);
                     // PascalCase generic type constructor calls like `ArrayList(u8).` or `Box(T).`
                     if (cname.len > 0 and std.ascii.isUpper(cname[0])) return .namespace_or_type;
+                    // Lowercase generic type constructors like `Db.model(UserRecord).` or `Db.compiledAs(...).`
+                    if (try isTypeConstructorToken(ws, doc_id, tree, before_lparen)) return .namespace_or_type;
                 }
             }
             return .value;
@@ -2766,7 +3777,7 @@ fn classifyConstantDecl(
         return .{ .kind = .variable, .modifiers = ro | def_lib };
     };
 
-    if (depth < 6 and isTypeOrNamespaceInitExpr(ws, doc_id, tree, index, decl.scope, init_node, depth)) {
+    if (depth < 6 and try isTypeOrNamespaceInitExpr(ws, doc_id, tree, index, decl.scope, init_node, depth)) {
         const resolved_ty = try ws.resolveDeclType(doc_id, decl_idx, 0);
         switch (resolved_ty) {
             .container => |c| {
@@ -2799,6 +3810,24 @@ fn classifyConstantDecl(
     return .{ .kind = .variable, .modifiers = ro | def_lib };
 }
 
+fn isTypeConstructorSym(ws: *Workspace, sym: Workspace.SymbolRef) Allocator.Error!bool {
+    const ctree = ws.ensureAst(sym.doc_id) catch return false;
+    const cidx = ws.ensureIndex(sym.doc_id) catch return false;
+    const cdecl = cidx.decls[@backingInt(sym.decl_index)];
+    if (cdecl.kind != .function) return false;
+    const ret_node = cdecl.type_node.unwrap() orelse return false;
+    return ctree.nodeTag(ret_node) == .identifier and
+        std.mem.eql(u8, ctree.tokenSlice(ctree.nodeMainToken(ret_node)), "type");
+}
+
+fn isTypeConstructorToken(ws: *Workspace, doc_id: Workspace.DocId, tree: *const Ast, tok: Ast.TokenIndex) Allocator.Error!bool {
+    const resolved = (ws.resolveSymbolAt(doc_id, tree.tokenStart(tok)) catch return false) orelse return false;
+    return switch (resolved) {
+        .decl => |sym| try isTypeConstructorSym(ws, sym),
+        .file_root => false,
+    };
+}
+
 fn isTypeOrNamespaceInitExpr(
     ws: *Workspace,
     doc_id: Workspace.DocId,
@@ -2807,7 +3836,7 @@ fn isTypeOrNamespaceInitExpr(
     scope: Workspace.ScopeIndex,
     node: Ast.Node.Index,
     depth: u8,
-) bool {
+) Allocator.Error!bool {
     if (depth >= 6) return false;
     const tag = tree.nodeTag(node);
     if (Workspace.isContainerDeclTag(tag)) return true;
@@ -2828,7 +3857,7 @@ fn isTypeOrNamespaceInitExpr(
                 break :blk switch (target_decl.kind) {
                     .type_struct, .type_enum, .type_union, .type_opaque, .import_alias => true,
                     .constant => if (target_decl.init_node.unwrap()) |in|
-                        (target_decl.type_node == .none and isTypeOrNamespaceInitExpr(ws, doc_id, tree, index, target_decl.scope, in, depth + 1))
+                        (target_decl.type_node == .none and try isTypeOrNamespaceInitExpr(ws, doc_id, tree, index, target_decl.scope, in, depth + 1))
                     else
                         false,
                     else => false,
@@ -2839,7 +3868,31 @@ fn isTypeOrNamespaceInitExpr(
         .field_access => blk: {
             const pair = tree.nodeData(node).node_and_token;
             // `std.mem.Allocator` or `std.mem`: LHS must itself be a namespace/type (never `self.field`!).
-            break :blk isTypeOrNamespaceInitExpr(ws, doc_id, tree, index, scope, pair[0], depth + 1);
+            if (!(try isTypeOrNamespaceInitExpr(ws, doc_id, tree, index, scope, pair[0], depth + 1))) break :blk false;
+            // If RHS resolves to an explicit non-type value (e.g. `db.expr.now`), treat as value, not namespace!
+            if (ws.resolveSymbolAt(doc_id, tree.tokenStart(pair[1])) catch null) |res| {
+                switch (res) {
+                    .file_root => break :blk true,
+                    .decl => |sym| {
+                        const tidx = ws.ensureIndex(sym.doc_id) catch break :blk true;
+                        const tdecl = tidx.decls[@backingInt(sym.decl_index)];
+                        switch (tdecl.kind) {
+                            .type_struct, .type_enum, .type_union, .type_opaque, .import_alias => break :blk true,
+                            .constant => {
+                                if (tdecl.type_node.unwrap()) |tn| {
+                                    const ttree = ws.ensureAst(sym.doc_id) catch break :blk true;
+                                    const is_ty = ttree.nodeTag(tn) == .identifier and
+                                        std.mem.eql(u8, ttree.tokenSlice(ttree.nodeMainToken(tn)), "type");
+                                    break :blk is_ty;
+                                }
+                                break :blk true;
+                            },
+                            else => break :blk false,
+                        }
+                    },
+                }
+            }
+            break :blk true;
         },
         .call_one, .call_one_comma, .call, .call_comma => blk: {
             var cbuf: [1]Ast.Node.Index = undefined;
@@ -2847,8 +3900,12 @@ fn isTypeOrNamespaceInitExpr(
             const ctok = tree.lastToken(call.ast.fn_expr);
             if (tree.tokenTag(ctok) != .identifier) break :blk false;
             const cname = tree.tokenSlice(ctok);
-            // Generic type constructors in Zig are PascalCase (`ArrayList(u8)`, `Box(T)`, `Child(T)`).
-            break :blk cname.len > 0 and std.ascii.isUpper(cname[0]);
+            // Generic type constructors in Zig are typically PascalCase (`ArrayList(u8)`, `Box(T)`, `Child(T)`),
+            // or lowercase factories returning `type` (`Db.model(UserRecord)`, `Db.compiledAs(...)`).
+            if (cname.len > 0 and std.ascii.isUpper(cname[0])) break :blk true;
+            const callee = try ws.resolveExprType(doc_id, scope, call.ast.fn_expr, 0);
+            if (callee == .function) break :blk try isTypeConstructorSym(ws, callee.function);
+            break :blk false;
         },
         else => false,
     };
@@ -3332,6 +4389,17 @@ fn findEnclosingCallableDecl(index: *const Workspace.DocumentIndex, byte_offset:
     return null;
 }
 
+fn testInlayLabelText(arena: Allocator, label: Transport.InlayHintLabel) ![]const u8 {
+    return switch (label) {
+        .string => |s| s,
+        .parts => |parts| blk: {
+            var buf: std.ArrayList(u8) = .empty;
+            for (parts) |p| try buf.appendSlice(arena, p.value);
+            break :blk buf.items;
+        },
+    };
+}
+
 // -----------------------------------------------------------------------------
 // Unit Tests
 // -----------------------------------------------------------------------------
@@ -3482,10 +4550,11 @@ test "Features: signatureHelp, inlayHint, prepareRename, documentHighlight, fold
     var saw_beta_param = false;
     var saw_factor_param = false;
     for (hints) |h| {
-        if (std.mem.eql(u8, h.label, ": Point") and h.kind == .type) saw_point_type = true;
-        if (std.mem.eql(u8, h.label, "alpha:") and h.kind == .parameter) saw_alpha_param = true;
-        if (std.mem.eql(u8, h.label, "beta:") and h.kind == .parameter) saw_beta_param = true;
-        if (std.mem.eql(u8, h.label, "factor:") and h.kind == .parameter) saw_factor_param = true;
+        const lbl = try testInlayLabelText(arena, h.label);
+        if (std.mem.eql(u8, lbl, ": Point") and h.kind == .type) saw_point_type = true;
+        if (std.mem.eql(u8, lbl, "alpha:") and h.kind == .parameter) saw_alpha_param = true;
+        if (std.mem.eql(u8, lbl, "beta:") and h.kind == .parameter) saw_beta_param = true;
+        if (std.mem.eql(u8, lbl, "factor:") and h.kind == .parameter) saw_factor_param = true;
     }
     try std.testing.expect(saw_point_type);
     try std.testing.expect(saw_alpha_param and saw_beta_param and saw_factor_param);
@@ -4184,7 +5253,8 @@ test "Features Wave 3: struct/switch completion, snippets, postfix, lazy resolve
     var saw_capture_item = false;
     var saw_redundant_var = false;
     for (ih_hints) |h| {
-        if (h.kind == .type and h.position.line == 5 and std.mem.eql(u8, h.label, ": Item")) saw_capture_item = true;
+        const lbl = try testInlayLabelText(arena, h.label);
+        if (h.kind == .type and h.position.line == 5 and std.mem.eql(u8, lbl, ": Item")) saw_capture_item = true;
         if (h.kind == .type and (h.position.line == 2 or h.position.line == 3 or h.position.line == 4)) saw_redundant_var = true;
     }
     try std.testing.expect(saw_capture_item);
@@ -4214,4 +5284,543 @@ test "Features Wave 3: struct/switch completion, snippets, postfix, lazy resolve
     try std.testing.expect(f01_data != null);
     const resolved_doc = (try completionItemResolve(arena, &ws, f01_data.?.docId, f01_data.?.declIndex)).?;
     try std.testing.expect(std.mem.indexOf(u8, resolved_doc.value, "Documented field alpha.") != null);
+}
+
+test "Features Wave 4: clickable/truncated/fmt-off inlay hints, DiagnosticTag.unnecessary, fn-ptr completion, scoped+dedup organizeImports, unnest, create method, auto-import, hover layout, error-set switch/return, zon symbols" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    // 1. `#1677` Hover Layout + Clickable Inlay Hint `InlayHintLabelPart.location` + `#2174` `// zig fmt: off`
+    const layout_src =
+        \\pub const Header = extern struct {
+        \\    tag: u8,
+        \\    len: u64,
+        \\};
+        \\pub const VeryLongContainerNameExceedingFortyEightCharactersForTruncationCheck = struct {
+        \\    v: u8,
+        \\};
+        \\pub fn makeHdr() Header { return .{ .tag = 1, .len = 2 }; }
+        \\pub fn makeLong() VeryLongContainerNameExceedingFortyEightCharactersForTruncationCheck { return .{ .v = 0 }; }
+        \\pub fn demo() u64 {
+        \\    const h = makeHdr();
+        \\    const long_v = makeLong();
+        \\    // zig fmt: off
+        \\    const hidden = makeHdr();
+        \\    // zig fmt: on
+        \\    return h.len + hidden.len + long_v.v;
+        \\}
+    ;
+    const lay_id = try ws.openDocument("file:///tmp/w4_layout.zig", 1, layout_src);
+    const lay_doc = ws.getDoc(lay_id);
+
+    const hdr_off: u32 = @intCast(std.mem.indexOf(u8, layout_src, "pub const Header").? + "pub const ".len);
+    const hdr_hov = (try hover(arena, &ws, lay_id, lay_doc.line_index.byteOffsetToPosition(layout_src, hdr_off))).?;
+    try std.testing.expect(std.mem.indexOf(u8, hdr_hov.contents.value, "*Layout*: `size = 16, align = 8, padding = 7`") != null);
+
+    const lay_hints = try inlayHint(arena, &ws, lay_id, .{
+        .start = .{ .line = 0, .character = 0 },
+        .end = .{ .line = 16, .character = 1 },
+    });
+    var saw_clickable_hdr = false;
+    var saw_truncated_long = false;
+    var saw_fmt_off_hint = false;
+    for (lay_hints) |h| {
+        if (h.position.line == 10 and h.kind == .type) {
+            switch (h.label) {
+                .parts => |parts| {
+                    try std.testing.expectEqual(@as(usize, 2), parts.len);
+                    try std.testing.expectEqualStrings("Header", parts[1].value);
+                    try std.testing.expect(parts[1].location != null);
+                    try std.testing.expectEqual(@as(u32, 0), parts[1].location.?.range.start.line);
+                    saw_clickable_hdr = true;
+                },
+                .string => {},
+            }
+        }
+        if (h.position.line == 11 and h.kind == .type) {
+            const txt = try testInlayLabelText(arena, h.label);
+            if (std.mem.endsWith(u8, txt, "\xe2\x80\xa6") and txt.len <= 52) saw_truncated_long = true;
+        }
+        if (h.position.line == 13) saw_fmt_off_hint = true;
+    }
+    try std.testing.expect(saw_clickable_hdr);
+    try std.testing.expect(saw_truncated_long);
+    try std.testing.expect(!saw_fmt_off_hint);
+
+    // 2. `#3231`/`#2154` DiagnosticTag.unnecessary on ZIR unused local diagnostic
+    const un_id = try ws.openDocument("file:///tmp/w4_unused.zig", 1, "pub fn f() void { const dead = 1; }\n");
+    const un_diags = try diagnostics(arena, &ws, un_id, &.{});
+    try std.testing.expect(un_diags.len >= 1);
+    try std.testing.expect(un_diags[0].tags != null);
+    try std.testing.expectEqual(Transport.DiagnosticTag.unnecessary, un_diags[0].tags.?[0]);
+
+    // 3. `#2012` Function-pointer variable/field completion does NOT insert `($1)` snippet parens
+    const fp_src =
+        \\pub const Callbacks = struct {
+        \\    on_tick: *const fn (i32) void,
+        \\};
+        \\pub fn use(cb: Callbacks) void {
+        \\    _ = cb.
+        \\}
+    ;
+    const fp_id = try ws.openDocument("file:///tmp/w4_fp.zig", 1, fp_src);
+    const fp_doc = ws.getDoc(fp_id);
+    const fp_dot: u32 = @intCast(std.mem.indexOf(u8, fp_src, "cb.\n").? + 3);
+    const fp_comp = try completionWithOptions(arena, &ws, fp_id, fp_doc.line_index.byteOffsetToPosition(fp_src, fp_dot), .{ .enable_snippets = true });
+    var saw_on_tick = false;
+    for (fp_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "on_tick")) {
+            saw_on_tick = true;
+            try std.testing.expectEqual(@as(?[]const u8, null), it.insertText);
+        }
+    }
+    try std.testing.expect(saw_on_tick);
+
+    // 4. `#3258` & `#2240` Scoped + Deduplicating `source.organizeImports`
+    const dup_imp_src =
+        \\const b = @import("b.zig");
+        \\const std = @import("std");
+        \\const std = @import("std");
+        \\
+        \\pub fn work() void {}
+        \\pub fn farAway() void {}
+        \\pub fn veryFarAway() void {}
+    ;
+    const dup_id = try ws.openDocument("file:///tmp/w4_imp.zig", 1, dup_imp_src);
+    // Generic request far from imports (line 6) must NOT spam Organize imports!
+    const far_acts = try codeActionWithContext(arena, &ws, dup_id, .{
+        .start = .{ .line = 6, .character = 0 },
+        .end = .{ .line = 6, .character = 1 },
+    }, &.{}, &.{});
+    for (far_acts) |a| {
+        try std.testing.expect(!(a.kind != null and std.mem.eql(u8, a.kind.?, "source.organizeImports")));
+    }
+    // Explicit `only = ["source.organizeImports"]` at line 6 MUST return deduplicated sorted edit!
+    const exp_acts = try codeActionWithContext(arena, &ws, dup_id, .{
+        .start = .{ .line = 6, .character = 0 },
+        .end = .{ .line = 6, .character = 1 },
+    }, &.{}, &.{"source.organizeImports"});
+    var saw_dedup_org = false;
+    for (exp_acts) |a| {
+        if (a.kind != null and std.mem.eql(u8, a.kind.?, "source.organizeImports")) {
+            saw_dedup_org = true;
+            const txt = a.edit.?.files[0].edits[0].newText;
+            try std.testing.expectEqualStrings("const std = @import(\"std\");\nconst b = @import(\"b.zig\");", txt);
+        }
+    }
+    try std.testing.expect(saw_dedup_org);
+
+    // 5. `#3294` Unnest Qualified Identifier (`std.mem.Allocator`)
+    const unnest_src =
+        \\const std = @import("std");
+        \\
+        \\pub fn allocBuf(a: std.mem.Allocator) std.mem.Allocator {
+        \\    return a;
+        \\}
+    ;
+    const unnest_id = try ws.openDocument("file:///tmp/w4_unnest.zig", 1, unnest_src);
+    const unnest_doc = ws.getDoc(unnest_id);
+    const alloc_off: u32 = @intCast(std.mem.indexOf(u8, unnest_src, "std.mem.Allocator").? + "std.mem.".len);
+    const alloc_pos = unnest_doc.line_index.byteOffsetToPosition(unnest_src, alloc_off);
+    const unnest_acts = try codeAction(arena, &ws, unnest_id, .{ .start = alloc_pos, .end = alloc_pos }, &.{});
+    var saw_unnest = false;
+    for (unnest_acts) |a| {
+        if (std.mem.eql(u8, a.title, "Unnest 'Allocator' to const Allocator = std.mem.Allocator")) {
+            saw_unnest = true;
+            // 1 alias insertion + 2 replacements of `std.mem.Allocator`
+            try std.testing.expectEqual(@as(usize, 3), a.edit.?.files[0].edits.len);
+            try std.testing.expectEqualStrings("const Allocator = std.mem.Allocator;\n", a.edit.?.files[0].edits[0].newText);
+        }
+    }
+    try std.testing.expect(saw_unnest);
+
+    // 6. `#3316` Create Missing Method Stub on workspace struct
+    const stub_src =
+        \\pub const Counter = struct {
+        \\    n: u32,
+        \\};
+        \\pub fn use(c: *Counter, delta: u32) void {
+        \\    c.increment(delta, 10);
+        \\}
+    ;
+    const stub_id = try ws.openDocument("file:///tmp/w4_stub.zig", 1, stub_src);
+    const stub_doc = ws.getDoc(stub_id);
+    const inc_off: u32 = @intCast(std.mem.indexOf(u8, stub_src, "c.increment").? + 2);
+    const inc_pos = stub_doc.line_index.byteOffsetToPosition(stub_src, inc_off);
+    const stub_acts = try codeAction(arena, &ws, stub_id, .{ .start = inc_pos, .end = inc_pos }, &.{});
+    var saw_create_method = false;
+    for (stub_acts) |a| {
+        if (std.mem.eql(u8, a.title, "Create method 'increment' on Counter")) {
+            saw_create_method = true;
+            const txt = a.edit.?.files[0].edits[0].newText;
+            try std.testing.expect(std.mem.indexOf(u8, txt, "pub fn increment(self: *Counter, delta: u32, arg1: usize) void") != null);
+        }
+    }
+    try std.testing.expect(saw_create_method);
+
+    // 7. `#74` Auto-Import Missing Symbol (from workspace `pub` decl + `std`)
+    _ = try ws.openDocument("file:///tmp/geom.zig", 1, "pub const Vec2 = struct { x: f32, y: f32 };\n");
+    const auto_src =
+        \\pub fn make(v: Vec2) void {
+        \\    _ = v;
+        \\    _ = std;
+        \\}
+    ;
+    const auto_id = try ws.openDocument("file:///tmp/caller_w4.zig", 1, auto_src);
+    const auto_doc = ws.getDoc(auto_id);
+    const vec2_off: u32 = @intCast(std.mem.indexOf(u8, auto_src, "Vec2").?);
+    const vec2_pos = auto_doc.line_index.byteOffsetToPosition(auto_src, vec2_off);
+    const auto_acts = try codeAction(arena, &ws, auto_id, .{ .start = vec2_pos, .end = vec2_pos }, &.{});
+    var saw_auto_vec2 = false;
+    for (auto_acts) |a| {
+        if (std.mem.eql(u8, a.title, "Import 'Vec2' from 'geom.zig'")) {
+            saw_auto_vec2 = true;
+            try std.testing.expectEqualStrings("const Vec2 = @import(\"geom.zig\").Vec2;\n", a.edit.?.files[0].edits[0].newText);
+        }
+    }
+    try std.testing.expect(saw_auto_vec2);
+
+    // 8. `#2499`/`#2624`/`#3292` Error-Set completion (`return error.` + pruned `switch (err)`) & Fill Missing Error Switch Cases
+    const err_ret_src =
+        \\pub const NetErr = error{ Timeout, Refused, Reset };
+        \\pub fn dial() NetErr!void {
+        \\    return error.
+        \\}
+    ;
+    const err_ret_id = try ws.openDocument("file:///tmp/w4_err_ret.zig", 1, err_ret_src);
+    const err_ret_doc = ws.getDoc(err_ret_id);
+    const ret_err_off: u32 = @intCast(std.mem.indexOf(u8, err_ret_src, "return error.").? + "return error.".len);
+    const ret_err_comp = try completion(arena, &ws, err_ret_id, err_ret_doc.line_index.byteOffsetToPosition(err_ret_src, ret_err_off));
+    var saw_timeout = false;
+    var saw_refused = false;
+    for (ret_err_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "Timeout")) saw_timeout = true;
+        if (std.mem.eql(u8, it.label, "Refused")) saw_refused = true;
+    }
+    try std.testing.expect(saw_timeout and saw_refused);
+
+    const err_sw_src =
+        \\pub const NetErr = error{ Timeout, Refused, Reset };
+        \\pub fn dial() NetErr!void { return error.Timeout; }
+        \\pub fn handle() void {
+        \\    dial() catch |err| switch (err) {
+        \\        error.Timeout => {},
+        \\        error.
+        \\    };
+        \\}
+    ;
+    const err_sw_id = try ws.openDocument("file:///tmp/w4_err_sw.zig", 1, err_sw_src);
+    const err_sw_doc = ws.getDoc(err_sw_id);
+    const sw_err_off: u32 = @intCast(std.mem.indexOf(u8, err_sw_src, "        error.\n").? + "        error.".len);
+    const sw_err_comp = try completion(arena, &ws, err_sw_id, err_sw_doc.line_index.byteOffsetToPosition(err_sw_src, sw_err_off));
+    var saw_sw_timeout = false;
+    var saw_sw_reset = false;
+    for (sw_err_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "Timeout")) saw_sw_timeout = true;
+        if (std.mem.eql(u8, it.label, "Reset")) saw_sw_reset = true;
+    }
+    try std.testing.expect(!saw_sw_timeout and saw_sw_reset);
+
+    const err_fill_src =
+        \\pub const NetErr = error{ Timeout, Refused, Reset };
+        \\pub fn dial() NetErr!void { return error.Timeout; }
+        \\pub fn handle() void {
+        \\    dial() catch |err| switch (err) {
+        \\        error.Timeout => {},
+        \\    };
+        \\}
+    ;
+    const err_fill_id = try ws.openDocument("file:///tmp/w4_err_fill.zig", 1, err_fill_src);
+    const err_fill_doc = ws.getDoc(err_fill_id);
+    const err_fill_off: u32 = @intCast(std.mem.indexOf(u8, err_fill_src, "error.Timeout =>").?);
+    const err_fill_pos = err_fill_doc.line_index.byteOffsetToPosition(err_fill_src, err_fill_off);
+    const err_fill_acts = try codeAction(arena, &ws, err_fill_id, .{ .start = err_fill_pos, .end = err_fill_pos }, &.{});
+    var saw_err_fill = false;
+    for (err_fill_acts) |a| {
+        if (std.mem.eql(u8, a.title, "Fill missing switch cases (2)")) {
+            saw_err_fill = true;
+            const txt = a.edit.?.files[0].edits[0].newText;
+            try std.testing.expect(std.mem.indexOf(u8, txt, "error.Refused => {},") != null);
+            try std.testing.expect(std.mem.indexOf(u8, txt, "error.Reset => {},") != null);
+        }
+    }
+    try std.testing.expect(saw_err_fill);
+
+    // 9. `#3212`/`#3232` `.zon` hierarchical `documentSymbols`
+    const zon_src =
+        \\.{
+        \\    .name = .demo,
+        \\    .version = "0.1.0",
+        \\    .dependencies = .{
+        \\        .foo = .{
+        \\            .path = "../foo",
+        \\        },
+        \\    },
+        \\}
+    ;
+    const zon_id = try ws.openDocument("file:///tmp/build.zig.zon", 1, zon_src);
+    const zon_syms = try documentSymbols(arena, &ws, zon_id);
+    try std.testing.expect(zon_syms.len >= 3);
+    var saw_deps_nested_path = false;
+    for (zon_syms) |sym| {
+        // Verify LSP invariant: range encloses selectionRange
+        try std.testing.expect(sym.range.start.line <= sym.selectionRange.start.line);
+        if (std.mem.eql(u8, sym.name, "dependencies")) {
+            const deps_children = sym.children orelse continue;
+            for (deps_children) |dep| {
+                if (std.mem.eql(u8, dep.name, "foo")) {
+                    const foo_children = dep.children orelse continue;
+                    for (foo_children) |fc| {
+                        if (std.mem.eql(u8, fc.name, "path")) saw_deps_nested_path = true;
+                    }
+                }
+            }
+        }
+    }
+    try std.testing.expect(saw_deps_nested_path);
+}
+
+test "Features DX P0/P1/P2: generic hover expansion, FieldEnum/DeclEnum, dot is_pub + value-vs-type + no fallthrough, token-safe unnest, namespace layout suppression" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    // 1. P0.4 & P1.3: Hover generic `sym.env_id` (`ctx.state` -> `*AppState`) & expanded generic fn signature
+    const gen_src =
+        \\pub const AppState = struct { count: u32 };
+        \\pub const User = struct { id: u64, name: []const u8 };
+        \\pub const UserRecord = struct { id: u64, name: []const u8, secret: []const u8 };
+        \\fn ContextImpl(comptime State: type, comptime StateField: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        pub const StateType = State;
+        \\        state: StateField,
+        \\        pub fn ping(self: *Self) void { _ = self; }
+        \\    };
+        \\}
+        \\pub fn Context(comptime State: type) type {
+        \\    if (State == void) return ContextImpl(void, void);
+        \\    return ContextImpl(State, *State);
+        \\}
+        \\pub fn compiledAs(comptime Model: type, comptime RowT: type) type {
+        \\    _ = Model;
+        \\    return struct {
+        \\        pub fn optional(id: u64) !?RowT { _ = id; return null; }
+        \\        fn bindArgs() void {}
+        \\    };
+        \\}
+        \\const find_user = compiledAs(UserRecord, User);
+        \\const Ctx = Context(AppState);
+        \\pub fn handle(ctx: *Ctx) !?User {
+        \\    _ = ctx.state.count;
+        \\    return find_user.optional(1);
+        \\}
+    ;
+    const gen_id = try ws.openDocument("file:///tmp/dx_gen.zig", 1, gen_src);
+    const gen_doc = ws.getDoc(gen_id);
+
+    const state_off: u32 = @intCast(std.mem.indexOf(u8, gen_src, "ctx.state.count").? + "ctx.".len);
+    const state_hov = (try hover(arena, &ws, gen_id, gen_doc.line_index.byteOffsetToPosition(gen_src, state_off))).?;
+    try std.testing.expect(std.mem.indexOf(u8, state_hov.contents.value, "*AppState") != null);
+    try std.testing.expect(std.mem.indexOf(u8, state_hov.contents.value, "*Resolved*: `type`") == null);
+
+    const opt_off: u32 = @intCast(std.mem.indexOf(u8, gen_src, "find_user.optional").? + "find_user.".len);
+    const opt_hov = (try hover(arena, &ws, gen_id, gen_doc.line_index.byteOffsetToPosition(gen_src, opt_off))).?;
+    try std.testing.expect(std.mem.indexOf(u8, opt_hov.contents.value, "pub fn optional(id: u64) !?User") != null);
+
+    // 2. P1.1: Cross-file `is_pub` filtering, value-vs-type filtering, lowercase generic type ctor, and no lexical fallthrough
+    const lib_src =
+        \\const hidden_import = @import("std");
+        \\pub const Repo = struct {
+        \\    const Self = @This();
+        \\    pub const Tag = enum { a, b };
+        \\    pool: u32,
+        \\    pub fn init(pool: u32) Repo { return .{ .pool = pool }; }
+        \\    pub fn find(self: *Repo, id: u64) u64 { _ = self; return id; }
+        \\    fn secretHelper(self: *Repo) void { _ = self; }
+        \\    fn privateStatic() void {}
+        \\};
+        \\pub fn model(comptime Schema: type) type {
+        \\    return struct {
+        \\        pub const Row = Schema;
+        \\        pub fn get(id: u64) ?Schema { _ = id; return null; }
+        \\        fn requirePk() void {}
+        \\    };
+        \\}
+    ;
+    _ = try ws.openDocument("file:///tmp/dx_lib.zig", 1, lib_src);
+
+    const caller_src =
+        \\const lib = @import("dx_lib.zig");
+        \\const UserRec = struct { id: u64, email: []const u8 };
+        \\const Users = lib.model(UserRec);
+        \\pub fn demo(repo: *lib.Repo, local_var: u32) void {
+        \\    _ = local_var;
+        \\    _ = repo.
+        \\    _ = lib.Repo.
+        \\    _ = Users.
+        \\    _ = unknown_xyz.zzz
+        \\}
+    ;
+    const caller_id = try ws.openDocument("file:///tmp/dx_caller.zig", 1, caller_src);
+    const caller_doc = ws.getDoc(caller_id);
+
+    // 2a. Value receiver `repo.`: sees field `pool` + pub method `find`; hides private `secretHelper`/`Self`, static `init`, type `Tag`
+    const repo_dot: u32 = @intCast(std.mem.indexOf(u8, caller_src, "repo.\n").? + "repo.".len);
+    const repo_comp = try completion(arena, &ws, caller_id, caller_doc.line_index.byteOffsetToPosition(caller_src, repo_dot));
+    var saw_pool = false;
+    var saw_find = false;
+    var saw_init = false;
+    var saw_tag = false;
+    var saw_secret = false;
+    var saw_self = false;
+    for (repo_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "pool")) saw_pool = true;
+        if (std.mem.eql(u8, it.label, "find")) saw_find = true;
+        if (std.mem.eql(u8, it.label, "init")) saw_init = true;
+        if (std.mem.eql(u8, it.label, "Tag")) saw_tag = true;
+        if (std.mem.eql(u8, it.label, "secretHelper")) saw_secret = true;
+        if (std.mem.eql(u8, it.label, "Self")) saw_self = true;
+    }
+    try std.testing.expect(saw_pool and saw_find);
+    try std.testing.expect(!saw_init and !saw_tag and !saw_secret and !saw_self);
+
+    // 2b. Type receiver `lib.Repo.`: sees pub `init`, `find`, `Tag`; hides field `pool` and private decls
+    const type_dot: u32 = @intCast(std.mem.indexOf(u8, caller_src, "lib.Repo.\n").? + "lib.Repo.".len);
+    const type_comp = try completion(arena, &ws, caller_id, caller_doc.line_index.byteOffsetToPosition(caller_src, type_dot));
+    var t_saw_pool = false;
+    var t_saw_init = false;
+    var t_saw_tag = false;
+    var t_saw_priv = false;
+    for (type_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "pool")) t_saw_pool = true;
+        if (std.mem.eql(u8, it.label, "init")) t_saw_init = true;
+        if (std.mem.eql(u8, it.label, "Tag")) t_saw_tag = true;
+        if (std.mem.eql(u8, it.label, "privateStatic") or std.mem.eql(u8, it.label, "Self")) t_saw_priv = true;
+    }
+    try std.testing.expect(t_saw_init and t_saw_tag);
+    try std.testing.expect(!t_saw_pool and !t_saw_priv);
+
+    // 2c. Lowercase type-constructor alias `Users.`: sees pub `get`/`Row`; hides private `requirePk`
+    const users_dot: u32 = @intCast(std.mem.indexOf(u8, caller_src, "Users.\n").? + "Users.".len);
+    const users_comp = try completion(arena, &ws, caller_id, caller_doc.line_index.byteOffsetToPosition(caller_src, users_dot));
+    var u_saw_get = false;
+    var u_saw_row = false;
+    var u_saw_req_pk = false;
+    for (users_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "get")) u_saw_get = true;
+        if (std.mem.eql(u8, it.label, "Row")) u_saw_row = true;
+        if (std.mem.eql(u8, it.label, "requirePk")) u_saw_req_pk = true;
+    }
+    try std.testing.expect(u_saw_get and u_saw_row and !u_saw_req_pk);
+
+    // 2d. No lexical fallthrough on unknown receiver (`unknown_xyz.zzz` returns 0 items, with snippets both on & off)
+    const unk_off: u32 = @intCast(std.mem.indexOf(u8, caller_src, "unknown_xyz.zzz").? + "unknown_xyz.zzz".len);
+    const unk_pos = caller_doc.line_index.byteOffsetToPosition(caller_src, unk_off);
+    const unk_comp_off = try completionWithOptions(arena, &ws, caller_id, unk_pos, .{ .enable_snippets = false });
+    try std.testing.expectEqual(@as(usize, 0), unk_comp_off.items.len);
+    const unk_comp_on = try completionWithOptions(arena, &ws, caller_id, unk_pos, .{ .enable_snippets = true });
+    try std.testing.expectEqual(@as(usize, 0), unk_comp_on.items.len);
+
+    // 3. P1.4: Token-safe Unnest code action NEVER touches comments or string literals
+    const unnest_safe_src =
+        \\const std = @import("std");
+        \\// Comment mentioning std.mem.Allocator must stay intact
+        \\pub const label = "std.mem.Allocator";
+        \\pub fn allocBuf(a: std.mem.Allocator) std.mem.Allocator {
+        \\    return a;
+        \\}
+    ;
+    const us_id = try ws.openDocument("file:///tmp/dx_unnest_safe.zig", 1, unnest_safe_src);
+    const us_doc = ws.getDoc(us_id);
+    const us_off: u32 = @intCast(std.mem.indexOf(u8, unnest_safe_src, "a: std.mem.Allocator").? + "a: std.mem.".len);
+    const us_pos = us_doc.line_index.byteOffsetToPosition(unnest_safe_src, us_off);
+    const us_acts = try codeAction(arena, &ws, us_id, .{ .start = us_pos, .end = us_pos }, &.{});
+    var saw_safe_unnest = false;
+    for (us_acts) |a| {
+        if (std.mem.eql(u8, a.title, "Unnest 'Allocator' to const Allocator = std.mem.Allocator")) {
+            saw_safe_unnest = true;
+            const edits = a.edit.?.files[0].edits;
+            // 1 alias insertion + ONLY 2 real code edits on line 3 (comment line 1 and string line 2 untouched!)
+            try std.testing.expectEqual(@as(usize, 3), edits.len);
+            try std.testing.expectEqual(@as(u32, 3), edits[1].range.start.line);
+            try std.testing.expectEqual(@as(u32, 3), edits[2].range.start.line);
+        }
+    }
+    try std.testing.expect(saw_safe_unnest);
+
+    // 4. P2.3: Suppress `*Layout*` on 0-field namespace structs & clean file-path type display
+    const ns_src =
+        \\pub const NamespaceOnly = struct {
+        \\    pub fn helper() void {}
+        \\};
+    ;
+    const ns_id = try ws.openDocument("file:///tmp/dx_ns.zig", 1, ns_src);
+    const ns_doc = ws.getDoc(ns_id);
+    const ns_off: u32 = @intCast(std.mem.indexOf(u8, ns_src, "NamespaceOnly").?);
+    const ns_hov = (try hover(arena, &ws, ns_id, ns_doc.line_index.byteOffsetToPosition(ns_src, ns_off))).?;
+    try std.testing.expect(std.mem.indexOf(u8, ns_hov.contents.value, "*Layout*") == null);
+
+    try std.testing.expectEqualStrings("Allocator", try formatCleanTypeDisplay(arena, "mem/Allocator.zig"));
+    try std.testing.expectEqualStrings("*const Io", try formatCleanTypeDisplay(arena, "*const Io.zig"));
+    try std.testing.expectEqualStrings("User", try formatCleanTypeDisplay(arena, "User"));
+
+    // 5. P0.5: `std.meta.FieldEnum` & `std.meta.DeclEnum` contextual `.tag` completion
+    const meta_src =
+        \\const std = struct {
+        \\    pub const meta = struct {
+        \\        pub fn FieldEnum(comptime T: type) type { _ = T; return enum {}; }
+        \\        pub fn DeclEnum(comptime T: type) type { _ = T; return enum {}; }
+        \\    };
+        \\};
+        \\pub const UserRec = struct {
+        \\    id: u64,
+        \\    email: []const u8,
+        \\    pub fn helper() void {}
+        \\};
+        \\pub fn Query(comptime Model: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        pub fn whereEq(self: Self, comptime field: std.meta.FieldEnum(Model)) Self { _ = field; return self; }
+        \\        pub fn pickDecl(self: Self, comptime d: std.meta.DeclEnum(Model)) Self { _ = d; return self; }
+        \\    };
+        \\}
+        \\pub fn run(q: Query(UserRec)) void {
+        \\    _ = q.whereEq(.
+        \\    _ = q.pickDecl(.
+        \\}
+    ;
+    const meta_id = try ws.openDocument("file:///tmp/dx_field_enum.zig", 1, meta_src);
+    const meta_doc = ws.getDoc(meta_id);
+
+    const fe_off: u32 = @intCast(std.mem.indexOf(u8, meta_src, "whereEq(.\n").? + "whereEq(.".len);
+    const fe_comp = try completion(arena, &ws, meta_id, meta_doc.line_index.byteOffsetToPosition(meta_src, fe_off));
+    var fe_saw_id = false;
+    var fe_saw_email = false;
+    var fe_saw_helper = false;
+    for (fe_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "id")) fe_saw_id = true;
+        if (std.mem.eql(u8, it.label, "email")) fe_saw_email = true;
+        if (std.mem.eql(u8, it.label, "helper")) fe_saw_helper = true;
+    }
+    try std.testing.expect(fe_saw_id and fe_saw_email and !fe_saw_helper);
+
+    const de_off: u32 = @intCast(std.mem.indexOf(u8, meta_src, "pickDecl(.\n").? + "pickDecl(.".len);
+    const de_comp = try completion(arena, &ws, meta_id, meta_doc.line_index.byteOffsetToPosition(meta_src, de_off));
+    var de_saw_helper = false;
+    var de_saw_id = false;
+    for (de_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "helper")) de_saw_helper = true;
+        if (std.mem.eql(u8, it.label, "id")) de_saw_id = true;
+    }
+    try std.testing.expect(de_saw_helper and !de_saw_id);
 }

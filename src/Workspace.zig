@@ -16,8 +16,15 @@ const Zir = std.zig.Zir;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Transport = @import("Transport.zig");
+const layout_mod = @import("workspace/layout.zig");
+const error_sets_mod = @import("workspace/error_sets.zig");
+const comptime_eval_mod = @import("workspace/comptime_eval.zig");
 
 const Workspace = @This();
+
+pub const TypeLayout = layout_mod.TypeLayout;
+pub const ErrorSetResult = error_sets_mod.ErrorSetResult;
+pub const ComptimeValue = comptime_eval_mod.ComptimeValue;
 
 pub const DocId = enum(u32) {
     _,
@@ -52,6 +59,7 @@ pub const ScopeKind = enum(u8) {
     container_enum,
     container_union,
     container_opaque,
+    error_set,
     function,
     block,
     test_decl,
@@ -482,6 +490,31 @@ pub const ContainerTarget = struct {
     env_id: TypeEnvId = .none,
 };
 
+pub const ExpectedEnumKind = enum(u8) {
+    enum_or_union,
+    field_enum,
+    decl_enum,
+};
+
+pub const ExpectedEnumTarget = struct {
+    doc_id: DocId,
+    scope: ScopeIndex,
+    env_id: TypeEnvId = .none,
+    kind: ExpectedEnumKind = .enum_or_union,
+};
+
+/// Reference to an anonymous struct literal `.{ .as = User, ... }` passed as a comptime argument.
+pub const StructLiteralRef = struct {
+    doc_id: DocId,
+    scope: ScopeIndex,
+    node: Ast.Node.Index,
+    env_id: TypeEnvId = .none,
+
+    pub fn eql(a: StructLiteralRef, b: StructLiteralRef) bool {
+        return a.doc_id == b.doc_id and a.scope == b.scope and a.node == b.node and a.env_id == b.env_id;
+    }
+};
+
 pub const ResolvedType = union(enum) {
     unknown,
     primitive: []const u8,
@@ -501,6 +534,7 @@ pub const ResolvedType = union(enum) {
         name: ?[]const u8 = null,
         is_slice: bool = false,
         is_const: bool = false,
+        elem_optional: bool = false,
         env_id: TypeEnvId = .none,
     },
     optional_of_container: struct {
@@ -510,6 +544,20 @@ pub const ResolvedType = union(enum) {
         env_id: TypeEnvId = .none,
     },
     error_union_of_container: struct {
+        doc_id: DocId,
+        scope: ScopeIndex,
+        name: ?[]const u8 = null,
+        env_id: TypeEnvId = .none,
+    },
+    /// Synthetic `std.meta.FieldEnum(T)` referencing container `T`'s fields.
+    field_enum_of: struct {
+        doc_id: DocId,
+        scope: ScopeIndex,
+        name: ?[]const u8 = null,
+        env_id: TypeEnvId = .none,
+    },
+    /// Synthetic `std.meta.DeclEnum(T)` referencing container `T`'s non-field declarations.
+    decl_enum_of: struct {
         doc_id: DocId,
         scope: ScopeIndex,
         name: ?[]const u8 = null,
@@ -596,12 +644,20 @@ pub const ResolvedType = union(enum) {
     pub fn elemType(self: ResolvedType) ResolvedType {
         return switch (self) {
             .pointer_to_container => |p| if (p.is_slice)
-                .{ .container = .{
-                    .doc_id = p.doc_id,
-                    .scope = p.scope,
-                    .name = p.name,
-                    .env_id = p.env_id,
-                } }
+                (if (p.elem_optional)
+                    .{ .optional_of_container = .{
+                        .doc_id = p.doc_id,
+                        .scope = p.scope,
+                        .name = p.name,
+                        .env_id = p.env_id,
+                    } }
+                else
+                    .{ .container = .{
+                        .doc_id = p.doc_id,
+                        .scope = p.scope,
+                        .name = p.name,
+                        .env_id = p.env_id,
+                    } })
             else
                 .unknown,
             .primitive => |p| blk: {
@@ -672,6 +728,7 @@ pub const ResolvedType = union(enum) {
                 ap.scope == b.pointer_to_container.scope and
                 ap.is_slice == b.pointer_to_container.is_slice and
                 ap.is_const == b.pointer_to_container.is_const and
+                ap.elem_optional == b.pointer_to_container.elem_optional and
                 ap.env_id == b.pointer_to_container.env_id,
             .optional_of_container => |ao| ao.doc_id == b.optional_of_container.doc_id and
                 ao.scope == b.optional_of_container.scope and
@@ -679,6 +736,12 @@ pub const ResolvedType = union(enum) {
             .error_union_of_container => |ae| ae.doc_id == b.error_union_of_container.doc_id and
                 ae.scope == b.error_union_of_container.scope and
                 ae.env_id == b.error_union_of_container.env_id,
+            .field_enum_of => |af| af.doc_id == b.field_enum_of.doc_id and
+                af.scope == b.field_enum_of.scope and
+                af.env_id == b.field_enum_of.env_id,
+            .decl_enum_of => |ad| ad.doc_id == b.decl_enum_of.doc_id and
+                ad.scope == b.decl_enum_of.scope and
+                ad.env_id == b.decl_enum_of.env_id,
         };
     }
 
@@ -687,18 +750,50 @@ pub const ResolvedType = union(enum) {
         return switch (self) {
             .unknown => null,
             .primitive => |p| p,
-            .container => |c| c.name orelse "container",
-            .pointer_to_container => |p| arena.print("{s}{s}{s}", .{
+            .container => |c| if (c.name) |n| cleanContainerDisplayName(n) else "container",
+            .pointer_to_container => |p| arena.print("{s}{s}{s}{s}", .{
                 if (p.is_slice) "[]" else "*",
                 if (p.is_const) "const " else "",
-                p.name orelse "container",
+                if (p.elem_optional) "?" else "",
+                if (p.name) |n| cleanContainerDisplayName(n) else "container",
             }) catch null,
-            .optional_of_container => |c| arena.print("?{s}", .{c.name orelse "container"}) catch null,
-            .error_union_of_container => |c| arena.print("!{s}", .{c.name orelse "container"}) catch null,
+            .optional_of_container => |c| arena.print("?{s}", .{
+                if (c.name) |n| cleanContainerDisplayName(n) else "container",
+            }) catch null,
+            .error_union_of_container => |c| arena.print("!{s}", .{
+                if (c.name) |n| cleanContainerDisplayName(n) else "container",
+            }) catch null,
+            .field_enum_of => |c| if (c.name) |n|
+                arena.print("FieldEnum({s})", .{cleanContainerDisplayName(n)}) catch null
+            else
+                "FieldEnum",
+            .decl_enum_of => |c| if (c.name) |n|
+                arena.print("DeclEnum({s})", .{cleanContainerDisplayName(n)}) catch null
+            else
+                "DeclEnum",
             .function => "fn",
         };
     }
 };
+
+/// Normalizes file-path container names (`mem/Allocator.zig` -> `Allocator`, `Io.zig` -> `Io`)
+/// for clean hover, inlay hint, and signature display.
+pub fn cleanContainerDisplayName(raw: []const u8) []const u8 {
+    if (raw.len == 0) return raw;
+    if (std.mem.endsWith(u8, raw, ".zig") or std.mem.endsWith(u8, raw, ".zon") or
+        std.mem.indexOfAny(u8, raw, "/\\") != null)
+    {
+        const base = std.fs.path.basename(raw);
+        if (std.mem.endsWith(u8, base, ".zig") and base.len > 4) {
+            return base[0 .. base.len - 4];
+        }
+        if (std.mem.endsWith(u8, base, ".zon") and base.len > 4) {
+            return base[0 .. base.len - 4];
+        }
+        return base;
+    }
+    return raw;
+}
 
 /// Bound compile-time argument value stored in a fixed-size `TypeEnv`.
 pub const BindingValue = union(enum) {
@@ -706,6 +801,7 @@ pub const BindingValue = union(enum) {
     bool_val: bool,
     int_val: i64,
     null_val,
+    struct_lit: StructLiteralRef,
 
     pub fn eql(a: BindingValue, b: BindingValue) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
@@ -714,6 +810,7 @@ pub const BindingValue = union(enum) {
             .bool_val => |ab| ab == b.bool_val,
             .int_val => |ai| ai == b.int_val,
             .null_val => true,
+            .struct_lit => |as| as.eql(b.struct_lit),
         };
     }
 };
@@ -767,7 +864,7 @@ pub const ScopedImportEdge = struct {
     is_file_scope: bool,
 };
 
-fn stripTypeQualifiers(raw: []const u8) []const u8 {
+pub fn stripTypeQualifiers(raw: []const u8) []const u8 {
     var s = std.mem.trimStart(u8, raw, " \t");
     while (true) {
         if (std.mem.startsWith(u8, s, "const ")) {
@@ -873,6 +970,19 @@ fn internTypeEnv(self: *Workspace, env: TypeEnv) Allocator.Error!TypeEnvId {
     const id: TypeEnvId = @fromBackingInt(@as(u32, @intCast(self.type_envs.items.len)));
     try self.type_envs.append(self.gpa, env);
     return id;
+}
+
+/// Public read-only lookup for expanding bound generic type parameters in hover signatures.
+pub fn lookupTypeEnvBinding(self: *const Workspace, env_id: TypeEnvId, name: []const u8) ?ResolvedType {
+    const bval = self.lookupTypeEnv(env_id, name) orelse return null;
+    return switch (bval) {
+        .type_val => |t| t,
+        else => null,
+    };
+}
+
+pub fn lookupTypeEnvInternal(self: *const Workspace, env_id: TypeEnvId, name: []const u8) ?BindingValue {
+    return self.lookupTypeEnv(env_id, name);
 }
 
 fn lookupTypeEnv(self: *const Workspace, env_id: TypeEnvId, name: []const u8) ?BindingValue {
@@ -1091,7 +1201,9 @@ pub fn handleWatchedFileChange(self: *Workspace, abs_path: []const u8, kind: Wat
                     }
                 }
             } else if (std.mem.endsWith(u8, normalized, ".zig") and !self.isIgnoredWatchedPath(normalized)) {
-                _ = try self.loadFileFromDisk(normalized);
+                if ((try self.loadFileFromDisk(normalized)) != null) {
+                    self.bumpRevision();
+                }
             }
         },
         .changed => {
@@ -1190,7 +1302,6 @@ pub fn openDocument(self: *Workspace, uri: []const u8, version: ?i64, text: []co
     }
 
     const path = try Transport.uriToPath(self.gpa, uri);
-    errdefer self.gpa.free(path);
 
     if (self.path_to_id.get(path)) |existing_id| {
         self.gpa.free(path);
@@ -1200,6 +1311,20 @@ pub fn openDocument(self: *Workspace, uri: []const u8, version: ?i64, text: []co
         try self.replaceDocumentSource(doc, text);
         return existing_id;
     }
+
+    return try self.insertUntrackedDocument(uri, path, version, text, true, true);
+}
+
+fn insertUntrackedDocument(
+    self: *Workspace,
+    uri: []const u8,
+    owned_path: []u8,
+    version: ?i64,
+    text: []const u8,
+    is_open: bool,
+    bump_rev: bool,
+) !DocId {
+    errdefer self.gpa.free(owned_path);
 
     const id: DocId = @fromBackingInt(@as(u32, @intCast(self.docs.items.len)));
     const doc = try self.gpa.create(Document);
@@ -1218,10 +1343,10 @@ pub fn openDocument(self: *Workspace, uri: []const u8, version: ?i64, text: []co
     doc.* = .{
         .id = id,
         .uri = uri_owned,
-        .path = path,
+        .path = owned_path,
         .source = source_z,
         .version = version,
-        .is_open = true,
+        .is_open = is_open,
         .content_hash = std.hash.Wyhash.hash(0, source_z),
         .revision = 1,
         .line_index = line_index,
@@ -1230,7 +1355,7 @@ pub fn openDocument(self: *Workspace, uri: []const u8, version: ?i64, text: []co
     try self.docs.append(self.gpa, doc);
     try self.uri_to_id.put(self.gpa, doc.uri, id);
     try self.path_to_id.put(self.gpa, doc.path, id);
-    self.bumpRevision();
+    if (bump_rev) self.bumpRevision();
     return id;
 }
 
@@ -1339,6 +1464,8 @@ fn replaceDocumentSource(self: *Workspace, doc: *Document, text: []const u8) !vo
 }
 
 /// Lazily loads a file from disk if not already tracked in memory.
+/// Read-only disk loads intentionally do NOT bump `self.revision`, preserving
+/// active `TypeEnvId` handles and revision caches during cross-file type resolution.
 pub fn loadFileFromDisk(self: *Workspace, abs_path: []const u8) !?DocId {
     if (self.path_to_id.get(abs_path)) |id| return id;
     const io = self.io orelse return null;
@@ -1349,9 +1476,14 @@ pub fn loadFileFromDisk(self: *Workspace, abs_path: []const u8) !?DocId {
     const uri = try Transport.pathToUri(self.gpa, abs_path);
     defer self.gpa.free(uri);
 
-    const id = try self.openDocument(uri, null, bytes);
-    self.getDoc(id).is_open = false;
-    return id;
+    if (self.uri_to_id.get(uri)) |existing_id| return existing_id;
+
+    const path_owned = try Transport.uriToPath(self.gpa, uri);
+    if (self.path_to_id.get(path_owned)) |existing_id| {
+        self.gpa.free(path_owned);
+        return existing_id;
+    }
+    return try self.insertUntrackedDocument(uri, path_owned, null, bytes, false, false);
 }
 
 // -----------------------------------------------------------------------------
@@ -1596,6 +1728,8 @@ const IndexBuilder = struct {
                                     else => kind,
                                 };
                                 body_scope = (try self.indexContainerNode(scope, init_n)).toOptional();
+                            } else if (init_tag == .error_set_decl) {
+                                body_scope = (try self.indexErrorSetNode(scope, init_n)).toOptional();
                             } else {
                                 if (extractImportSpecifier(tree, init_n)) |imp| {
                                     kind = .import_alias;
@@ -2003,7 +2137,88 @@ const IndexBuilder = struct {
                     for (ai.ast.elements) |el| try self.indexExpr(scope, el);
                 }
             },
+            .error_set_decl => {
+                _ = try self.indexErrorSetNode(scope, node);
+            },
+            .merge_error_sets, .error_union => {
+                const pair = tree.nodeData(node).node_and_node;
+                try self.indexExpr(scope, pair[0]);
+                try self.indexExpr(scope, pair[1]);
+            },
             else => {},
+        }
+    }
+
+    fn indexErrorSetNode(self: *IndexBuilder, parent_scope: ScopeIndex, node: Ast.Node.Index) Allocator.Error!ScopeIndex {
+        const tree = self.tree;
+        const span = self.nodeSpanBytes(node);
+        const es_scope = try self.pushScope(.{
+            .parent = parent_scope.toOptional(),
+            .kind = .error_set,
+            .start_byte = span.start,
+            .end_byte = span.end,
+            .node = node.toOptional(),
+        });
+        const pair = tree.nodeData(node).token_and_token;
+        var tok = pair[0] + 1;
+        while (tok < pair[1] and tok < tree.tokens.len) : (tok += 1) {
+            if (tree.tokenTag(tok) == .identifier) {
+                try self.addDecl(es_scope, .{
+                    .name = tree.tokenSlice(tok),
+                    .kind = .enum_field,
+                    .is_pub = true,
+                    .scope = es_scope,
+                    .node = node,
+                    .name_token = tok,
+                });
+            }
+        }
+        return es_scope;
+    }
+
+    fn indexZonNode(self: *IndexBuilder, scope: ScopeIndex, node: Ast.Node.Index) Allocator.Error!void {
+        const tree = self.tree;
+        var sbuf: [2]Ast.Node.Index = undefined;
+        const si = tree.fullStructInit(&sbuf, node) orelse return;
+        for (si.ast.fields) |val_node| {
+            const val_first = tree.firstToken(val_node);
+            if (val_first < 2) continue;
+            if (tree.tokenTag(val_first - 1) != .equal) continue;
+            const name_tok = val_first - 2;
+            const ntag = tree.tokenTag(name_tok);
+            if (ntag != .identifier) continue;
+
+            const raw_name = tree.tokenSlice(name_tok);
+            const clean_name = if (raw_name.len >= 3 and std.mem.startsWith(u8, raw_name, "@\"") and raw_name[raw_name.len - 1] == '"')
+                raw_name[2 .. raw_name.len - 1]
+            else
+                raw_name;
+
+            var child_scope: OptionalScope = .none;
+            var nested_buf: [2]Ast.Node.Index = undefined;
+            if (tree.fullStructInit(&nested_buf, val_node) != null) {
+                const span = self.nodeSpanBytes(val_node);
+                const sub = try self.pushScope(.{
+                    .parent = scope.toOptional(),
+                    .kind = .container_struct,
+                    .start_byte = span.start,
+                    .end_byte = span.end,
+                    .node = val_node.toOptional(),
+                });
+                try self.indexZonNode(sub, val_node);
+                child_scope = sub.toOptional();
+            }
+
+            try self.addDecl(scope, .{
+                .name = clean_name,
+                .kind = .container_field,
+                .is_pub = true,
+                .scope = scope,
+                .body_scope = child_scope,
+                .node = val_node,
+                .name_token = name_tok,
+                .init_node = val_node.toOptional(),
+            });
         }
     }
 
@@ -2182,6 +2397,11 @@ fn buildDocumentIndex(gpa: Allocator, tree: *const Ast) !DocumentIndex {
 
     if (tree.mode == .zig) {
         try builder.indexContainerMembers(root_scope, tree.rootDecls());
+    } else if (tree.mode == .zon) {
+        const decls = tree.rootDecls();
+        if (decls.len > 0) {
+            try builder.indexZonNode(root_scope, decls[0]);
+        }
     }
 
     return try builder.finish();
@@ -2410,7 +2630,7 @@ pub fn enclosingContainerScope(index: *const DocumentIndex, start_scope: ScopeIn
     return .root;
 }
 
-const max_resolve_depth: u8 = 24;
+pub const max_resolve_depth: u8 = 24;
 
 /// Memoized, bounded-depth expression type resolver (public backwards-compatible entry).
 pub fn resolveExprType(
@@ -2421,6 +2641,17 @@ pub fn resolveExprType(
     depth: u8,
 ) Allocator.Error!ResolvedType {
     return try self.resolveExprTypeWithEnv(doc_id, scope, expr_node, .none, depth);
+}
+
+pub fn resolveExprTypeWithEnvInternal(
+    self: *Workspace,
+    doc_id: DocId,
+    scope: ScopeIndex,
+    expr_node: Ast.Node.Index,
+    env_id: TypeEnvId,
+    depth: u8,
+) Allocator.Error!ResolvedType {
+    return try self.resolveExprTypeWithEnv(doc_id, scope, expr_node, env_id, depth);
 }
 
 fn resolveExprTypeWithEnv(
@@ -2444,7 +2675,10 @@ fn resolveExprTypeWithEnv(
     if (self.expr_cache.get(cache_key)) |cached| return cached;
 
     const result = try self.resolveExprTypeUncached(doc_id, scope, expr_node, env_id, depth);
-    try self.expr_cache.put(self.gpa, cache_key, result);
+    // P0.3: Never poison `expr_cache` with a depth-truncated `.unknown` computed at `depth > 0`.
+    if (result != .unknown or depth == 0) {
+        try self.expr_cache.put(self.gpa, cache_key, result);
+    }
     return result;
 }
 
@@ -2469,7 +2703,7 @@ fn resolveExprTypeUncached(
                         .type_val => |t| return t,
                         .bool_val => return .{ .primitive = "bool" },
                         .int_val => return .{ .primitive = "comptime_int" },
-                        .null_val => return .unknown,
+                        .null_val, .struct_lit => return .unknown,
                     }
                 }
             }
@@ -2487,8 +2721,23 @@ fn resolveExprTypeUncached(
 
         .field_access => {
             const pair = tree.nodeData(expr_node).node_and_token;
+            const raw_field = tree.tokenSlice(pair[1]);
+            // Fixed-pattern Zig 0.17 `@typeInfo(T).<variant>.<prop>` unwrapping (incl. `.@"fn".return_type`).
+            if (try comptime_eval_mod.resolveTypeInfoFieldAccess(self, doc_id, scope, env_id, pair[0], raw_field, depth + 1)) |ti_ty| {
+                return ti_ty;
+            }
+            // Payload field access inside `switch (@typeInfo(T))` (e.g. `.error_union => |eu| eu.payload`).
+            if (try comptime_eval_mod.resolveTypeInfoSwitchCaptureField(self, doc_id, scope, env_id, pair[0], raw_field, depth + 1)) |cap_ty| {
+                return cap_ty;
+            }
+            // Anonymous comptime struct literal field projection (e.g. `spec.as` in `CompiledQuery`).
+            const field_name = stripQuotedIdent(raw_field);
+            if (try comptime_eval_mod.resolveStructLitRef(self, doc_id, scope, env_id, pair[0], depth + 1)) |sl| {
+                if (try comptime_eval_mod.lookupStructLitField(self, sl, field_name)) |val_node| {
+                    return try self.resolveExprTypeWithEnv(sl.doc_id, sl.scope, val_node, sl.env_id, depth + 1);
+                }
+            }
             const lhs_ty = try self.resolveExprTypeWithEnv(doc_id, scope, pair[0], env_id, depth + 1);
-            const field_name = tree.tokenSlice(pair[1]);
             const target = lhs_ty.containerTarget() orelse return .unknown;
             const target_idx = try self.ensureIndex(target.doc_id);
             const member_decl = lookupMember(target_idx, target.scope, field_name) orelse return .unknown;
@@ -2501,14 +2750,35 @@ fn resolveExprTypeUncached(
             const callee_ty = try self.resolveExprTypeWithEnv(doc_id, scope, call.ast.fn_expr, env_id, depth + 1);
             switch (callee_ty) {
                 .function => |sym| {
-                    const call_env = try self.bindGenericCallFromAst(doc_id, scope, env_id, sym, call.ast.params, depth + 1);
-                    const ret = try self.resolveFnCallReturnTypeWithEnv(sym.doc_id, sym.decl_index, call_env, depth + 1);
-                    if (ret != .unknown) return ret;
-                    // Zig 0.17 `std.meta` reflection intrinsics (`Child`, `Elem`, `Tag`, `BackingInt`).
-                    if (call.ast.params.len == 1) {
-                        return try self.resolveStdMetaCall(doc_id, scope, env_id, sym, call.ast.params[0], depth + 1);
+                    var is_method_call = false;
+                    if (tree.nodeTag(call.ast.fn_expr) == .field_access and !(try self.isGenericTypeConstructor(sym))) {
+                        const recv_node = tree.nodeData(call.ast.fn_expr).node_and_token[0];
+                        is_method_call = !(try self.isNodeTypeOrNamespace(doc_id, scope, env_id, recv_node, 0));
                     }
-                    return .unknown;
+                    // `std.MultiArrayList(T).items(.field)` & `.slice().items(.field)` inference (guarded).
+                    if (call.ast.params.len == 1 and tree.nodeTag(call.ast.params[0]) == .enum_literal) {
+                        const field_name = stripQuotedIdent(tree.tokenSlice(tree.nodeMainToken(call.ast.params[0])));
+                        if (try comptime_eval_mod.resolveMultiArrayListItems(self, sym, field_name, depth + 1)) |slice_ty| {
+                            return slice_ty;
+                        }
+                    }
+                    // `std.meta.FieldEnum(T)` & `std.meta.DeclEnum(T)` return `@Enum(...)` in stdlib,
+                    // so intercept them before generic body evaluation returns `.primitive = "type"`.
+                    if (call.ast.params.len == 1 and try comptime_eval_mod.isStdMetaSpecialHelper(self, sym)) {
+                        const special = try comptime_eval_mod.resolveStdMetaCall(self, doc_id, scope, env_id, sym, call.ast.params[0], depth + 1);
+                        if (special != .unknown) return special;
+                    }
+                    const call_env = try self.bindGenericCallFromAst(doc_id, scope, env_id, sym, call.ast.params, is_method_call, depth + 1);
+                    const ret = try self.resolveFnCallReturnTypeWithEnv(sym.doc_id, sym.decl_index, call_env, depth + 1);
+                    if (ret != .unknown and !(ret == .primitive and std.mem.eql(u8, ret.primitive, "type"))) {
+                        return ret;
+                    }
+                    // Zig 0.17 `std.meta` reflection intrinsics (`Child`, `Elem`, `Tag`, `BackingInt`, `FieldEnum`, `DeclEnum`).
+                    if (call.ast.params.len == 1) {
+                        const meta_ty = try comptime_eval_mod.resolveStdMetaCall(self, doc_id, scope, env_id, sym, call.ast.params[0], depth + 1);
+                        if (meta_ty != .unknown) return meta_ty;
+                    }
+                    return ret;
                 },
                 else => return .unknown,
             }
@@ -2518,9 +2788,14 @@ fn resolveExprTypeUncached(
             const bname = tree.tokenSlice(tree.nodeMainToken(expr_node));
             if (std.mem.eql(u8, bname, "@This")) {
                 const cscope = enclosingContainerScope(index, scope);
+                const cname: ?[]const u8 = if (cscope == .root)
+                    cleanContainerDisplayName(self.getDoc(doc_id).path)
+                else
+                    self.containerName(doc_id, cscope);
                 return .{ .container = .{
                     .doc_id = doc_id,
                     .scope = cscope,
+                    .name = cname,
                     .env_id = if (isInsideFunctionScope(index, cscope)) env_id else .none,
                 } };
             }
@@ -2530,7 +2805,7 @@ fn resolveExprTypeUncached(
                     return .{ .container = .{
                         .doc_id = target_doc,
                         .scope = .root,
-                        .name = imp.specifier,
+                        .name = cleanContainerDisplayName(imp.specifier),
                     } };
                 }
             }
@@ -2620,9 +2895,11 @@ fn resolveExprTypeUncached(
                     if (env_id == .none) {
                         if (compactNodeSource(tree, expr_node)) |src| break :blk .{ .primitive = src };
                     }
-                    // When instantiated via `TypeEnv`, preserve common primitive slices cleanly.
-                    if (is_seq and std.mem.eql(u8, p, "u8")) {
-                        break :blk .{ .primitive = if (pt.const_token != null) "[]const u8" else "[]u8" };
+                    // When instantiated via `TypeEnv`, wrap concrete primitive slice/ptr cleanly.
+                    if (is_seq) {
+                        if (wrapPrimitiveSlice(p, pt.const_token != null)) |wrapped| break :blk .{ .primitive = wrapped };
+                    } else {
+                        if (wrapPrimitivePtr(p, pt.const_token != null)) |wrapped| break :blk .{ .primitive = wrapped };
                     }
                     break :blk if (compactNodeSource(tree, expr_node)) |src| .{ .primitive = src } else .unknown;
                 },
@@ -2724,6 +3001,10 @@ fn resolveExprTypeUncached(
 
         .array_access => {
             const pair = tree.nodeData(expr_node).node_and_node;
+            // Fixed-pattern Zig 0.17 SoA `@typeInfo(T).@"struct".field_types[i]` unwrapping.
+            if (try comptime_eval_mod.resolveTypeInfoFieldTypesIndex(self, doc_id, scope, env_id, pair[0], pair[1], depth + 1)) |ft_ty| {
+                return ft_ty;
+            }
             const lhs_ty = try self.resolveExprTypeWithEnv(doc_id, scope, pair[0], env_id, depth + 1);
             return lhs_ty.elemType();
         },
@@ -2737,7 +3018,7 @@ fn resolveExprTypeUncached(
         .if_simple, .@"if" => {
             const fi = tree.fullIf(expr_node) orelse return .unknown;
             var budget: u32 = 32;
-            const cond_val = try self.evalComptimeValue(doc_id, scope, env_id, fi.ast.cond_expr, depth + 1, &budget);
+            const cond_val = try comptime_eval_mod.evalComptimeValue(self, doc_id, scope, env_id, fi.ast.cond_expr, depth + 1, &budget);
             switch (cond_val) {
                 .bool_val => |b| {
                     if (b) {
@@ -2770,8 +3051,13 @@ fn resolveExprTypeUncached(
 
         .@"switch", .switch_comma => {
             const sw = tree.fullSwitch(expr_node) orelse return .unknown;
+            // Container/type-tag `switch (@typeInfo(T))` branching (e.g. `TxPayload`, `wing.Context`).
+            if (try comptime_eval_mod.matchTypeInfoSwitchCase(self, doc_id, scope, env_id, sw, depth + 1)) |matched_case| {
+                const cscope = findScopeAt(index, tree.tokenStart(tree.firstToken(matched_case.ast.target_expr)));
+                return try self.resolveExprTypeWithEnv(doc_id, cscope, matched_case.ast.target_expr, env_id, depth + 1);
+            }
             var budget: u32 = 32;
-            const cond_val = try self.evalComptimeValue(doc_id, scope, env_id, sw.ast.condition, depth + 1, &budget);
+            const cond_val = try comptime_eval_mod.evalComptimeValue(self, doc_id, scope, env_id, sw.ast.condition, depth + 1, &budget);
             if (cond_val != .unknown) {
                 var else_case: ?Ast.Node.Index = null;
                 for (sw.ast.cases) |case_node| {
@@ -2781,8 +3067,8 @@ fn resolveExprTypeUncached(
                         continue;
                     }
                     for (sc.ast.values) |v| {
-                        const cv = try self.evalComptimeValue(doc_id, scope, env_id, v, depth + 1, &budget);
-                        if (comptimeValuesEqual(cond_val, cv)) {
+                        const cv = try comptime_eval_mod.evalComptimeValue(self, doc_id, scope, env_id, v, depth + 1, &budget);
+                        if (comptime_eval_mod.comptimeValuesEqual(cond_val, cv)) {
                             const cscope = findScopeAt(index, tree.tokenStart(tree.firstToken(sc.ast.target_expr)));
                             return try self.resolveExprTypeWithEnv(doc_id, cscope, sc.ast.target_expr, env_id, depth + 1);
                         }
@@ -2808,6 +3094,10 @@ fn resolveExprTypeUncached(
 
         .grouped_expression => {
             return try self.resolveExprTypeWithEnv(doc_id, scope, tree.nodeData(expr_node).node_and_token[0], env_id, depth + 1);
+        },
+
+        .@"comptime" => {
+            return try self.resolveExprTypeWithEnv(doc_id, scope, tree.nodeData(expr_node).node, env_id, depth + 1);
         },
 
         .struct_init_one, .struct_init_one_comma, .struct_init, .struct_init_comma => {
@@ -2852,13 +3142,28 @@ fn resolveExprTypeUncached(
         .enum_literal => {
             const main_tok = tree.nodeMainToken(expr_node);
             if (main_tok > 0) {
-                if (try self.resolveExpectedEnumContainerDepth(doc_id, tree.tokenStart(main_tok - 1), depth + 1)) |ct| {
-                    return .{ .container = .{
-                        .doc_id = ct.doc_id,
-                        .scope = ct.scope,
-                        .name = self.containerName(ct.doc_id, ct.scope),
-                        .env_id = ct.env_id,
-                    } };
+                if (try self.resolveExpectedEnumTargetDepth(doc_id, tree.tokenStart(main_tok - 1), depth + 1)) |et| {
+                    const cname = self.containerName(et.doc_id, et.scope);
+                    return switch (et.kind) {
+                        .enum_or_union => .{ .container = .{
+                            .doc_id = et.doc_id,
+                            .scope = et.scope,
+                            .name = cname,
+                            .env_id = et.env_id,
+                        } },
+                        .field_enum => .{ .field_enum_of = .{
+                            .doc_id = et.doc_id,
+                            .scope = et.scope,
+                            .name = cname,
+                            .env_id = et.env_id,
+                        } },
+                        .decl_enum => .{ .decl_enum_of = .{
+                            .doc_id = et.doc_id,
+                            .scope = et.scope,
+                            .name = cname,
+                            .env_id = et.env_id,
+                        } },
+                    };
                 }
             }
             return .unknown;
@@ -2886,6 +3191,17 @@ fn resolveExprTypeUncached(
         .string_literal, .multiline_string_literal => return .{ .primitive = "[]const u8" },
         .char_literal => return .{ .primitive = "u8" },
 
+        .error_set_decl => {
+            if (findScopeByNode(tree, index, expr_node)) |sidx| {
+                return .{ .container = .{
+                    .doc_id = doc_id,
+                    .scope = sidx,
+                    .env_id = env_id,
+                } };
+            }
+            return .unknown;
+        },
+
         else => {
             if (isContainerDeclTag(tag)) {
                 if (findScopeByNode(tree, index, expr_node)) |sidx| {
@@ -2901,7 +3217,7 @@ fn resolveExprTypeUncached(
     }
 }
 
-fn extractStringLiteral(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
+pub fn extractStringLiteral(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
     if (tree.nodeTag(node) != .string_literal) return null;
     const raw = tree.tokenSlice(tree.nodeMainToken(node));
     if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return null;
@@ -2919,6 +3235,10 @@ fn isInsideFunctionScope(index: *const DocumentIndex, start_scope: ScopeIndex) b
 }
 
 /// Resolves the explicit backing integer of an `enum(T)` or `packed struct(T)` / `packed union(T)` container.
+pub fn resolveContainerBackingIntInternal(self: *Workspace, ct: ContainerTarget, depth: u8) Allocator.Error!ResolvedType {
+    return try self.resolveContainerBackingInt(ct, depth);
+}
+
 fn resolveContainerBackingInt(self: *Workspace, ct: ContainerTarget, depth: u8) Allocator.Error!ResolvedType {
     if (depth >= max_resolve_depth) return .unknown;
     const tree = try self.ensureAst(ct.doc_id);
@@ -2935,98 +3255,160 @@ fn resolveContainerBackingInt(self: *Workspace, ct: ContainerTarget, depth: u8) 
     return if (sc.kind == .container_enum) .{ .primitive = "usize" } else .unknown;
 }
 
-/// Handles Zig 0.17 `std.meta.Child`, `Elem`, `Tag`, and `BackingInt` reflection helpers
-/// when their `@typeInfo`-based bodies cannot be evaluated purely syntactically.
-fn resolveStdMetaCall(
+pub fn stripQuotedIdent(raw: []const u8) []const u8 {
+    if (raw.len >= 3 and raw[0] == '@' and raw[1] == '"' and raw[raw.len - 1] == '"') {
+        return raw[2 .. raw.len - 1];
+    }
+    return raw;
+}
+
+pub fn wrapPrimitiveSliceInternal(prim: []const u8, is_const: bool) ?[]const u8 {
+    return wrapPrimitiveSlice(prim, is_const);
+}
+
+fn wrapPrimitiveSlice(prim: []const u8, is_const: bool) ?[]const u8 {
+    const Entry = struct { p: []const u8, mut_s: []const u8, const_s: []const u8 };
+    const table = [_]Entry{
+        .{ .p = "u8", .mut_s = "[]u8", .const_s = "[]const u8" },
+        .{ .p = "u16", .mut_s = "[]u16", .const_s = "[]const u16" },
+        .{ .p = "u32", .mut_s = "[]u32", .const_s = "[]const u32" },
+        .{ .p = "u64", .mut_s = "[]u64", .const_s = "[]const u64" },
+        .{ .p = "u128", .mut_s = "[]u128", .const_s = "[]const u128" },
+        .{ .p = "usize", .mut_s = "[]usize", .const_s = "[]const usize" },
+        .{ .p = "i8", .mut_s = "[]i8", .const_s = "[]const i8" },
+        .{ .p = "i16", .mut_s = "[]i16", .const_s = "[]const i16" },
+        .{ .p = "i32", .mut_s = "[]i32", .const_s = "[]const i32" },
+        .{ .p = "i64", .mut_s = "[]i64", .const_s = "[]const i64" },
+        .{ .p = "i128", .mut_s = "[]i128", .const_s = "[]const i128" },
+        .{ .p = "isize", .mut_s = "[]isize", .const_s = "[]const isize" },
+        .{ .p = "f16", .mut_s = "[]f16", .const_s = "[]const f16" },
+        .{ .p = "f32", .mut_s = "[]f32", .const_s = "[]const f32" },
+        .{ .p = "f64", .mut_s = "[]f64", .const_s = "[]const f64" },
+        .{ .p = "f128", .mut_s = "[]f128", .const_s = "[]const f128" },
+        .{ .p = "bool", .mut_s = "[]bool", .const_s = "[]const bool" },
+        .{ .p = "[]const u8", .mut_s = "[][]const u8", .const_s = "[]const []const u8" },
+        .{ .p = "[]u8", .mut_s = "[][]u8", .const_s = "[]const []u8" },
+    };
+    for (table) |e| {
+        if (std.mem.eql(u8, prim, e.p)) return if (is_const) e.const_s else e.mut_s;
+    }
+    return null;
+}
+
+fn wrapPrimitivePtr(prim: []const u8, is_const: bool) ?[]const u8 {
+    const Entry = struct { p: []const u8, mut_p: []const u8, const_p: []const u8 };
+    const table = [_]Entry{
+        .{ .p = "u8", .mut_p = "*u8", .const_p = "*const u8" },
+        .{ .p = "u16", .mut_p = "*u16", .const_p = "*const u16" },
+        .{ .p = "u32", .mut_p = "*u32", .const_p = "*const u32" },
+        .{ .p = "u64", .mut_p = "*u64", .const_p = "*const u64" },
+        .{ .p = "usize", .mut_p = "*usize", .const_p = "*const usize" },
+        .{ .p = "i8", .mut_p = "*i8", .const_p = "*const i8" },
+        .{ .p = "i16", .mut_p = "*i16", .const_p = "*const i16" },
+        .{ .p = "i32", .mut_p = "*i32", .const_p = "*const i32" },
+        .{ .p = "i64", .mut_p = "*i64", .const_p = "*const i64" },
+        .{ .p = "isize", .mut_p = "*isize", .const_p = "*const isize" },
+        .{ .p = "f32", .mut_p = "*f32", .const_p = "*const f32" },
+        .{ .p = "f64", .mut_p = "*f64", .const_p = "*const f64" },
+        .{ .p = "bool", .mut_p = "*bool", .const_p = "*const bool" },
+    };
+    for (table) |e| {
+        if (std.mem.eql(u8, prim, e.p)) return if (is_const) e.const_p else e.mut_p;
+    }
+    return null;
+}
+
+/// Returns true if AST `node` denotes a type/module namespace (e.g. `std.mem`, `Point`, `ArrayList(u8)`)
+/// rather than a value receiver (`allocator`, `list`, `mal.slice()`).
+fn isNodeTypeOrNamespace(
     self: *Workspace,
-    caller_doc: DocId,
-    caller_scope: ScopeIndex,
-    caller_env: TypeEnvId,
-    callee: SymbolRef,
-    arg_node: Ast.Node.Index,
+    doc_id: DocId,
+    scope: ScopeIndex,
+    env_id: TypeEnvId,
+    node: Ast.Node.Index,
     depth: u8,
-) Allocator.Error!ResolvedType {
-    if (depth >= max_resolve_depth) return .unknown;
-    const callee_idx = try self.ensureIndex(callee.doc_id);
-    const callee_name = callee_idx.decls[@backingInt(callee.decl_index)].name;
-
-    if (std.mem.eql(u8, callee_name, "Child") or std.mem.eql(u8, callee_name, "Elem")) {
-        const arg_ty = try self.resolveExprTypeWithEnv(caller_doc, caller_scope, arg_node, caller_env, depth + 1);
-        return switch (arg_ty) {
-            .pointer_to_container => |p| if (p.is_slice) arg_ty.elemType() else arg_ty.deref(),
-            .optional_of_container => arg_ty.unwrapOptional(),
-            .error_union_of_container => arg_ty.unwrapErrorUnion(),
-            .primitive => blk: {
-                const el = arg_ty.elemType();
-                if (el != .unknown) break :blk el;
-                const dr = arg_ty.deref();
-                if (dr != .unknown) break :blk dr;
-                const un = arg_ty.unwrapPayload();
-                if (!un.eql(arg_ty)) break :blk un;
-                break :blk .unknown;
-            },
-            else => .unknown,
-        };
-    }
-
-    if (std.mem.eql(u8, callee_name, "BackingInt")) {
-        const arg_ty = try self.resolveExprTypeWithEnv(caller_doc, caller_scope, arg_node, caller_env, depth + 1);
-        if (arg_ty.containerTarget()) |ct| {
-            return try self.resolveContainerBackingInt(ct, depth + 1);
-        }
-        return .unknown;
-    }
-
-    if (std.mem.eql(u8, callee_name, "Tag")) {
-        const arg_ty = try self.resolveExprTypeWithEnv(caller_doc, caller_scope, arg_node, caller_env, depth + 1);
-        const ct = arg_ty.containerTarget() orelse return .unknown;
-        const tidx = try self.ensureIndex(ct.doc_id);
-        const sc = tidx.scopes[@backingInt(ct.scope)];
-        if (sc.kind == .container_union) {
-            const ttree = try self.ensureAst(ct.doc_id);
-            if (sc.node.unwrap()) |cnode| {
-                var buf: [2]Ast.Node.Index = undefined;
-                if (ttree.fullContainerDecl(&buf, cnode)) |cd| {
-                    if (cd.ast.arg.unwrap()) |tag_node| {
-                        const pscope = sc.parent.unwrap() orelse .root;
-                        const tag_ty = try self.resolveExprTypeWithEnv(ct.doc_id, pscope, tag_node, ct.env_id, depth + 1);
-                        if (tag_ty != .unknown) return tag_ty;
-                    }
+) Allocator.Error!bool {
+    if (depth >= 8) return false;
+    const tree = try self.ensureAst(doc_id);
+    const index = try self.ensureIndex(doc_id);
+    switch (tree.nodeTag(node)) {
+        .identifier => {
+            const name = tree.tokenSlice(tree.nodeMainToken(node));
+            if (env_id != .none) {
+                if (self.lookupTypeEnv(env_id, name)) |bv| {
+                    if (bv == .type_val) return true;
                 }
             }
-            return arg_ty;
-        }
-        return .unknown;
+            if (std.zig.primitives.isPrimitive(name)) return true;
+            if (lookupInScopeChain(index, scope, name)) |didx| {
+                return try self.isDeclTypeOrNamespace(doc_id, index.decls[@backingInt(didx)], depth + 1);
+            }
+            return false;
+        },
+        .field_access => {
+            const pair = tree.nodeData(node).node_and_token;
+            const lhs_ty = try self.resolveExprTypeWithEnv(doc_id, scope, pair[0], env_id, depth + 1);
+            const ct = lhs_ty.containerTarget() orelse return false;
+            const tidx = try self.ensureIndex(ct.doc_id);
+            const mdecl = lookupMember(tidx, ct.scope, stripQuotedIdent(tree.tokenSlice(pair[1]))) orelse return false;
+            return try self.isDeclTypeOrNamespace(ct.doc_id, tidx.decls[@backingInt(mdecl)], depth + 1);
+        },
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+            const bname = tree.tokenSlice(tree.nodeMainToken(node));
+            return std.mem.eql(u8, bname, "@This") or std.mem.eql(u8, bname, "@import") or
+                std.mem.eql(u8, bname, "@TypeOf") or std.mem.eql(u8, bname, "@FieldType");
+        },
+        .call_one, .call_one_comma, .call, .call_comma => {
+            var cbuf: [1]Ast.Node.Index = undefined;
+            const call = tree.fullCall(&cbuf, node) orelse return false;
+            const callee = try self.resolveExprTypeWithEnv(doc_id, scope, call.ast.fn_expr, env_id, depth + 1);
+            if (callee == .function) return try self.isGenericTypeConstructor(callee.function);
+            return false;
+        },
+        .grouped_expression => return try self.isNodeTypeOrNamespace(doc_id, scope, env_id, tree.nodeData(node).node_and_token[0], depth + 1),
+        else => return isContainerDeclTag(tree.nodeTag(node)),
     }
-
-    return .unknown;
 }
 
-// -----------------------------------------------------------------------------
-// Bounded Comptime Evaluator (Strict Step & Depth Caps, Zero Hang Risk)
-// -----------------------------------------------------------------------------
-
-const ComptimeValue = union(enum) {
-    unknown,
-    bool_val: bool,
-    int_val: i64,
-    null_val,
-    type_val: ResolvedType,
-};
-
-fn comptimeValuesEqual(a: ComptimeValue, b: ComptimeValue) bool {
-    if (a == .unknown or b == .unknown) return false;
-    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
-    return switch (a) {
-        .unknown => false,
-        .bool_val => |ab| ab == b.bool_val,
-        .int_val => |ai| ai == b.int_val,
-        .null_val => true,
-        .type_val => |at| at.eql(b.type_val),
-    };
+fn isFnParamAnytype(self: *Workspace, sym: SymbolRef, param_index: u32) Allocator.Error!bool {
+    const tree = try self.ensureAst(sym.doc_id);
+    const index = try self.ensureIndex(sym.doc_id);
+    const decl = index.decls[@backingInt(sym.decl_index)];
+    if (decl.kind != .function) return false;
+    const proto_node = if (tree.nodeTag(decl.node) == .fn_decl)
+        tree.nodeData(decl.node).node_and_node[0]
+    else
+        decl.node;
+    var pbuf: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&pbuf, proto_node) orelse return false;
+    var it = proto.iterate(tree);
+    var i: u32 = 0;
+    while (it.next()) |param| : (i += 1) {
+        if (i == param_index) {
+            return param.type_expr == null and param.anytype_ellipsis3 != null;
+        }
+    }
+    return false;
 }
 
-fn evalComptimeValue(
+pub fn firstBoundContainerInEnvInternal(self: *const Workspace, env_id: TypeEnvId) ?ResolvedType {
+    return self.firstBoundContainerInEnv(env_id);
+}
+
+fn firstBoundContainerInEnv(self: *const Workspace, env_id: TypeEnvId) ?ResolvedType {
+    if (env_id == .none) return null;
+    const idx = @backingInt(env_id);
+    if (idx >= self.type_envs.items.len) return null;
+    const env = &self.type_envs.items[idx];
+    for (env.bindings[0..env.len]) |e| {
+        if (e.value == .type_val) {
+            if (e.value.type_val.containerTarget() != null) return e.value.type_val;
+        }
+    }
+    return null;
+}
+
+pub fn evalComptimeValueInternal(
     self: *Workspace,
     doc_id: DocId,
     scope: ScopeIndex,
@@ -3035,181 +3417,7 @@ fn evalComptimeValue(
     depth: u8,
     budget: *u32,
 ) Allocator.Error!ComptimeValue {
-    if (depth >= max_resolve_depth or budget.* == 0) return .unknown;
-    budget.* -= 1;
-
-    const tree = try self.ensureAst(doc_id);
-    const index = try self.ensureIndex(doc_id);
-    const tag = tree.nodeTag(node);
-
-    switch (tag) {
-        .identifier => {
-            const name = tree.tokenSlice(tree.nodeMainToken(node));
-            if (env_id != .none) {
-                if (self.lookupTypeEnv(env_id, name)) |bval| {
-                    return switch (bval) {
-                        .type_val => |t| .{ .type_val = t },
-                        .bool_val => |b| .{ .bool_val = b },
-                        .int_val => |i| .{ .int_val = i },
-                        .null_val => .null_val,
-                    };
-                }
-            }
-            if (std.mem.eql(u8, name, "true")) return .{ .bool_val = true };
-            if (std.mem.eql(u8, name, "false")) return .{ .bool_val = false };
-            if (std.mem.eql(u8, name, "null")) return .null_val;
-            if (std.zig.primitives.isPrimitive(name)) return .{ .type_val = .{ .primitive = name } };
-
-            if (lookupInScopeChain(index, scope, name)) |didx| {
-                const d = index.decls[@backingInt(didx)];
-                if (d.kind == .constant) {
-                    if (d.init_node.unwrap()) |init_n| {
-                        const cv = try self.evalComptimeValue(doc_id, d.scope, env_id, init_n, depth + 1, budget);
-                        if (cv != .unknown) return cv;
-                    }
-                }
-                const ty = try self.resolveDeclTypeWithEnv(doc_id, didx, env_id, depth + 1);
-                if (ty != .unknown) return .{ .type_val = ty };
-            }
-            return .unknown;
-        },
-
-        .number_literal => {
-            const raw = tree.tokenSlice(tree.nodeMainToken(node));
-            const val = std.fmt.parseInt(i64, raw, 0) catch return .unknown;
-            return .{ .int_val = val };
-        },
-
-        .grouped_expression => {
-            return try self.evalComptimeValue(doc_id, scope, env_id, tree.nodeData(node).node_and_token[0], depth + 1, budget);
-        },
-
-        .@"comptime" => {
-            return try self.evalComptimeValue(doc_id, scope, env_id, tree.nodeData(node).node, depth + 1, budget);
-        },
-
-        .bool_not => {
-            const inner = try self.evalComptimeValue(doc_id, scope, env_id, tree.nodeData(node).node, depth + 1, budget);
-            return if (inner == .bool_val) .{ .bool_val = !inner.bool_val } else .unknown;
-        },
-
-        .negation => {
-            const inner = try self.evalComptimeValue(doc_id, scope, env_id, tree.nodeData(node).node, depth + 1, budget);
-            if (inner == .int_val and inner.int_val != std.math.minInt(i64)) {
-                return .{ .int_val = -inner.int_val };
-            }
-            return .unknown;
-        },
-
-        .bool_and => {
-            const pair = tree.nodeData(node).node_and_node;
-            const lhs = try self.evalComptimeValue(doc_id, scope, env_id, pair[0], depth + 1, budget);
-            if (lhs != .bool_val) return .unknown;
-            if (!lhs.bool_val) return .{ .bool_val = false };
-            const rhs = try self.evalComptimeValue(doc_id, scope, env_id, pair[1], depth + 1, budget);
-            return if (rhs == .bool_val) rhs else .unknown;
-        },
-
-        .bool_or => {
-            const pair = tree.nodeData(node).node_and_node;
-            const lhs = try self.evalComptimeValue(doc_id, scope, env_id, pair[0], depth + 1, budget);
-            if (lhs != .bool_val) return .unknown;
-            if (lhs.bool_val) return .{ .bool_val = true };
-            const rhs = try self.evalComptimeValue(doc_id, scope, env_id, pair[1], depth + 1, budget);
-            return if (rhs == .bool_val) rhs else .unknown;
-        },
-
-        .equal_equal, .bang_equal => {
-            const pair = tree.nodeData(node).node_and_node;
-            const lhs = try self.evalComptimeValue(doc_id, scope, env_id, pair[0], depth + 1, budget);
-            const rhs = try self.evalComptimeValue(doc_id, scope, env_id, pair[1], depth + 1, budget);
-            if (lhs == .unknown or rhs == .unknown) return .unknown;
-            const eq = comptimeValuesEqual(lhs, rhs);
-            return .{ .bool_val = if (tag == .equal_equal) eq else !eq };
-        },
-
-        .less_than, .greater_than, .less_or_equal, .greater_or_equal => {
-            const pair = tree.nodeData(node).node_and_node;
-            const lhs = try self.evalComptimeValue(doc_id, scope, env_id, pair[0], depth + 1, budget);
-            const rhs = try self.evalComptimeValue(doc_id, scope, env_id, pair[1], depth + 1, budget);
-            if (lhs != .int_val or rhs != .int_val) return .unknown;
-            return .{ .bool_val = switch (tag) {
-                .less_than => lhs.int_val < rhs.int_val,
-                .greater_than => lhs.int_val > rhs.int_val,
-                .less_or_equal => lhs.int_val <= rhs.int_val,
-                .greater_or_equal => lhs.int_val >= rhs.int_val,
-                else => unreachable,
-            } };
-        },
-
-        .add, .sub, .mul, .div => {
-            const pair = tree.nodeData(node).node_and_node;
-            const lhs = try self.evalComptimeValue(doc_id, scope, env_id, pair[0], depth + 1, budget);
-            const rhs = try self.evalComptimeValue(doc_id, scope, env_id, pair[1], depth + 1, budget);
-            if (lhs != .int_val or rhs != .int_val) return .unknown;
-            const res: ?i64 = switch (tag) {
-                .add => std.math.add(i64, lhs.int_val, rhs.int_val) catch null,
-                .sub => std.math.sub(i64, lhs.int_val, rhs.int_val) catch null,
-                .mul => std.math.mul(i64, lhs.int_val, rhs.int_val) catch null,
-                .div => if (rhs.int_val != 0 and !(lhs.int_val == std.math.minInt(i64) and rhs.int_val == -1))
-                    @divTrunc(lhs.int_val, rhs.int_val)
-                else
-                    null,
-                else => unreachable,
-            };
-            return if (res) |v| .{ .int_val = v } else .unknown;
-        },
-
-        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
-            const bname = tree.tokenSlice(tree.nodeMainToken(node));
-            var bbuf: [2]Ast.Node.Index = undefined;
-            const params = tree.builtinCallParams(&bbuf, node) orelse return .unknown;
-
-            if (std.mem.eql(u8, bname, "@hasDecl") and params.len >= 2) {
-                const target_ty = try self.resolveExprTypeWithEnv(doc_id, scope, params[0], env_id, depth + 1);
-                const decl_name = extractStringLiteral(tree, params[1]) orelse return .unknown;
-                const ct = target_ty.containerTarget() orelse return .{ .bool_val = false };
-                const tidx = try self.ensureIndex(ct.doc_id);
-                if (lookupMember(tidx, ct.scope, decl_name)) |m_idx| {
-                    const m = tidx.decls[@backingInt(m_idx)];
-                    // Zig 0.17: `@hasDecl` inspects `pub` non-field declarations only.
-                    const is_pub_decl = m.is_pub and m.kind != .container_field and m.kind != .enum_field;
-                    return .{ .bool_val = is_pub_decl };
-                }
-                return .{ .bool_val = false };
-            }
-
-            if (std.mem.eql(u8, bname, "@hasField") and params.len >= 2) {
-                const target_ty = try self.resolveExprTypeWithEnv(doc_id, scope, params[0], env_id, depth + 1);
-                const field_name = extractStringLiteral(tree, params[1]) orelse return .unknown;
-                const ct = target_ty.containerTarget() orelse return .{ .bool_val = false };
-                const tidx = try self.ensureIndex(ct.doc_id);
-                if (lookupMember(tidx, ct.scope, field_name)) |m_idx| {
-                    const m = tidx.decls[@backingInt(m_idx)];
-                    const is_field = m.kind == .container_field or m.kind == .enum_field;
-                    return .{ .bool_val = is_field };
-                }
-                return .{ .bool_val = false };
-            }
-
-            if (std.mem.eql(u8, bname, "@divCeil") and params.len >= 2) {
-                const a = try self.evalComptimeValue(doc_id, scope, env_id, params[0], depth + 1, budget);
-                const b = try self.evalComptimeValue(doc_id, scope, env_id, params[1], depth + 1, budget);
-                if (a == .int_val and b == .int_val and b.int_val > 0) {
-                    const q = std.math.divCeil(i64, a.int_val, b.int_val) catch return .unknown;
-                    return .{ .int_val = q };
-                }
-                return .unknown;
-            }
-            return .unknown;
-        },
-
-        else => {
-            const ty = try self.resolveExprTypeWithEnv(doc_id, scope, node, env_id, depth + 1);
-            if (ty != .unknown) return .{ .type_val = ty };
-            return .unknown;
-        },
-    }
+    return try comptime_eval_mod.evalComptimeValue(self, doc_id, scope, env_id, node, depth, budget);
 }
 
 fn compactNodeSource(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
@@ -3221,6 +3429,10 @@ fn compactNodeSource(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
 
 /// Locates the `ScopeIndex` created for `node` in O(depth) via `findScopeAt` + parent walk,
 /// with a linear fallback if needed.
+pub fn findScopeByNodeInternal(tree: *const Ast, index: *const DocumentIndex, node: Ast.Node.Index) ?ScopeIndex {
+    return findScopeByNode(tree, index, node);
+}
+
 fn findScopeByNode(tree: *const Ast, index: *const DocumentIndex, node: Ast.Node.Index) ?ScopeIndex {
     const start_byte = tree.tokenStart(tree.firstToken(node));
     var cur: ?ScopeIndex = findScopeAt(index, start_byte);
@@ -3265,7 +3477,7 @@ pub fn resolveDeclType(self: *Workspace, doc_id: DocId, decl_idx: DeclIndex, dep
     return try self.resolveDeclTypeWithEnv(doc_id, decl_idx, .none, depth);
 }
 
-fn resolveDeclTypeWithEnv(
+pub fn resolveDeclTypeWithEnv(
     self: *Workspace,
     doc_id: DocId,
     decl_idx: DeclIndex,
@@ -3278,6 +3490,16 @@ fn resolveDeclTypeWithEnv(
 
     switch (decl.kind) {
         .type_struct, .type_enum, .type_union, .type_opaque => {
+            if (decl.body_scope.unwrap()) |bs| {
+                return .{ .container = .{
+                    .doc_id = doc_id,
+                    .scope = bs,
+                    .name = decl.name,
+                    .env_id = if (isInsideFunctionScope(index, bs)) env_id else .none,
+                } };
+            }
+        },
+        .container_field, .constant => {
             if (decl.body_scope.unwrap()) |bs| {
                 return .{ .container = .{
                     .doc_id = doc_id,
@@ -3304,7 +3526,17 @@ fn resolveDeclTypeWithEnv(
 
     if (decl.type_node.unwrap()) |ty_node| {
         const ty = try self.resolveExprTypeWithEnv(doc_id, decl.scope, ty_node, env_id, depth + 1);
-        if (ty != .unknown) return ty;
+        // For `const RowT: type = <type_expr>;`, evaluate the initializer so `RowT` resolves to the
+        // concrete type (`User`) rather than stopping at `.primitive = "type"`.
+        const is_type_alias_const = decl.kind == .constant and
+            decl.init_node != .none and
+            ty == .primitive and std.mem.eql(u8, ty.primitive, "type");
+        if (ty != .unknown and !is_type_alias_const) return ty;
+        if (is_type_alias_const) {
+            const init_ty = try self.resolveExprTypeWithEnv(doc_id, decl.scope, decl.init_node.unwrap().?, env_id, depth + 1);
+            if (init_ty != .unknown) return init_ty;
+            return ty;
+        }
     }
 
     if (decl.init_node.unwrap()) |init_node| {
@@ -3417,7 +3649,7 @@ fn scanDocForAnytypeCallArg(
     return null;
 }
 
-const TokenRange = struct {
+pub const TokenRange = struct {
     start: Ast.TokenIndex,
     end: Ast.TokenIndex,
 };
@@ -3459,6 +3691,18 @@ fn findNthCallArgTokenRange(
     return null;
 }
 
+pub fn resolveArgTokenRangeInternal(
+    self: *Workspace,
+    doc_id: DocId,
+    scope: ScopeIndex,
+    env_id: TypeEnvId,
+    start_tok: Ast.TokenIndex,
+    end_tok: Ast.TokenIndex,
+    depth: u8,
+) Allocator.Error!ResolvedType {
+    return try self.resolveArgTokenRange(doc_id, scope, env_id, start_tok, end_tok, depth);
+}
+
 fn resolveArgTokenRange(
     self: *Workspace,
     doc_id: DocId,
@@ -3498,8 +3742,13 @@ fn resolveCaptureType(
         .error_capture => return .{ .primitive = "anyerror" },
         .payload_unwrap, .payload_unwrap_ptr => {
             const cond_node = decl.init_node.unwrap() orelse return .unknown;
+            const tree = try self.ensureAst(doc_id);
             const cond_ty = try self.resolveExprTypeWithEnv(doc_id, parent_scope, cond_node, env_id, depth + 1);
-            const unwrapped = cond_ty.unwrapPayload();
+            // `if (@typeInfo(Fn).@"fn".return_type) |ret|` unwraps `?type` without stripping `!` from error-union returns.
+            const unwrapped = if (comptime_eval_mod.isTypeInfoFnReturnTypeNode(tree, cond_node))
+                cond_ty
+            else
+                cond_ty.unwrapPayload();
             return if (decl.capture_kind == .payload_unwrap_ptr) unwrapped.pointerTo(false) else unwrapped;
         },
         .for_elem, .for_elem_ptr => {
@@ -3560,6 +3809,19 @@ fn resolveSwitchPayloadType(
     return cond_ty;
 }
 
+pub fn bindGenericCallFromAstInternal(
+    self: *Workspace,
+    caller_doc: DocId,
+    caller_scope: ScopeIndex,
+    caller_env: TypeEnvId,
+    callee: SymbolRef,
+    arg_nodes: []const Ast.Node.Index,
+    is_method_call: bool,
+    depth: u8,
+) Allocator.Error!TypeEnvId {
+    return try self.bindGenericCallFromAst(caller_doc, caller_scope, caller_env, callee, arg_nodes, is_method_call, depth);
+}
+
 /// Binds formal generic / comptime parameters of `callee` from AST call arguments into
 /// a fixed-size stack `TypeEnv`, interned on the workspace for zero per-query heap churn.
 fn bindGenericCallFromAst(
@@ -3569,6 +3831,7 @@ fn bindGenericCallFromAst(
     caller_env: TypeEnvId,
     callee: SymbolRef,
     arg_nodes: []const Ast.Node.Index,
+    is_method_call: bool,
     depth: u8,
 ) Allocator.Error!TypeEnvId {
     if (depth >= max_resolve_depth) return callee.env_id;
@@ -3590,22 +3853,26 @@ fn bindGenericCallFromAst(
     var env: TypeEnv = if (is_type_ctor) .{} else self.getTypeEnvCopy(callee.env_id);
     var any_bound = false;
 
+    const param_offset: usize = if (is_method_call and !is_type_ctor) 1 else 0;
     var it = proto.iterate(callee_tree);
     var pi: usize = 0;
     while (it.next()) |param| : (pi += 1) {
-        if (pi >= arg_nodes.len) break;
+        if (pi < param_offset) continue;
+        const ai = pi - param_offset;
+        if (ai >= arg_nodes.len) break;
         const pname_tok = param.name_token orelse continue;
         const is_comptime = if (param.comptime_noalias) |t| callee_tree.tokenTag(t) == .keyword_comptime else false;
         const is_type_param = if (param.type_expr) |te|
             (callee_tree.nodeTag(te) == .identifier and std.mem.eql(u8, callee_tree.tokenSlice(callee_tree.nodeMainToken(te)), "type"))
         else
             false;
-        if (!is_type_ctor and !is_comptime and !is_type_param) continue;
+        const is_anytype_param = param.type_expr == null and param.anytype_ellipsis3 != null;
+        if (!is_type_ctor and !is_comptime and !is_type_param and !is_anytype_param) continue;
 
         const pname = callee_tree.tokenSlice(pname_tok);
-        const arg_node = arg_nodes[pi];
+        const arg_node = arg_nodes[ai];
         var budget: u32 = 32;
-        const cval = try self.evalComptimeValue(caller_doc, caller_scope, caller_env, arg_node, depth + 1, &budget);
+        const cval = try comptime_eval_mod.evalComptimeValue(self, caller_doc, caller_scope, caller_env, arg_node, depth + 1, &budget);
         switch (cval) {
             .bool_val => |b| {
                 env.put(pname, .{ .bool_val = b });
@@ -3621,6 +3888,10 @@ fn bindGenericCallFromAst(
             },
             .type_val => |tv| {
                 env.put(pname, .{ .type_val = tv });
+                any_bound = true;
+            },
+            .struct_lit => |sl| {
+                env.put(pname, .{ .struct_lit = sl });
                 any_bound = true;
             },
             .unknown => {
@@ -3647,6 +3918,7 @@ fn bindGenericCallFromTokens(
     callee: SymbolRef,
     lparen_tok: Ast.TokenIndex,
     rparen_tok: Ast.TokenIndex,
+    is_method_call: bool,
     depth: u8,
 ) Allocator.Error!TypeEnvId {
     if (depth >= max_resolve_depth or lparen_tok + 1 >= rparen_tok) return callee.env_id;
@@ -3667,19 +3939,39 @@ fn bindGenericCallFromTokens(
     var env: TypeEnv = if (is_type_ctor) .{} else self.getTypeEnvCopy(callee.env_id);
     var any_bound = false;
 
+    const param_offset: u32 = if (is_method_call and !is_type_ctor) 1 else 0;
     var it = proto.iterate(callee_tree);
     var pi: u32 = 0;
     while (it.next()) |param| : (pi += 1) {
+        if (pi < param_offset) continue;
+        const ai = pi - param_offset;
         const pname_tok = param.name_token orelse continue;
         const is_comptime = if (param.comptime_noalias) |t| callee_tree.tokenTag(t) == .keyword_comptime else false;
         const is_type_param = if (param.type_expr) |te|
             (callee_tree.nodeTag(te) == .identifier and std.mem.eql(u8, callee_tree.tokenSlice(callee_tree.nodeMainToken(te)), "type"))
         else
             false;
-        if (!is_type_ctor and !is_comptime and !is_type_param) continue;
+        const is_anytype_param = param.type_expr == null and param.anytype_ellipsis3 != null;
+        if (!is_type_ctor and !is_comptime and !is_type_param and !is_anytype_param) continue;
 
-        const arg_range = findNthCallArgTokenRange(caller_tree, lparen_tok, rparen_tok, pi) orelse break;
+        const arg_range = findNthCallArgTokenRange(caller_tree, lparen_tok, rparen_tok, ai) orelse break;
         const pname = callee_tree.tokenSlice(pname_tok);
+        // Bind anonymous struct literal `.{ .as = User, ... }` for dot-chain comptime spec inspection.
+        if (arg_range.start + 1 < arg_range.end and
+            caller_tree.tokenTag(arg_range.start) == .period and
+            caller_tree.tokenTag(arg_range.start + 1) == .l_brace)
+        {
+            if (findStructInitNodeAtToken(caller_tree, arg_range.start + 1)) |si_node| {
+                env.put(pname, .{ .struct_lit = .{
+                    .doc_id = caller_doc,
+                    .scope = caller_scope,
+                    .node = si_node,
+                    .env_id = caller_env,
+                } });
+                any_bound = true;
+                continue;
+            }
+        }
         const first_slice = caller_tree.tokenSlice(arg_range.start);
         if (arg_range.start + 1 == arg_range.end) {
             if (std.mem.eql(u8, first_slice, "null")) {
@@ -3714,6 +4006,23 @@ fn bindGenericCallFromTokens(
 
     if (!any_bound) return if (is_type_ctor) .none else callee.env_id;
     return try self.internTypeEnv(env);
+}
+
+fn findStructInitNodeAtToken(tree: *const Ast, lbrace_tok: Ast.TokenIndex) ?Ast.Node.Index {
+    for (1..tree.nodes.len) |ni_usize| {
+        const node: Ast.Node.Index = @fromBackingInt(@as(u32, @intCast(ni_usize)));
+        switch (tree.nodeTag(node)) {
+            .struct_init_dot_two,
+            .struct_init_dot_two_comma,
+            .struct_init_dot,
+            .struct_init_dot_comma,
+            => {
+                if (tree.nodeMainToken(node) == lbrace_tok) return node;
+            },
+            else => {},
+        }
+    }
+    return null;
 }
 
 /// Resolves the return type of a function call — including Zig generic type constructors
@@ -3795,7 +4104,7 @@ fn evalReturnedTypeInBody(
                 } else if (stag == .if_simple or stag == .@"if") {
                     const fi = tree.fullIf(s) orelse continue;
                     var budget: u32 = 32;
-                    const cv = try self.evalComptimeValue(doc_id, eval_scope, env_id, fi.ast.cond_expr, depth + 1, &budget);
+                    const cv = try comptime_eval_mod.evalComptimeValue(self, doc_id, eval_scope, env_id, fi.ast.cond_expr, depth + 1, &budget);
                     switch (cv) {
                         .bool_val => |b| {
                             if (b) {
@@ -3854,6 +4163,10 @@ fn evalReturnedTypeInBody(
     }
 }
 
+pub fn containerNameInternal(self: *const Workspace, doc_id: DocId, scope: ScopeIndex) ?[]const u8 {
+    return self.containerName(doc_id, scope);
+}
+
 /// Finds the owning declaration name of a container scope (if any).
 fn containerName(self: *const Workspace, doc_id: DocId, scope: ScopeIndex) ?[]const u8 {
     const doc = self.getDoc(doc_id);
@@ -3862,6 +4175,10 @@ fn containerName(self: *const Workspace, doc_id: DocId, scope: ScopeIndex) ?[]co
         return index.decls[@backingInt(didx)].name;
     }
     return null;
+}
+
+pub fn findDeclOwningScopeInternal(index: *const DocumentIndex, target_scope: ScopeIndex) ?DeclIndex {
+    return findDeclOwningScope(index, target_scope);
 }
 
 fn findDeclOwningScope(index: *const DocumentIndex, target_scope: ScopeIndex) ?DeclIndex {
@@ -3905,8 +4222,16 @@ pub fn resolveSymbolAt(self: *Workspace, doc_id: DocId, byte_offset: u32) !?Curs
     const ident = tree.tokenSlice(tok);
     const scope = findScopeAt(index, byte_offset);
 
-    // Check if this identifier is preceded by `.` (member chain, struct field init, or contextual enum tag).
+    // Check if this identifier is preceded by `.` (member chain, `error.Name`, struct field init, or contextual enum tag).
     if (tok > 0 and tree.tokenTag(tok - 1) == .period) {
+        // Error literal `error.<Name>`: resolve to the declaring `error{ Name }` member in
+        // enclosing switch scrutinee or enclosing function's return error set.
+        if (tok >= 2 and tree.tokenTag(tok - 2) == .keyword_error) {
+            if (try error_sets_mod.resolveErrorDeclAt(self, doc_id, scope, byte_offset, ident)) |err_sym| {
+                return .{ .decl = err_sym };
+            }
+            return null;
+        }
         if (try self.resolveDotChainBeforeToken(doc_id, scope, tok - 1)) |target| {
             const target_idx = try self.ensureIndex(target.doc_id);
             if (lookupMember(target_idx, target.scope, ident)) |member_idx| {
@@ -3922,19 +4247,70 @@ pub fn resolveSymbolAt(self: *Workspace, doc_id: DocId, byte_offset: u32) !?Curs
                 }
             }
         }
-        // Contextual enum / tagged-union literal `.tag`
-        if (try self.resolveExpectedEnumContainer(doc_id, tree.tokenStart(tok - 1))) |enum_target| {
+        // Contextual enum / tagged-union / `FieldEnum` / `DeclEnum` literal `.tag`
+        if (try self.resolveExpectedEnumTarget(doc_id, tree.tokenStart(tok - 1))) |enum_target| {
             const target_idx = try self.ensureIndex(enum_target.doc_id);
-            if (lookupMember(target_idx, enum_target.scope, ident)) |member_idx| {
+            if (lookupMemberForEnumTarget(target_idx, enum_target, ident)) |member_idx| {
                 return .{ .decl = .{ .doc_id = enum_target.doc_id, .decl_index = member_idx, .env_id = enum_target.env_id } };
             }
         }
+        // Never fall through to lexical scope for `.ident` (prevents `.id` jumping to local params!).
+        return null;
     }
 
     if (lookupInScopeChain(index, scope, ident)) |decl_idx| {
         return .{ .decl = .{ .doc_id = doc_id, .decl_index = decl_idx } };
     }
     return null;
+}
+
+fn lookupMemberForEnumTarget(index: *const DocumentIndex, target: ExpectedEnumTarget, name: []const u8) ?DeclIndex {
+    const sc = index.scopes[@backingInt(target.scope)];
+    const decls = index.decls[sc.decls_start..][0..sc.decls_len];
+    for (decls, 0..) |d, off| {
+        if (!std.mem.eql(u8, d.name, name)) continue;
+        const ok = switch (target.kind) {
+            .enum_or_union => d.kind == .enum_field or d.kind == .container_field,
+            .field_enum => d.kind == .container_field,
+            .decl_enum => d.kind != .container_field and d.kind != .enum_field and d.kind != .test_block,
+        };
+        if (ok) return @fromBackingInt(sc.decls_start + @as(u32, @intCast(off)));
+    }
+    return null;
+}
+
+/// Maps an already-resolved `ResolvedType` directly to its declaring `CursorTarget`
+/// (reused by `resolveTypeDefinitionAt` and clickable inlay hints without double resolution).
+pub fn resolveTypeTarget(self: *Workspace, ty: ResolvedType) Allocator.Error!?CursorTarget {
+    const maybe_ct: ?ContainerTarget = switch (ty) {
+        .container => |c| .{ .doc_id = c.doc_id, .scope = c.scope },
+        .pointer_to_container => |p| .{ .doc_id = p.doc_id, .scope = p.scope },
+        .optional_of_container => |c| .{ .doc_id = c.doc_id, .scope = c.scope },
+        .error_union_of_container => |c| .{ .doc_id = c.doc_id, .scope = c.scope },
+        .field_enum_of => |c| .{ .doc_id = c.doc_id, .scope = c.scope },
+        .decl_enum_of => |c| .{ .doc_id = c.doc_id, .scope = c.scope },
+        else => null,
+    };
+    const ct = maybe_ct orelse return null;
+    if (ct.scope == .root) return .{ .file_root = ct.doc_id };
+
+    const c_idx = try self.ensureIndex(ct.doc_id);
+    if (findDeclOwningScope(c_idx, ct.scope)) |owner_decl| {
+        return .{ .decl = .{ .doc_id = ct.doc_id, .decl_index = owner_decl } };
+    }
+    // Anonymous struct returned by a generic type constructor `fn Box(...) type`:
+    // walk up to the enclosing `.function` scope and jump to that constructor decl.
+    var cur: ?ScopeIndex = c_idx.scopes[@backingInt(ct.scope)].parent.unwrap();
+    while (cur) |sidx| {
+        if (c_idx.scopes[@backingInt(sidx)].kind == .function) {
+            if (findDeclOwningScope(c_idx, sidx)) |fn_decl| {
+                return .{ .decl = .{ .doc_id = ct.doc_id, .decl_index = fn_decl } };
+            }
+            break;
+        }
+        cur = c_idx.scopes[@backingInt(sidx)].parent.unwrap();
+    }
+    return .{ .file_root = ct.doc_id };
 }
 
 /// Resolves the type declaration target for `textDocument/typeDefinition`.
@@ -3955,34 +4331,7 @@ pub fn resolveTypeDefinitionAt(self: *Workspace, doc_id: DocId, byte_offset: u32
                 const fsym = ty.function;
                 ty = try self.resolveFnCallReturnTypeWithEnv(fsym.doc_id, fsym.decl_index, fsym.env_id, 1);
             }
-
-            const maybe_ct: ?ContainerTarget = switch (ty) {
-                .container => |c| .{ .doc_id = c.doc_id, .scope = c.scope },
-                .pointer_to_container => |p| .{ .doc_id = p.doc_id, .scope = p.scope },
-                .optional_of_container => |c| .{ .doc_id = c.doc_id, .scope = c.scope },
-                .error_union_of_container => |c| .{ .doc_id = c.doc_id, .scope = c.scope },
-                else => null,
-            };
-            const ct = maybe_ct orelse return null;
-            if (ct.scope == .root) return .{ .file_root = ct.doc_id };
-
-            const c_idx = try self.ensureIndex(ct.doc_id);
-            if (findDeclOwningScope(c_idx, ct.scope)) |owner_decl| {
-                return .{ .decl = .{ .doc_id = ct.doc_id, .decl_index = owner_decl } };
-            }
-            // Anonymous struct returned by a generic type constructor `fn Box(...) type`:
-            // walk up to the enclosing `.function` scope and jump to that constructor decl.
-            var cur: ?ScopeIndex = c_idx.scopes[@backingInt(ct.scope)].parent.unwrap();
-            while (cur) |sidx| {
-                if (c_idx.scopes[@backingInt(sidx)].kind == .function) {
-                    if (findDeclOwningScope(c_idx, sidx)) |fn_decl| {
-                        return .{ .decl = .{ .doc_id = ct.doc_id, .decl_index = fn_decl } };
-                    }
-                    break;
-                }
-                cur = c_idx.scopes[@backingInt(sidx)].parent.unwrap();
-            }
-            return .{ .file_root = ct.doc_id };
+            return try self.resolveTypeTarget(ty);
         },
     }
 }
@@ -4035,6 +4384,10 @@ pub const SwitchContext = struct {
     container: ContainerTarget,
     /// True if the scrutinee is a tagged union (arms may carry `|payload|`), false for plain enum.
     is_tagged_union: bool = false,
+    /// True if the scrutinee is an error set (`switch (err) { error.OutOfMemory => ... }`).
+    is_error_set: bool = false,
+    /// Resolved error names when `is_error_set == true`.
+    error_set: ErrorSetResult = .{},
     /// Byte span of the `switch (...) { ... }` braces (`start` = `{`, `end` = byte after `}` or EOF).
     brace_span: ByteSpan,
     /// Byte offset immediately before the closing `}` (insertion point for missing arms).
@@ -4344,18 +4697,39 @@ pub fn resolveSwitchContext(self: *Workspace, doc_id: DocId, byte_offset: u32) !
     const sw_tokens = findEnclosingSwitchTokens(tree, byte_offset) orelse return null;
     const cond_scope = findScopeAt(index, starts[sw_tokens.lparen]);
     const cond_res = try self.resolveExprTypeBeforeToken(doc_id, cond_scope, sw_tokens.rparen, 0);
-    const ct = cond_res.ty.unwrapPayload().containerTarget() orelse return null;
-
-    const tidx = try self.ensureIndex(ct.doc_id);
-    const ckind = tidx.scopes[@backingInt(ct.scope)].kind;
-    if (ckind != .container_enum and ckind != .container_union) return null;
 
     var ctx: SwitchContext = .{
-        .container = ct,
-        .is_tagged_union = (ckind == .container_union),
+        .container = .{ .doc_id = doc_id, .scope = .root },
         .brace_span = .{ .start = starts[sw_tokens.lbrace], .end = @intCast(tree.source.len) },
         .insert_offset = @intCast(tree.source.len),
     };
+
+    var resolved_kind = false;
+    if (cond_res.ty.unwrapPayload().containerTarget()) |ct| {
+        const tidx = try self.ensureIndex(ct.doc_id);
+        const ckind = tidx.scopes[@backingInt(ct.scope)].kind;
+        if (ckind == .container_enum or ckind == .container_union) {
+            ctx.container = ct;
+            ctx.is_tagged_union = (ckind == .container_union);
+            resolved_kind = true;
+        } else if (ckind == .error_set) {
+            var eset: ErrorSetResult = .{ .container = ct };
+            error_sets_mod.collectErrorSetFromScope(tidx, ct.scope, &eset);
+            ctx.container = ct;
+            ctx.is_error_set = true;
+            ctx.error_set = eset;
+            resolved_kind = true;
+        }
+    }
+    if (!resolved_kind) {
+        if (try error_sets_mod.resolveErrorSetFromTokenRange(self, doc_id, cond_scope, sw_tokens.lparen + 1, sw_tokens.rparen, 0)) |eset| {
+            ctx.is_error_set = true;
+            ctx.error_set = eset;
+            ctx.container = eset.container orelse .{ .doc_id = doc_id, .scope = .root };
+            resolved_kind = true;
+        }
+    }
+    if (!resolved_kind) return null;
 
     var brace_depth: i32 = 0;
     var paren_depth: i32 = 0;
@@ -4447,12 +4821,16 @@ pub fn resolveSwitchContext(self: *Workspace, doc_id: DocId, byte_offset: u32) !
     return ctx;
 }
 
-const SwitchTokens = struct {
+pub const SwitchTokens = struct {
     switch_tok: Ast.TokenIndex,
     lparen: Ast.TokenIndex,
     rparen: Ast.TokenIndex,
     lbrace: Ast.TokenIndex,
 };
+
+pub fn findEnclosingSwitchTokensInternal(tree: *const Ast, byte_offset: u32) ?SwitchTokens {
+    return findEnclosingSwitchTokens(tree, byte_offset);
+}
 
 fn findEnclosingSwitchTokens(tree: *const Ast, byte_offset: u32) ?SwitchTokens {
     const starts = tree.tokens.items(.start);
@@ -4550,12 +4928,12 @@ pub fn evalDeclComptimeValue(self: *Workspace, doc_id: DocId, decl_idx: DeclInde
     const init_node = decl.init_node.unwrap() orelse return null;
 
     var budget: u32 = 64;
-    const cv = try self.evalComptimeValue(doc_id, decl.scope, .none, init_node, 0, &budget);
+    const cv = try comptime_eval_mod.evalComptimeValue(self, doc_id, decl.scope, .none, init_node, 0, &budget);
     return switch (cv) {
         .bool_val => |b| .{ .bool_val = b },
         .int_val => |i| .{ .int_val = i },
         .null_val => .null_val,
-        .type_val, .unknown => null,
+        .type_val, .struct_lit, .unknown => null,
     };
 }
 
@@ -4564,6 +4942,23 @@ pub fn containerSummaryDecls(self: *Workspace, doc_id: DocId, scope: ScopeIndex)
     const idx = try self.ensureIndex(doc_id);
     const sc = idx.scopes[@backingInt(scope)];
     return idx.decls[sc.decls_start..][0..sc.decls_len];
+}
+
+// -----------------------------------------------------------------------------
+// Wave 4 APIs: Error-Set Resolution (`#2499`/`#2624`/`#3292`) & Type Layout (`#1677`)
+// -----------------------------------------------------------------------------
+
+/// Resolves the error set of the enclosing function's return type at `byte_offset`
+/// (supports explicit `MyErr!T`, merged `A || B`, `error{ ... }!T`, and inferred `!T` body scan).
+pub fn resolveErrorSetForReturn(self: *Workspace, doc_id: DocId, byte_offset: u32) !?ErrorSetResult {
+    return try error_sets_mod.resolveErrorSetForReturn(self, doc_id, byte_offset);
+}
+
+/// Computes host-target ABI size, alignment, and padding for `ty` (depth-capped, cycle-safe).
+/// `extern struct` and `packed struct` produce exact sizes; `auto` structs produce alignment-sorted
+/// estimates with `is_exact = false`. Pure 0-field namespace structs return `null`.
+pub fn computeTypeLayout(self: *Workspace, doc_id: DocId, ty: ResolvedType) !?TypeLayout {
+    return try layout_mod.computeTypeLayout(self, doc_id, ty);
 }
 
 /// Returns true if `decl` is a method whose first parameter is a receiver (`self`, `Self`, or `@This()`).
@@ -4773,10 +5168,15 @@ fn isCallCalleeEnd(tree: *const Ast, tok: Ast.TokenIndex) bool {
 /// - Struct field initializer `MyStruct{ .f = .tag }` and nested `.{ .f = .tag }`
 /// - `return .foo`, `fnCall(.foo)`, and `if (c) .a else .b`
 pub fn resolveExpectedEnumContainer(self: *Workspace, doc_id: DocId, byte_offset: u32) !?ContainerTarget {
-    return try self.resolveExpectedEnumContainerDepth(doc_id, byte_offset, 0);
+    const target = (try self.resolveExpectedEnumTargetDepth(doc_id, byte_offset, 0)) orelse return null;
+    return .{ .doc_id = target.doc_id, .scope = target.scope, .env_id = target.env_id };
 }
 
-fn resolveExpectedEnumContainerDepth(self: *Workspace, doc_id: DocId, byte_offset: u32, depth: u8) !?ContainerTarget {
+pub fn resolveExpectedEnumTarget(self: *Workspace, doc_id: DocId, byte_offset: u32) !?ExpectedEnumTarget {
+    return try self.resolveExpectedEnumTargetDepth(doc_id, byte_offset, 0);
+}
+
+fn resolveExpectedEnumTargetDepth(self: *Workspace, doc_id: DocId, byte_offset: u32, depth: u8) !?ExpectedEnumTarget {
     if (depth >= 8) return null;
     const tree = try self.ensureAst(doc_id);
     const index = try self.ensureIndex(doc_id);
@@ -4786,13 +5186,34 @@ fn resolveExpectedEnumContainerDepth(self: *Workspace, doc_id: DocId, byte_offse
 
     const expected_ty = (try self.resolveExpectedTypeAtDot(doc_id, scope, dot_tok, depth + 1)) orelse return null;
     const unwrapped = expected_ty.unwrapPayload();
-    const ct = unwrapped.containerTarget() orelse return null;
-    const tidx = try self.ensureIndex(ct.doc_id);
-    const kind = tidx.scopes[@backingInt(ct.scope)].kind;
-    if (kind == .container_enum or kind == .container_union) {
-        return ct;
-    }
-    return null;
+    return switch (unwrapped) {
+        .field_enum_of => |c| .{
+            .doc_id = c.doc_id,
+            .scope = c.scope,
+            .env_id = c.env_id,
+            .kind = .field_enum,
+        },
+        .decl_enum_of => |c| .{
+            .doc_id = c.doc_id,
+            .scope = c.scope,
+            .env_id = c.env_id,
+            .kind = .decl_enum,
+        },
+        else => blk: {
+            const ct = unwrapped.containerTarget() orelse break :blk null;
+            const tidx = try self.ensureIndex(ct.doc_id);
+            const kind = tidx.scopes[@backingInt(ct.scope)].kind;
+            if (kind == .container_enum or kind == .container_union) {
+                break :blk .{
+                    .doc_id = ct.doc_id,
+                    .scope = ct.scope,
+                    .env_id = ct.env_id,
+                    .kind = .enum_or_union,
+                };
+            }
+            break :blk null;
+        },
+    };
 }
 
 fn locateLeadingDotToken(tree: *const Ast, byte_offset: u32) ?Ast.TokenIndex {
@@ -4827,6 +5248,10 @@ fn locateLeadingDotToken(tree: *const Ast, byte_offset: u32) ?Ast.TokenIndex {
         else => {},
     }
     return dot_tok;
+}
+
+pub fn findMatchingLParenInternal(tree: *const Ast, rparen_tok: Ast.TokenIndex) ?Ast.TokenIndex {
+    return findMatchingLParen(tree, rparen_tok);
 }
 
 fn findMatchingLParen(tree: *const Ast, rparen_tok: Ast.TokenIndex) ?Ast.TokenIndex {
@@ -4997,6 +5422,10 @@ fn findTypeAnnotationColonBeforeEqual(tree: *const Ast, eq_tok: Ast.TokenIndex) 
     return null;
 }
 
+pub fn findEnclosingIfTokenInternal(tree: *const Ast, else_tok: Ast.TokenIndex) ?Ast.TokenIndex {
+    return findEnclosingIfToken(tree, else_tok);
+}
+
 fn findEnclosingIfToken(tree: *const Ast, else_tok: Ast.TokenIndex) ?Ast.TokenIndex {
     var paren_depth: i32 = 0;
     var brace_depth: i32 = 0;
@@ -5151,15 +5580,46 @@ fn resolveExpectedTypeFromEnclosure(
             .r_paren => paren_depth += 1,
             .l_paren => {
                 if (paren_depth == 0 and brace_depth == 0 and bracket_depth == 0) {
-                    // Could be a function call `foo(a, .tag)` or grouped `(.tag)`.
+                    // Could be a function call `foo(a, .tag)` / `std.mem.zeroInit(T, .{ .| })` or grouped `(.tag)`.
                     if (scan > 0) {
                         const before_lp = tree.tokenTag(scan - 1);
                         if (before_lp == .identifier or before_lp == .r_paren or before_lp == .r_bracket) {
                             const call_scope = findScopeAt(index, tree.tokenStart(scan));
                             const callee = try self.resolveCalleeBeforeLParen(doc_id, call_scope, scan, depth + 1);
                             if (callee) |c| {
+                                // Bind generic/comptime args up to `dot_tok` (or closing `)`) so
+                                // `std.mem.zeroInit(MyStruct, .{ .| })` & `fn f(comptime T: type, v: T)` resolve `T`.
+                                const after_rp = skipBalancedParensForward(tree, scan, @intCast(tree.tokens.len));
+                                const arg_end_tok: Ast.TokenIndex = if (after_rp > scan + 1 and tree.tokenTag(after_rp - 1) == .r_paren)
+                                    after_rp - 1
+                                else
+                                    dot_tok;
+                                const call_env = try self.bindGenericCallFromTokens(
+                                    doc_id,
+                                    call_scope,
+                                    .none,
+                                    c.sym,
+                                    scan,
+                                    arg_end_tok,
+                                    c.is_method_call,
+                                    depth + 1,
+                                );
+                                var bound_sym = c.sym;
+                                bound_sym.env_id = call_env;
                                 const param_idx = comma_count + @as(u32, if (c.is_method_call) 1 else 0);
-                                return try self.resolveFnParamType(c.sym, param_idx, depth + 1);
+                                if (try self.resolveFnParamType(bound_sym, param_idx, depth + 1)) |pty| {
+                                    return pty;
+                                }
+                                // Fallback strictly scoped to `std.mem.zeroInit(MyStruct, .{ .| })`
+                                // (never fire on `Db.compiled(UserRecord, .{ .| })` or `db.Schema(UserRecord, .{ .| })`!).
+                                if (call_env != .none and try self.isFnParamAnytype(bound_sym, param_idx)) {
+                                    const cidx = try self.ensureIndex(bound_sym.doc_id);
+                                    if (std.mem.eql(u8, cidx.decls[@backingInt(bound_sym.decl_index)].name, "zeroInit")) {
+                                        if (self.firstBoundContainerInEnv(call_env)) |bound_ty| {
+                                            return bound_ty;
+                                        }
+                                    }
+                                }
                             }
                             return null;
                         }
@@ -5325,9 +5785,14 @@ fn resolveTypeTokensWithEnv(
         if (cur + 2 < end_tok and tree.tokenTag(cur + 1) == .l_paren) {
             if (std.mem.eql(u8, bname, "@This")) {
                 const cscope = enclosingContainerScope(index, scope);
+                const cname: ?[]const u8 = if (cscope == .root)
+                    cleanContainerDisplayName(self.getDoc(doc_id).path)
+                else
+                    self.containerName(doc_id, cscope);
                 ty = .{ .container = .{
                     .doc_id = doc_id,
                     .scope = cscope,
+                    .name = cname,
                     .env_id = if (isInsideFunctionScope(index, cscope)) env_id else .none,
                 } };
                 cur = skipBalancedParensForward(tree, cur + 1, end_tok);
@@ -5336,7 +5801,11 @@ fn resolveTypeTokensWithEnv(
                 if (raw.len >= 2) {
                     if (try self.resolveImport(doc_id, raw[1 .. raw.len - 1])) |imp_doc| {
                         _ = try self.ensureIndex(imp_doc);
-                        ty = .{ .container = .{ .doc_id = imp_doc, .scope = .root, .name = raw[1 .. raw.len - 1] } };
+                        ty = .{ .container = .{
+                            .doc_id = imp_doc,
+                            .scope = .root,
+                            .name = cleanContainerDisplayName(raw[1 .. raw.len - 1]),
+                        } };
                     }
                 }
                 cur = skipBalancedParensForward(tree, cur + 1, end_tok);
@@ -5353,12 +5822,27 @@ fn resolveTypeTokensWithEnv(
             cur = after_rp;
             if (ty == .function) {
                 const sym = ty.function;
-                const call_env = try self.bindGenericCallFromTokens(doc_id, scope, env_id, sym, lp, rp, depth + 1);
-                ty = try self.resolveFnCallReturnTypeWithEnv(sym.doc_id, sym.decl_index, call_env, depth + 1);
-                if (ty == .unknown) {
+                var resolved_special = false;
+                if (try comptime_eval_mod.isStdMetaSpecialHelper(self, sym)) {
                     if (findNthCallArgTokenRange(tree, lp, rp, 0)) |arg0| {
                         if (findNthCallArgTokenRange(tree, lp, rp, 1) == null) {
-                            ty = try self.resolveStdMetaCallTokens(doc_id, scope, env_id, sym, arg0, depth + 1);
+                            const special = try comptime_eval_mod.resolveStdMetaCallTokens(self, doc_id, scope, env_id, sym, arg0, depth + 1);
+                            if (special != .unknown) {
+                                ty = special;
+                                resolved_special = true;
+                            }
+                        }
+                    }
+                }
+                if (!resolved_special) {
+                    const call_env = try self.bindGenericCallFromTokens(doc_id, scope, env_id, sym, lp, rp, false, depth + 1);
+                    ty = try self.resolveFnCallReturnTypeWithEnv(sym.doc_id, sym.decl_index, call_env, depth + 1);
+                    if (ty == .unknown or (ty == .primitive and std.mem.eql(u8, ty.primitive, "type"))) {
+                        if (findNthCallArgTokenRange(tree, lp, rp, 0)) |arg0| {
+                            if (findNthCallArgTokenRange(tree, lp, rp, 1) == null) {
+                                const meta_ty = try comptime_eval_mod.resolveStdMetaCallTokens(self, doc_id, scope, env_id, sym, arg0, depth + 1);
+                                if (meta_ty != .unknown) ty = meta_ty;
+                            }
                         }
                     }
                 }
@@ -5431,6 +5915,10 @@ fn resolveExprTokensForward(
     if (start_tok >= tree.tokens.len) return .unknown;
     const end_tok: Ast.TokenIndex = @intCast(@min(tree.tokens.len, @as(usize, start_tok) + 16));
     return try self.resolveTypeTokens(doc_id, scope, start_tok, end_tok, depth + 1);
+}
+
+pub fn skipBalancedParensForwardInternal(tree: *const Ast, lparen_tok: Ast.TokenIndex, limit: Ast.TokenIndex) Ast.TokenIndex {
+    return skipBalancedParensForward(tree, lparen_tok, limit);
 }
 
 fn skipBalancedParensForward(tree: *const Ast, lparen_tok: Ast.TokenIndex, limit: Ast.TokenIndex) Ast.TokenIndex {
@@ -5659,7 +6147,7 @@ fn resolveExprTypeBeforeTokenWithEnv(
     var next_seg_rev: usize = seg_len;
 
     if (builtin_base) |base| {
-        cur_res = try self.applyPostfixOps(doc_id, scope, env_id, base, pending_ops[0..pending_len], depth + 1);
+        cur_res = try self.applyPostfixOps(doc_id, scope, env_id, base, false, pending_ops[0..pending_len], depth + 1);
     } else {
         if (seg_len == 0) return .{};
         next_seg_rev = seg_len - 1;
@@ -5680,20 +6168,21 @@ fn resolveExprTypeBeforeTokenWithEnv(
             root_ty = try self.resolveDeclTypeWithEnv(doc_id, root_decl, env_id, depth + 1);
             root_is_ns = try self.isDeclTypeOrNamespace(doc_id, d, depth + 1);
         }
-        cur_res = try self.applyPostfixOps(doc_id, scope, env_id, .{ .ty = root_ty, .is_namespace_or_type = root_is_ns }, root_seg.ops[0..root_seg.ops_len], depth + 1);
+        cur_res = try self.applyPostfixOps(doc_id, scope, env_id, .{ .ty = root_ty, .is_namespace_or_type = root_is_ns }, false, root_seg.ops[0..root_seg.ops_len], depth + 1);
     }
 
     var i: usize = next_seg_rev;
     while (i > 0) {
         i -= 1;
         const seg = segments[i];
+        const prev_is_value_recv = !cur_res.is_namespace_or_type and cur_res.ty != .unknown;
         const target = cur_res.ty.containerTarget() orelse return .{};
         const tidx = try self.ensureIndex(target.doc_id);
         const m_decl = lookupMember(tidx, target.scope, seg.name) orelse return .{};
         const md = tidx.decls[@backingInt(m_decl)];
         const m_ty = try self.resolveDeclTypeWithEnv(target.doc_id, m_decl, target.env_id, depth + 1);
         const m_is_ns = try self.isDeclTypeOrNamespace(target.doc_id, md, depth + 1);
-        cur_res = try self.applyPostfixOps(doc_id, scope, env_id, .{ .ty = m_ty, .is_namespace_or_type = m_is_ns }, seg.ops[0..seg.ops_len], depth + 1);
+        cur_res = try self.applyPostfixOps(doc_id, scope, env_id, .{ .ty = m_ty, .is_namespace_or_type = m_is_ns }, prev_is_value_recv, seg.ops[0..seg.ops_len], depth + 1);
     }
 
     return cur_res;
@@ -5705,18 +6194,50 @@ fn applyPostfixOps(
     caller_scope: ScopeIndex,
     caller_env: TypeEnvId,
     start: ExprBeforeResult,
+    first_call_is_method: bool,
     reversed_ops: []const PostfixOp,
     depth: u8,
 ) Allocator.Error!ExprBeforeResult {
     var res = start;
+    var is_first_call = true;
     var i: usize = reversed_ops.len;
     while (i > 0) {
         i -= 1;
         switch (reversed_ops[i]) {
             .call => |call_span| {
+                const is_method_call = is_first_call and first_call_is_method;
+                is_first_call = false;
                 if (res.ty == .function) {
                     const sym = res.ty.function;
                     const is_type_ctor = try self.isGenericTypeConstructor(sym);
+                    const caller_tree = try self.ensureAst(caller_doc);
+                    // `std.MultiArrayList(T).items(.field)` & `.slice().items(.field)` in dot chains (guarded).
+                    if (findNthCallArgTokenRange(caller_tree, call_span.lparen, call_span.rparen, 0)) |arg0| {
+                        if (findNthCallArgTokenRange(caller_tree, call_span.lparen, call_span.rparen, 1) == null and
+                            arg0.start + 1 < arg0.end and
+                            caller_tree.tokenTag(arg0.start) == .period and
+                            caller_tree.tokenTag(arg0.start + 1) == .identifier)
+                        {
+                            const fname = stripQuotedIdent(caller_tree.tokenSlice(arg0.start + 1));
+                            if (try comptime_eval_mod.resolveMultiArrayListItems(self, sym, fname, depth + 1)) |slice_ty| {
+                                res.ty = slice_ty;
+                                res.is_namespace_or_type = false;
+                                continue;
+                            }
+                        }
+                    }
+                    if (try comptime_eval_mod.isStdMetaSpecialHelper(self, sym)) {
+                        if (findNthCallArgTokenRange(caller_tree, call_span.lparen, call_span.rparen, 0)) |arg0| {
+                            if (findNthCallArgTokenRange(caller_tree, call_span.lparen, call_span.rparen, 1) == null) {
+                                const special = try comptime_eval_mod.resolveStdMetaCallTokens(self, caller_doc, caller_scope, caller_env, sym, arg0, depth + 1);
+                                if (special != .unknown) {
+                                    res.ty = special;
+                                    res.is_namespace_or_type = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     const call_env = try self.bindGenericCallFromTokens(
                         caller_doc,
                         caller_scope,
@@ -5724,14 +6245,15 @@ fn applyPostfixOps(
                         sym,
                         call_span.lparen,
                         call_span.rparen,
+                        is_method_call,
                         depth + 1,
                     );
                     var ret = try self.resolveFnCallReturnTypeWithEnv(sym.doc_id, sym.decl_index, call_env, depth + 1);
-                    if (ret == .unknown) {
-                        const caller_tree = try self.ensureAst(caller_doc);
+                    if (ret == .unknown or (ret == .primitive and std.mem.eql(u8, ret.primitive, "type"))) {
                         if (findNthCallArgTokenRange(caller_tree, call_span.lparen, call_span.rparen, 0)) |arg0| {
                             if (findNthCallArgTokenRange(caller_tree, call_span.lparen, call_span.rparen, 1) == null) {
-                                ret = try self.resolveStdMetaCallTokens(caller_doc, caller_scope, caller_env, sym, arg0, depth + 1);
+                                const meta_ty = try comptime_eval_mod.resolveStdMetaCallTokens(self, caller_doc, caller_scope, caller_env, sym, arg0, depth + 1);
+                                if (meta_ty != .unknown) ret = meta_ty;
                             }
                         }
                     }
@@ -5758,69 +6280,13 @@ fn applyPostfixOps(
     return res;
 }
 
-fn resolveStdMetaCallTokens(
-    self: *Workspace,
-    caller_doc: DocId,
-    caller_scope: ScopeIndex,
-    caller_env: TypeEnvId,
-    callee: SymbolRef,
-    arg0: TokenRange,
-    depth: u8,
-) Allocator.Error!ResolvedType {
-    if (depth >= max_resolve_depth) return .unknown;
-    const callee_idx = try self.ensureIndex(callee.doc_id);
-    const callee_name = callee_idx.decls[@backingInt(callee.decl_index)].name;
-    const arg_ty = try self.resolveArgTokenRange(caller_doc, caller_scope, caller_env, arg0.start, arg0.end, depth + 1);
-
-    if (std.mem.eql(u8, callee_name, "Child") or std.mem.eql(u8, callee_name, "Elem")) {
-        return switch (arg_ty) {
-            .pointer_to_container => |p| if (p.is_slice) arg_ty.elemType() else arg_ty.deref(),
-            .optional_of_container => arg_ty.unwrapOptional(),
-            .error_union_of_container => arg_ty.unwrapErrorUnion(),
-            .primitive => blk: {
-                const el = arg_ty.elemType();
-                if (el != .unknown) break :blk el;
-                const dr = arg_ty.deref();
-                if (dr != .unknown) break :blk dr;
-                const un = arg_ty.unwrapPayload();
-                if (!un.eql(arg_ty)) break :blk un;
-                break :blk .unknown;
-            },
-            else => .unknown,
-        };
-    }
-    if (std.mem.eql(u8, callee_name, "BackingInt")) {
-        if (arg_ty.containerTarget()) |ct| return try self.resolveContainerBackingInt(ct, depth + 1);
-    }
-    if (std.mem.eql(u8, callee_name, "Tag")) {
-        if (arg_ty.containerTarget()) |ct| {
-            const tidx = try self.ensureIndex(ct.doc_id);
-            const sc = tidx.scopes[@backingInt(ct.scope)];
-            if (sc.kind == .container_union) {
-                const ttree = try self.ensureAst(ct.doc_id);
-                if (sc.node.unwrap()) |cnode| {
-                    var buf: [2]Ast.Node.Index = undefined;
-                    if (ttree.fullContainerDecl(&buf, cnode)) |cd| {
-                        if (cd.ast.arg.unwrap()) |tag_node| {
-                            const pscope = sc.parent.unwrap() orelse .root;
-                            const tag_ty = try self.resolveExprTypeWithEnv(ct.doc_id, pscope, tag_node, ct.env_id, depth + 1);
-                            if (tag_ty != .unknown) return tag_ty;
-                        }
-                    }
-                }
-                return arg_ty;
-            }
-        }
-    }
-    return .unknown;
-}
-
 fn isDeclTypeOrNamespace(self: *Workspace, doc_id: DocId, decl: Decl, depth: u8) Allocator.Error!bool {
-    if (depth >= 8) return false;
+    if (depth >= max_resolve_depth) return false;
     switch (decl.kind) {
         .type_struct, .type_enum, .type_union, .type_opaque, .import_alias => return true,
         .constant => {
-            // Type aliases like `const MyPoint = Point;` or `const BoxI32 = Box(i32);`
+            if (decl.body_scope != .none) return true;
+            // Type aliases like `const MyPoint = Point;`, `const A = std.mem.Allocator;`, or `const BoxI32 = Box(i32);`
             // have no explicit type annotation (or `: type`) and an init that denotes a type.
             const tree = try self.ensureAst(doc_id);
             if (decl.type_node.unwrap()) |tn| {
@@ -5836,6 +6302,14 @@ fn isDeclTypeOrNamespace(self: *Workspace, doc_id: DocId, decl: Decl, depth: u8)
                         return try self.isDeclTypeOrNamespace(doc_id, index.decls[@backingInt(target_idx)], depth + 1);
                     }
                     return false;
+                },
+                .field_access => {
+                    const pair = tree.nodeData(init_n).node_and_token;
+                    const lhs_ty = try self.resolveExprType(doc_id, decl.scope, pair[0], depth + 1);
+                    const ct = lhs_ty.containerTarget() orelse return false;
+                    const tidx = try self.ensureIndex(ct.doc_id);
+                    const mdecl = lookupMember(tidx, ct.scope, stripQuotedIdent(tree.tokenSlice(pair[1]))) orelse return false;
+                    return try self.isDeclTypeOrNamespace(ct.doc_id, tidx.decls[@backingInt(mdecl)], depth + 1);
                 },
                 .builtin_call_two, .builtin_call_two_comma => {
                     const bname = tree.tokenSlice(tree.nodeMainToken(init_n));
@@ -5965,10 +6439,20 @@ fn collapseWhitespace(arena: Allocator, raw: []const u8) ![]u8 {
     return out.items;
 }
 
-const ResolvedCallee = struct {
+pub const ResolvedCallee = struct {
     sym: SymbolRef,
     is_method_call: bool,
 };
+
+pub fn resolveCalleeBeforeLParenInternal(
+    self: *Workspace,
+    doc_id: DocId,
+    scope: ScopeIndex,
+    lparen_tok: Ast.TokenIndex,
+    depth: u8,
+) Allocator.Error!?ResolvedCallee {
+    return try self.resolveCalleeBeforeLParen(doc_id, scope, lparen_tok, depth);
+}
 
 fn resolveCalleeBeforeLParen(
     self: *Workspace,
@@ -7430,4 +7914,722 @@ test "Wave 3: handleWatchedFileChange reloads closed docs, protects open buffers
     try std.testing.expect(ws.revision > rev2);
     try std.testing.expect(ws.findByPath(file_path) == null);
     try std.testing.expect(ws.findByUri(uri) == null);
+}
+
+test "Wave 4 (#1677): computeTypeLayout exact extern/packed, NPO optionals, auto estimate, and cycle safety" {
+    const gpa = std.testing.allocator;
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const RealExtern = extern struct {
+        a: u8,
+        b: u32,
+        c: u8,
+        d: u64,
+        e: u8,
+    };
+    const RealPacked = packed struct {
+        a: u3,
+        b: u5,
+        c: u16,
+    };
+
+    const src =
+        \\pub const Header = extern struct {
+        \\    a: u8,
+        \\    b: u32,
+        \\    c: u8,
+        \\    d: u64,
+        \\    e: u8,
+        \\};
+        \\pub const Flags = packed struct {
+        \\    a: u3,
+        \\    b: u5,
+        \\    c: u16,
+        \\};
+        \\pub const AutoPair = struct {
+        \\    tag: u8,
+        \\    val: u64,
+        \\    flag: u8,
+        \\};
+        \\pub const Status = enum(u16) { ok = 0, err = 1 };
+        \\pub const SmallEnum = enum { a, b, c };
+        \\pub const Node = struct {
+        \\    val: u64,
+        \\    next: ?*Node,
+        \\};
+        \\pub const BadCycle = struct {
+        \\    self_val: BadCycle,
+        \\};
+        \\pub const Tagged = union(enum) {
+        \\    int: u64,
+        \\    flag: bool,
+        \\};
+        \\pub const ArrWrap = extern struct {
+        \\    buf: [4]u32,
+        \\    opt_u32: ?u32,
+        \\    opt_ptr: ?*u8,
+        \\    opt_slice: ?[]const u8,
+        \\};
+    ;
+
+    const id = try ws.openDocument("file:///tmp/layout_w4.zig", 1, src);
+    const idx = try ws.ensureIndex(id);
+
+    // 1. Primitives & NPO optionals.
+    const l_u24 = (try ws.computeTypeLayout(id, .{ .primitive = "u24" })).?;
+    try std.testing.expectEqual(@as(u64, @sizeOf(u24)), l_u24.size);
+    try std.testing.expectEqual(@as(u64, @alignOf(u24)), l_u24.alignment);
+    try std.testing.expect(l_u24.is_exact);
+
+    const l_opt_ptr = (try ws.computeTypeLayout(id, .{ .primitive = "?*u8" })).?;
+    try std.testing.expectEqual(@as(u64, @sizeOf(?*u8)), l_opt_ptr.size);
+    try std.testing.expectEqual(@as(u64, 0), l_opt_ptr.padding);
+    try std.testing.expectEqual(TypeLayout.LayoutKind.optional, l_opt_ptr.layout_kind);
+
+    const l_opt_slice = (try ws.computeTypeLayout(id, .{ .primitive = "?[]const u8" })).?;
+    try std.testing.expectEqual(@as(u64, @sizeOf(?[]const u8)), l_opt_slice.size);
+    try std.testing.expectEqual(@as(u64, 0), l_opt_slice.padding);
+
+    const l_opt_u32 = (try ws.computeTypeLayout(id, .{ .primitive = "?u32" })).?;
+    try std.testing.expectEqual(@as(u64, @sizeOf(?u32)), l_opt_u32.size);
+    try std.testing.expectEqual(@as(u64, @alignOf(?u32)), l_opt_u32.alignment);
+    try std.testing.expectEqual(@as(u64, 3), l_opt_u32.padding);
+
+    // 2. Exact `extern struct` verified against Zig compiler `@sizeOf`/`@alignOf`.
+    const header_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "Header").?, 0);
+    const l_header = (try ws.computeTypeLayout(id, header_ty)).?;
+    try std.testing.expectEqual(@as(u64, @sizeOf(RealExtern)), l_header.size);
+    try std.testing.expectEqual(@as(u64, @alignOf(RealExtern)), l_header.alignment);
+    // Padding: 3 (after a) + 7 (after c: off 9 -> 16) + 7 (trailing: off 25 -> 32) = 17 bytes.
+    try std.testing.expectEqual(@as(u64, @sizeOf(RealExtern) - (1 + 4 + 1 + 8 + 1)), l_header.padding);
+    try std.testing.expect(l_header.is_exact);
+    try std.testing.expectEqual(TypeLayout.LayoutKind.struct_extern, l_header.layout_kind);
+
+    // 3. Exact `packed struct`.
+    const flags_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "Flags").?, 0);
+    const l_flags = (try ws.computeTypeLayout(id, flags_ty)).?;
+    try std.testing.expectEqual(@as(u64, @sizeOf(RealPacked)), l_flags.size);
+    try std.testing.expectEqual(@as(u64, @alignOf(RealPacked)), l_flags.alignment);
+    try std.testing.expectEqual(@as(u64, 0), l_flags.padding);
+    try std.testing.expect(l_flags.is_exact);
+    try std.testing.expectEqual(TypeLayout.LayoutKind.struct_packed, l_flags.layout_kind);
+
+    // 4. `auto` struct alignment-sorted estimate (`is_exact = false`).
+    const auto_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "AutoPair").?, 0);
+    const l_auto = (try ws.computeTypeLayout(id, auto_ty)).?;
+    try std.testing.expectEqual(@as(u64, 16), l_auto.size);
+    try std.testing.expectEqual(@as(u64, 8), l_auto.alignment);
+    try std.testing.expectEqual(@as(u64, 6), l_auto.padding);
+    try std.testing.expect(!l_auto.is_exact);
+    try std.testing.expectEqual(TypeLayout.LayoutKind.struct_auto, l_auto.layout_kind);
+
+    // 5. Enums & tagged union.
+    const st_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "Status").?, 0);
+    const l_st = (try ws.computeTypeLayout(id, st_ty)).?;
+    try std.testing.expectEqual(@as(u64, 2), l_st.size);
+    try std.testing.expectEqual(TypeLayout.LayoutKind.@"enum", l_st.layout_kind);
+
+    const sm_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "SmallEnum").?, 0);
+    const l_sm = (try ws.computeTypeLayout(id, sm_ty)).?;
+    try std.testing.expectEqual(@as(u64, 1), l_sm.size);
+
+    const tg_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "Tagged").?, 0);
+    const l_tg = (try ws.computeTypeLayout(id, tg_ty)).?;
+    try std.testing.expectEqual(@as(u64, 16), l_tg.size);
+    try std.testing.expectEqual(@as(u64, 8), l_tg.alignment);
+    try std.testing.expectEqual(TypeLayout.LayoutKind.@"union", l_tg.layout_kind);
+
+    // 6. Self-referential `?*Node` succeeds (NPO pointer does not recurse), direct cycle returns null.
+    const node_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "Node").?, 0);
+    const l_node = (try ws.computeTypeLayout(id, node_ty)).?;
+    try std.testing.expectEqual(@as(u64, 16), l_node.size);
+    try std.testing.expectEqual(@as(u64, 8), l_node.alignment);
+
+    const bad_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "BadCycle").?, 0);
+    try std.testing.expect((try ws.computeTypeLayout(id, bad_ty)) == null);
+
+    // 7. Nested array + NPO optionals in extern struct.
+    const arr_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "ArrWrap").?, 0);
+    const l_arr = (try ws.computeTypeLayout(id, arr_ty)).?;
+    try std.testing.expectEqual(@as(u64, 16 + 8 + 8 + 16), l_arr.size);
+    try std.testing.expectEqual(@as(u64, 8), l_arr.alignment);
+    try std.testing.expect(l_arr.is_exact);
+}
+
+test "Wave 4 (#2529, #2223, #3196): Live Zig 0.17 MultiArrayList, zeroInit, zeroes, and Allocator generic binding" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const std_dir = "/opt/homebrew/Cellar/zig/0.17.1/lib/zig/std";
+    const std_root = "/opt/homebrew/Cellar/zig/0.17.1/lib/zig/std/std.zig";
+    Io.Dir.cwd().access(io, std_root, .{}) catch return;
+
+    var ws = Workspace.init(gpa, io);
+    defer ws.deinit();
+    try ws.setStdDir(std_dir);
+
+    const src =
+        \\const std = @import("std");
+        \\pub const Profile = struct {
+        \\    bio: []const u8,
+        \\    score: u32,
+        \\};
+        \\pub const User = struct {
+        \\    name: []const u8,
+        \\    age: u32,
+        \\    profile: Profile,
+        \\};
+        \\pub const Options = struct {
+        \\    host: []const u8,
+        \\    port: u16,
+        \\};
+        \\pub fn configure(opts: Options) void {
+        \\    _ = opts;
+        \\}
+        \\pub fn demo(alloc: std.mem.Allocator) !void {
+        \\    var mal: std.MultiArrayList(User) = .empty;
+        \\    defer mal.deinit(alloc);
+        \\    const profiles = mal.items(.profile);
+        \\    _ = profiles[0].bio;
+        \\    _ = mal.items(.profile)[0].score;
+        \\    _ = mal.slice().items(.profile)[0].bio;
+        \\    _ = mal.get(0).name;
+        \\    _ = mal.pop().?.age;
+        \\    const u_zero = std.mem.zeroInit(User, .{ .name = "alice", .age = 30 });
+        \\    _ = u_zero.profile.bio;
+        \\    const u_z = std.mem.zeroes(User);
+        \\    _ = u_z.age;
+        \\    const u_ptr = try alloc.create(User);
+        \\    _ = u_ptr.name;
+        \\    const u_slice = try alloc.alloc(User, 4);
+        \\    _ = u_slice[0].age;
+        \\    configure(.{ .host = "localhost", });
+        \\}
+    ;
+
+    const id = try ws.openDocument("file:///tmp/w4_live_std.zig", 1, src);
+    const idx = try ws.ensureIndex(id);
+    const user_scope = idx.decls[@backingInt(lookupMember(idx, .root, "User").?)].body_scope.unwrap().?;
+    const opts_scope = idx.decls[@backingInt(lookupMember(idx, .root, "Options").?)].body_scope.unwrap().?;
+
+    for ([_]struct { needle: []const u8, member: []const u8 }{
+        .{ .needle = "profiles[0].bio", .member = "bio" },
+        .{ .needle = "mal.items(.profile)[0].score", .member = "score" },
+        .{ .needle = "mal.slice().items(.profile)[0].bio", .member = "bio" },
+        .{ .needle = "mal.get(0).name", .member = "name" },
+        .{ .needle = "mal.pop().?.age", .member = "age" },
+        .{ .needle = "u_zero.profile.bio", .member = "bio" },
+        .{ .needle = "u_z.age", .member = "age" },
+        .{ .needle = "u_ptr.name", .member = "name" },
+        .{ .needle = "u_slice[0].age", .member = "age" },
+    }) |p| {
+        const dot = std.mem.lastIndexOfScalar(u8, p.needle, '.').?;
+        const off: u32 = @intCast(std.mem.indexOf(u8, src, p.needle).? + dot + 1);
+        const sym = (try ws.resolveSymbolAt(id, off)) orelse {
+            std.debug.print("WAVE 4 LIVE STD FAILED: {s}\n", .{p.needle});
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expectEqual(id, sym.decl.doc_id);
+        try std.testing.expectEqualStrings(p.member, idx.decls[@backingInt(sym.decl.decl_index)].name);
+    }
+
+    // Anonymous struct literal inside `configure(.{ .host = "localhost", })`.
+    const cfg_pos: u32 = @intCast(std.mem.indexOf(u8, src, "host = \"localhost\", ").? + "host = \"localhost\", ".len);
+    const cfg_ctx = (try ws.resolveExpectedStructInit(id, cfg_pos)).?;
+    try std.testing.expectEqual(opts_scope, cfg_ctx.container.scope);
+    try std.testing.expect(cfg_ctx.isFieldAssigned("host"));
+    try std.testing.expect(!cfg_ctx.isFieldAssigned("port"));
+    try std.testing.expect(cfg_ctx.in_field_name_pos);
+
+    // Anonymous struct literal inside `std.mem.zeroInit(User, .{ .name = "alice", .age = 30 })`.
+    const zi_pos: u32 = @intCast(std.mem.indexOf(u8, src, ".age = 30").?);
+    const zi_ctx = (try ws.resolveExpectedStructInit(id, zi_pos)).?;
+    try std.testing.expectEqual(user_scope, zi_ctx.container.scope);
+    try std.testing.expect(zi_ctx.isFieldAssigned("name"));
+    try std.testing.expect(zi_ctx.isFieldAssigned("age"));
+
+    // Go-to-def on `.age` inside `std.mem.zeroInit(User, .{ ... })` jumps to `User.age`.
+    const zi_age_sym = (try ws.resolveSymbolAt(id, zi_pos + 1)).?;
+    try std.testing.expectEqualStrings("age", idx.decls[@backingInt(zi_age_sym.decl.decl_index)].name);
+}
+
+test "Wave 4 (#2499, #2624, #3292): error-set indexing, return set, switch context, and error.Name go-to-def" {
+    const gpa = std.testing.allocator;
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const src =
+        \\pub const IoErr = error{
+        \\    NotFound,
+        \\    AccessDenied,
+        \\};
+        \\pub const ParseErr = error{
+        \\    InvalidSyntax,
+        \\    Overflow,
+        \\};
+        \\pub const AppErr = IoErr || ParseErr;
+        \\pub fn run() AppErr!void {
+        \\    return error.NotFound;
+        \\}
+        \\pub fn inferred() !void {
+        \\    return error.Boom;
+        \\}
+        \\pub fn handle() void {
+        \\    run() catch |err| switch (err) {
+        \\        error.NotFound => {},
+        \\        error.Overflow => {},
+        \\    };
+        \\}
+    ;
+
+    const id = try ws.openDocument("file:///tmp/err_sets_w4.zig", 1, src);
+    const idx = try ws.ensureIndex(id);
+
+    // 1. Named error-set scope indexed with `.error_set` kind and `.enum_field` members.
+    const io_err_decl = idx.decls[@backingInt(lookupMember(idx, .root, "IoErr").?)];
+    const io_err_scope = io_err_decl.body_scope.unwrap().?;
+    try std.testing.expectEqual(ScopeKind.error_set, idx.scopes[@backingInt(io_err_scope)].kind);
+    try std.testing.expect(lookupMember(idx, io_err_scope, "NotFound") != null);
+    try std.testing.expect(lookupMember(idx, io_err_scope, "AccessDenied") != null);
+
+    // 2. `resolveErrorSetForReturn` inside merged `AppErr!void`.
+    const ret_pos: u32 = @intCast(std.mem.indexOf(u8, src, "return error.NotFound").? + "return error.".len);
+    const ret_set = (try ws.resolveErrorSetForReturn(id, ret_pos)).?;
+    try std.testing.expectEqual(@as(usize, 4), ret_set.names().len);
+    try std.testing.expect(ret_set.contains("NotFound"));
+    try std.testing.expect(ret_set.contains("AccessDenied"));
+    try std.testing.expect(ret_set.contains("InvalidSyntax"));
+    try std.testing.expect(ret_set.contains("Overflow"));
+
+    // 3. `resolveErrorSetForReturn` inside inferred `!void`.
+    const inf_pos: u32 = @intCast(std.mem.indexOf(u8, src, "return error.Boom").? + "return error.".len);
+    const inf_set = (try ws.resolveErrorSetForReturn(id, inf_pos)).?;
+    try std.testing.expect(inf_set.contains("Boom"));
+
+    // 4. `resolveSwitchContext` on `run() catch |err| switch (err) { ... }`.
+    const sw_pos: u32 = @intCast(std.mem.indexOf(u8, src, "error.Overflow =>").?);
+    const sw_ctx = (try ws.resolveSwitchContext(id, sw_pos)).?;
+    try std.testing.expect(sw_ctx.is_error_set);
+    try std.testing.expect(sw_ctx.isTagCovered("NotFound"));
+    try std.testing.expect(sw_ctx.isTagCovered("Overflow"));
+    try std.testing.expect(!sw_ctx.isTagCovered("AccessDenied"));
+    try std.testing.expect(sw_ctx.error_set.contains("AccessDenied"));
+    try std.testing.expect(sw_ctx.error_set.contains("InvalidSyntax"));
+
+    // 5. Go-to-definition on `error.NotFound` in return & switch jumps to `IoErr.NotFound`.
+    const ret_sym = (try ws.resolveSymbolAt(id, ret_pos)).?;
+    try std.testing.expectEqualStrings("NotFound", idx.decls[@backingInt(ret_sym.decl.decl_index)].name);
+    const sw_nf_pos: u32 = @intCast(std.mem.indexOf(u8, src, "error.NotFound =>").? + "error.".len);
+    const sw_sym = (try ws.resolveSymbolAt(id, sw_nf_pos)).?;
+    try std.testing.expectEqualStrings("NotFound", idx.decls[@backingInt(sw_sym.decl.decl_index)].name);
+
+    // 6. Incomplete-AST mid-typing recovery (`dial() catch |err| switch (err) { error.Timeout => {}, error.| };`).
+    const incomplete_src =
+        \\pub const NetErr = error{ Timeout, Refused, Reset };
+        \\pub fn dial() NetErr!void {
+        \\    return error.Timeout;
+        \\}
+        \\pub fn connect() void {
+        \\    dial() catch |err| switch (err) {
+        \\        error.Timeout => {},
+        \\        error.
+        \\    };
+        \\}
+    ;
+    const inc_id = try ws.openDocument("file:///tmp/err_incomplete_w4.zig", 1, incomplete_src);
+    const inc_pos: u32 = @intCast(std.mem.indexOf(u8, incomplete_src, "        error.\n").? + "        error.".len);
+    const inc_sw = (try ws.resolveSwitchContext(inc_id, inc_pos)).?;
+    try std.testing.expect(inc_sw.is_error_set);
+    try std.testing.expect(inc_sw.in_case_pattern);
+    try std.testing.expect(inc_sw.isTagCovered("Timeout"));
+    try std.testing.expect(!inc_sw.isTagCovered("Refused"));
+    try std.testing.expect(inc_sw.error_set.contains("Timeout"));
+    try std.testing.expect(inc_sw.error_set.contains("Refused"));
+    try std.testing.expect(inc_sw.error_set.contains("Reset"));
+}
+
+test "Wave 4 (#3212, #3232): .zon indexing and @import(\"build.zig.zon\") field resolution" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const zon_src =
+        \\.{
+        \\    .name = .demo_pkg,
+        \\    .version = "0.2.0",
+        \\    .dependencies = .{
+        \\        .foo = .{
+        \\            .path = "libs/foo",
+        \\        },
+        \\    },
+        \\}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = zon_src });
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(tmp_abs);
+
+    const main_path = try std.fs.path.join(gpa, &.{ tmp_abs, "main.zig" });
+    defer gpa.free(main_path);
+    const main_uri = try Transport.pathToUri(gpa, main_path);
+    defer gpa.free(main_uri);
+
+    const main_src =
+        \\const manifest = @import("build.zig.zon");
+        \\pub fn info() []const u8 {
+        \\    _ = manifest.version;
+        \\    return manifest.dependencies.foo.path;
+        \\}
+    ;
+
+    var ws = Workspace.init(gpa, io);
+    defer ws.deinit();
+    const main_id = try ws.openDocument(main_uri, 1, main_src);
+
+    // Resolve `manifest.version` -> `version` field in `build.zig.zon`.
+    const ver_off: u32 = @intCast(std.mem.indexOf(u8, main_src, "manifest.version").? + "manifest.".len);
+    const ver_sym = (try ws.resolveSymbolAt(main_id, ver_off)).?;
+    const zon_doc_id = ver_sym.decl.doc_id;
+    try std.testing.expect(zon_doc_id != main_id);
+    const zon_idx = try ws.ensureIndex(zon_doc_id);
+    try std.testing.expectEqualStrings("version", zon_idx.decls[@backingInt(ver_sym.decl.decl_index)].name);
+
+    // Resolve nested `manifest.dependencies.foo.path` -> `path` field inside nested `.zon` scope.
+    const path_off: u32 = @intCast(std.mem.indexOf(u8, main_src, "manifest.dependencies.foo.path").? + "manifest.dependencies.foo.".len);
+    const path_sym = (try ws.resolveSymbolAt(main_id, path_off)).?;
+    try std.testing.expectEqual(zon_doc_id, path_sym.decl.doc_id);
+    try std.testing.expectEqualStrings("path", zon_idx.decls[@backingInt(path_sym.decl.decl_index)].name);
+
+    // Verify hierarchical `.zon` scopes exist for `documentSymbols`.
+    const deps_decl = zon_idx.decls[@backingInt(lookupMember(zon_idx, .root, "dependencies").?)];
+    const deps_scope = deps_decl.body_scope.unwrap().?;
+    const foo_decl = zon_idx.decls[@backingInt(lookupMember(zon_idx, deps_scope, "foo").?)];
+    try std.testing.expect(foo_decl.body_scope != .none);
+}
+
+test "Wave 4 (#3329): Fixed-pattern Zig 0.17 SoA @typeInfo unwrapping" {
+    const gpa = std.testing.allocator;
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const src =
+        \\pub const Profile = struct { bio: []const u8 };
+        \\pub const User = struct {
+        \\    profile: Profile,
+        \\    age: u32,
+        \\};
+        \\pub const Status = enum(u16) { ok = 0, fail = 1 };
+        \\pub const MyErr = error{ Failed };
+        \\pub const PtrChild = @typeInfo(*User).pointer.child;
+        \\pub const OptChild = @typeInfo(?User).optional.child;
+        \\pub const EuPayload = @typeInfo(MyErr!User).error_union.payload;
+        \\pub const EnumTag = @typeInfo(Status).@"enum".tag_type;
+        \\pub const Field0 = @typeInfo(User).@"struct".field_types[0];
+        \\pub const Field1 = @typeInfo(User).@"struct".field_types[1];
+        \\pub fn use(a: PtrChild, b: OptChild, c: EuPayload, f0: Field0) void {
+        \\    _ = a.age;
+        \\    _ = b.profile;
+        \\    _ = c.age;
+        \\    _ = f0.bio;
+        \\}
+    ;
+
+    const id = try ws.openDocument("file:///tmp/typeinfo_w4.zig", 1, src);
+    const idx = try ws.ensureIndex(id);
+
+    const tag_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "EnumTag").?, 0);
+    try std.testing.expectEqualStrings("u16", tag_ty.primitive);
+
+    const f1_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "Field1").?, 0);
+    try std.testing.expectEqualStrings("u32", f1_ty.primitive);
+
+    for ([_]struct { needle: []const u8, member: []const u8 }{
+        .{ .needle = "a.age", .member = "age" },
+        .{ .needle = "b.profile", .member = "profile" },
+        .{ .needle = "c.age", .member = "age" },
+        .{ .needle = "f0.bio", .member = "bio" },
+    }) |p| {
+        const dot = std.mem.lastIndexOfScalar(u8, p.needle, '.').?;
+        const off: u32 = @intCast(std.mem.indexOf(u8, src, p.needle).? + dot + 1);
+        const sym = (try ws.resolveSymbolAt(id, off)).?;
+        try std.testing.expectEqualStrings(p.member, idx.decls[@backingInt(sym.decl.decl_index)].name);
+    }
+}
+
+test {
+    _ = layout_mod;
+    _ = error_sets_mod;
+    _ = comptime_eval_mod;
+}
+
+test "DX P0.2/P0.3: read-only loadFileFromDisk preserves TypeEnvId and depth-cap does not poison expr_cache" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "dep.zig", .data = "pub const Item = struct { x: u32 };\n" });
+    const dep_abs = try tmp.dir.realPathFileAlloc(io, "dep.zig", gpa);
+    defer gpa.free(dep_abs);
+
+    var ws = Workspace.init(gpa, io);
+    defer ws.deinit();
+
+    const main_id = try ws.openDocument("file:///tmp/p02_main.zig", 1,
+        \\pub const A = struct { v: u32 };
+        \\pub fn use() void {
+        \\    const a: A = .{ .v = 1 };
+        \\    _ = a;
+        \\}
+    );
+    const rev_before = ws.revision;
+
+    // Intern a TypeEnv, then lazily load an untracked file from disk: revision & TypeEnv MUST remain intact!
+    var env: TypeEnv = .{};
+    env.put("T", .{ .type_val = .{ .primitive = "u32" } });
+    const env_id = try ws.internTypeEnv(env);
+    try std.testing.expect(env_id != .none);
+
+    const dep_id = (try ws.loadFileFromDisk(dep_abs)).?;
+    try std.testing.expect(!ws.getDoc(dep_id).is_open);
+    try std.testing.expectEqual(rev_before, ws.revision);
+    try std.testing.expectEqualStrings("u32", ws.lookupTypeEnvBinding(env_id, "T").?.primitive);
+
+    // P0.3: calling resolveExprTypeWithEnv near `max_resolve_depth` must NOT poison `expr_cache` for depth 0!
+    const idx = try ws.ensureIndex(main_id);
+    const a_decl = lookupInScopeChain(idx, idx.scopes[idx.scopes.len - 1].parent.unwrap() orelse .root, "A") orelse
+        lookupMember(idx, .root, "A").?;
+    const a_node = idx.decls[@backingInt(a_decl)].init_node.unwrap().?;
+    _ = try ws.resolveExprTypeWithEnv(main_id, .root, a_node, .none, max_resolve_depth - 1);
+    const full_ty = try ws.resolveExprTypeWithEnv(main_id, .root, a_node, .none, 0);
+    try std.testing.expect(full_ty == .container);
+}
+
+test "DX P0.5: std.meta.FieldEnum and DeclEnum resolution, completion target, and go-to-def" {
+    const gpa = std.testing.allocator;
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const src =
+        \\pub const meta = struct {
+        \\    pub fn FieldEnum(comptime T: type) type { _ = T; return @Enum(u8, .exhaustive, &.{}, &.{}); }
+        \\    pub fn DeclEnum(comptime T: type) type { _ = T; return @Enum(u8, .exhaustive, &.{}, &.{}); }
+        \\};
+        \\pub const UserRecord = struct {
+        \\    id: u64,
+        \\    password_hash: []const u8,
+        \\    pub fn greet(self: @This()) void { _ = self; }
+        \\};
+        \\pub const Role = struct {
+        \\    role_name: []const u8,
+        \\};
+        \\pub fn Query(comptime Model: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        pub fn whereEq(self: Self, comptime field: meta.FieldEnum(Model), val: anytype) Self { _ = field; _ = val; return self; }
+        \\        pub fn whereJoined(self: Self, comptime Other: type, comptime field: meta.FieldEnum(Other)) Self { _ = field; return self; }
+        \\    };
+        \\}
+        \\pub fn run(q: Query(UserRecord), id: u64) void {
+        \\    const f: meta.FieldEnum(UserRecord) = .id;
+        \\    const d: meta.DeclEnum(UserRecord) = .greet;
+        \\    _ = q.whereEq(.password_hash, "x").whereJoined(Role, .role_name);
+        \\    _ = q.whereEq(.id, id);
+        \\    _ = q.whereEq(.nonexistent, id);
+        \\    _ = f;
+        \\    _ = d;
+        \\}
+    ;
+
+    const id = try ws.openDocument("file:///tmp/field_enum_dx.zig", 1, src);
+    const idx = try ws.ensureIndex(id);
+    const user_scope = idx.decls[@backingInt(lookupMember(idx, .root, "UserRecord").?)].body_scope.unwrap().?;
+    const role_scope = idx.decls[@backingInt(lookupMember(idx, .root, "Role").?)].body_scope.unwrap().?;
+
+    // 1. Direct `meta.FieldEnum(UserRecord)` & `meta.DeclEnum(UserRecord)` targets.
+    const f_dot: u32 = @intCast(std.mem.indexOf(u8, src, "= .id;").? + 2);
+    const f_et = (try ws.resolveExpectedEnumTarget(id, f_dot)).?;
+    try std.testing.expectEqual(ExpectedEnumKind.field_enum, f_et.kind);
+    try std.testing.expectEqual(user_scope, f_et.scope);
+
+    const d_dot: u32 = @intCast(std.mem.indexOf(u8, src, "= .greet;").? + 2);
+    const d_et = (try ws.resolveExpectedEnumTarget(id, d_dot)).?;
+    try std.testing.expectEqual(ExpectedEnumKind.decl_enum, d_et.kind);
+    try std.testing.expectEqual(user_scope, d_et.scope);
+
+    // 2. Generic `Query(UserRecord).whereEq(.password_hash, ...)` and `.whereJoined(Role, .role_name)`.
+    const pw_dot: u32 = @intCast(std.mem.indexOf(u8, src, ".password_hash").?);
+    const pw_et = (try ws.resolveExpectedEnumTarget(id, pw_dot)).?;
+    try std.testing.expectEqual(ExpectedEnumKind.field_enum, pw_et.kind);
+    try std.testing.expectEqual(user_scope, pw_et.scope);
+    const pw_sym = (try ws.resolveSymbolAt(id, pw_dot + 1)).?;
+    try std.testing.expectEqual(lookupMember(idx, user_scope, "password_hash").?, pw_sym.decl.decl_index);
+
+    const role_dot: u32 = @intCast(std.mem.indexOf(u8, src, ".role_name").?);
+    const role_et = (try ws.resolveExpectedEnumTarget(id, role_dot)).?;
+    try std.testing.expectEqual(ExpectedEnumKind.field_enum, role_et.kind);
+    try std.testing.expectEqual(role_scope, role_et.scope);
+    const role_sym = (try ws.resolveSymbolAt(id, role_dot + 1)).?;
+    try std.testing.expectEqual(lookupMember(idx, role_scope, "role_name").?, role_sym.decl.decl_index);
+
+    // 3. `.id` jumps to `UserRecord.id` (NOT parameter `id`), and `.nonexistent` returns null (NOT local scope).
+    const qid_dot: u32 = @intCast(std.mem.indexOf(u8, src, "whereEq(.id, id)").? + "whereEq(".len);
+    const qid_sym = (try ws.resolveSymbolAt(id, qid_dot + 1)).?;
+    try std.testing.expectEqual(lookupMember(idx, user_scope, "id").?, qid_sym.decl.decl_index);
+
+    const bad_dot: u32 = @intCast(std.mem.indexOf(u8, src, ".nonexistent").?);
+    try std.testing.expect((try ws.resolveSymbolAt(id, bad_dot + 1)) == null);
+}
+
+test "DX P1.2/P1.4/P2.1/P2.3: fn.return_type, spec.as, switch(@typeInfo), zeroInit scope, MAL guard, clean names & namespace layout" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const src =
+        \\pub const User = struct { id: u64, name: []const u8 };
+        \\pub const UserRecord = struct { id: u64, name: []const u8, secret: []const u8 };
+        \\pub const RichState = struct {
+        \\    pub const Locals = struct { trace_id: u64 = 0 };
+        \\    db_name: []const u8,
+        \\};
+        \\pub const PlainState = struct { db_name: []const u8 };
+        \\pub const NamespaceOnly = struct {
+        \\    pub fn helper() void {}
+        \\};
+        \\pub fn JoinHandle(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn join(self: *@This()) T { _ = self; unreachable; }
+        \\    };
+        \\}
+        \\pub fn ReturnType(func: anytype) type {
+        \\    return if (@typeInfo(@TypeOf(func)).@"fn".return_type) |ret| ret else void;
+        \\}
+        \\pub fn spawnBlocking(func: anytype) !JoinHandle(ReturnType(func)) { _ = func; unreachable; }
+        \\pub fn hashPw() ![]const u8 { return "h"; }
+        \\pub fn verifyPw() bool { return true; }
+        \\pub fn TxPayload(comptime BodyFn: type) type {
+        \\    const ret = @typeInfo(BodyFn).@"fn".return_type.?;
+        \\    return switch (@typeInfo(ret)) {
+        \\        .error_union => |eu| eu.payload,
+        \\        else => ret,
+        \\    };
+        \\}
+        \\pub fn transact(comptime body: anytype) !TxPayload(@TypeOf(body)) { _ = body; unreachable; }
+        \\pub fn txBody() !User { unreachable; }
+        \\pub fn Compiled(comptime Model: type, comptime spec: anytype) type {
+        \\    const SpecT = @TypeOf(spec);
+        \\    const RowT: type = comptime if (@hasField(SpecT, "as")) spec.as else Model;
+        \\    return struct {
+        \\        pub fn optional() !?RowT { unreachable; }
+        \\    };
+        \\}
+        \\pub fn ContextImpl(comptime State: type, comptime StateField: type, comptime LocalsT: type) type {
+        \\    return struct {
+        \\        pub const StateType = State;
+        \\        state: StateField,
+        \\        locals: LocalsT,
+        \\    };
+        \\}
+        \\pub fn Context(comptime State: type) type {
+        \\    if (State == void) return ContextImpl(void, void, void);
+        \\    const LocalsT = switch (@typeInfo(State)) {
+        \\        .@"struct", .@"union", .@"enum" => if (@hasDecl(State, "Locals")) State.Locals else void,
+        \\        else => void,
+        \\    };
+        \\    return ContextImpl(State, *State, LocalsT);
+        \\}
+        \\pub fn Bucket(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn items(self: @This(), comptime k: anytype) u32 { _ = self; _ = k; return 0; }
+        \\    };
+        \\}
+        \\const QAs = Compiled(UserRecord, .{ .as = User });
+        \\const QDef = Compiled(UserRecord, .{ .limit = 10 });
+        \\pub fn use(ctx_rich: *Context(RichState), ctx_plain: *Context(PlainState), ctx_void: *Context(void), b: Bucket(User)) !void {
+        \\    var h_task = try spawnBlocking(hashPw);
+        \\    const hashed = try h_task.join();
+        \\    var v_task = try spawnBlocking(verifyPw);
+        \\    const verified = v_task.join();
+        \\    const tx_user = try transact(txBody);
+        \\    const u_as = (try QAs.optional()).?;
+        \\    const u_def = (try QDef.optional()).?;
+        \\    const b_res = b.items(.id);
+        \\    _ = ctx_rich.state;
+        \\    _ = ctx_rich.locals.trace_id;
+        \\    _ = ctx_plain.locals;
+        \\    _ = ctx_void.state;
+        \\    _ = hashed;
+        \\    _ = verified;
+        \\    _ = tx_user.name;
+        \\    _ = u_as.name;
+        \\    _ = u_def.secret;
+        \\    _ = b_res;
+        \\}
+    ;
+
+    const id = try ws.openDocument("file:///tmp/dx_p1_p2.zig", 1, src);
+    const idx = try ws.ensureIndex(id);
+    const user_scope = idx.decls[@backingInt(lookupMember(idx, .root, "User").?)].body_scope.unwrap().?;
+    const rec_scope = idx.decls[@backingInt(lookupMember(idx, .root, "UserRecord").?)].body_scope.unwrap().?;
+    const rich_scope = idx.decls[@backingInt(lookupMember(idx, .root, "RichState").?)].body_scope.unwrap().?;
+    const locals_scope = idx.decls[@backingInt(lookupMember(idx, rich_scope, "Locals").?)].body_scope.unwrap().?;
+
+    // P1.2: `zio.spawnBlocking` (`![]const u8` & `bool`) + `Session.transact` (`TxPayload` -> `User`).
+    const hashed_sym = (try ws.resolveSymbolAt(id, @intCast(std.mem.indexOf(u8, src, "_ = hashed;").? + 4))).?;
+    try std.testing.expectEqualStrings("[]const u8", (try ws.resolveDeclType(id, hashed_sym.decl.decl_index, 0)).primitive);
+
+    const verified_sym = (try ws.resolveSymbolAt(id, @intCast(std.mem.indexOf(u8, src, "_ = verified;").? + 4))).?;
+    try std.testing.expectEqualStrings("bool", (try ws.resolveDeclType(id, verified_sym.decl.decl_index, 0)).primitive);
+
+    const tx_name_off: u32 = @intCast(std.mem.indexOf(u8, src, "tx_user.name").? + "tx_user.".len);
+    const tx_name_sym = (try ws.resolveSymbolAt(id, tx_name_off)).?;
+    try std.testing.expectEqual(lookupMember(idx, user_scope, "name").?, tx_name_sym.decl.decl_index);
+
+    // P2.1a: Anonymous struct `spec.as` projection (`QAs` -> `User`, `QDef` -> `UserRecord`).
+    const u_as_off: u32 = @intCast(std.mem.indexOf(u8, src, "u_as.name").? + "u_as.".len);
+    try std.testing.expectEqual(lookupMember(idx, user_scope, "name").?, (try ws.resolveSymbolAt(id, u_as_off)).?.decl.decl_index);
+
+    const u_def_off: u32 = @intCast(std.mem.indexOf(u8, src, "u_def.secret").? + "u_def.".len);
+    try std.testing.expectEqual(lookupMember(idx, rec_scope, "secret").?, (try ws.resolveSymbolAt(id, u_def_off)).?.decl.decl_index);
+
+    // P2.1b & P0.4: `Context(RichState|PlainState|void)` via `switch (@typeInfo(State))` + env-aware hover type!
+    const rich_state_off: u32 = @intCast(std.mem.indexOf(u8, src, "ctx_rich.state").? + "ctx_rich.".len);
+    const rich_state_sym = (try ws.resolveSymbolAt(id, rich_state_off)).?;
+    const rich_state_ty = try ws.resolveDeclTypeWithEnv(rich_state_sym.decl.doc_id, rich_state_sym.decl.decl_index, rich_state_sym.decl.env_id, 0);
+    try std.testing.expectEqualStrings("*RichState", rich_state_ty.formatBrief(arena).?);
+
+    const trace_off: u32 = @intCast(std.mem.indexOf(u8, src, "ctx_rich.locals.trace_id").? + "ctx_rich.locals.".len);
+    try std.testing.expectEqual(lookupMember(idx, locals_scope, "trace_id").?, (try ws.resolveSymbolAt(id, trace_off)).?.decl.decl_index);
+
+    const plain_locals_off: u32 = @intCast(std.mem.indexOf(u8, src, "ctx_plain.locals").? + "ctx_plain.".len);
+    const plain_locals_sym = (try ws.resolveSymbolAt(id, plain_locals_off)).?;
+    try std.testing.expectEqualStrings("void", (try ws.resolveDeclTypeWithEnv(plain_locals_sym.decl.doc_id, plain_locals_sym.decl.decl_index, plain_locals_sym.decl.env_id, 0)).primitive);
+
+    const void_state_off: u32 = @intCast(std.mem.indexOf(u8, src, "ctx_void.state").? + "ctx_void.".len);
+    const void_state_sym = (try ws.resolveSymbolAt(id, void_state_off)).?;
+    try std.testing.expectEqualStrings("void", (try ws.resolveDeclTypeWithEnv(void_state_sym.decl.doc_id, void_state_sym.decl.decl_index, void_state_sym.decl.env_id, 0)).primitive);
+
+    // P1.4: `zeroInit` fallback must NOT fire on `Compiled(UserRecord, .{ .| })` and `Bucket.items` must NOT be hijacked by MultiArrayList!
+    const compiled_dot: u32 = @intCast(std.mem.indexOf(u8, src, ".{ .as = User }").? + 3);
+    try std.testing.expect((try ws.resolveExpectedStructInit(id, compiled_dot)) == null);
+
+    const b_res_sym = (try ws.resolveSymbolAt(id, @intCast(std.mem.indexOf(u8, src, "_ = b_res;").? + 4))).?;
+    try std.testing.expectEqualStrings("u32", (try ws.resolveDeclType(id, b_res_sym.decl.decl_index, 0)).primitive);
+
+    // P2.3: Clean display names (`mem/Allocator.zig` -> `Allocator`) & `null` layout on 0-field namespace structs.
+    try std.testing.expectEqualStrings("Allocator", cleanContainerDisplayName("mem/Allocator.zig"));
+    try std.testing.expectEqualStrings("Io", cleanContainerDisplayName("Io.zig"));
+    const ns_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "NamespaceOnly").?, 0);
+    try std.testing.expect((try ws.computeTypeLayout(id, ns_ty)) == null);
+
+    // P2.3: `resolveTypeTarget` directly maps `ResolvedType` to its container decl.
+    const ttarget = (try ws.resolveTypeTarget(rich_state_ty)).?;
+    try std.testing.expectEqual(lookupMember(idx, .root, "RichState").?, ttarget.decl.decl_index);
 }

@@ -46,6 +46,19 @@ pub const Config = struct {
     }
 };
 
+const max_bsp_sessions: usize = 4;
+
+const BspSlot = struct {
+    root_dir: []u8,
+    session: BuildHost.PersistentSession,
+    last_used: u64,
+};
+
+const RootCompilerDiags = struct {
+    root_dir: []u8,
+    diags: []BuildHost.CompilerDiagnostic,
+};
+
 gpa: Allocator,
 io: ?Io,
 transport: Transport,
@@ -64,8 +77,9 @@ client_snippet_support: bool = false,
 bsp_gen: u64 = 0,
 
 cancelled_requests: std.ArrayList(Transport.RequestId) = .empty,
-bsp_session: ?BuildHost.PersistentSession = null,
-compiler_diags: []BuildHost.CompilerDiagnostic = &.{},
+bsp_sessions: std.ArrayList(BspSlot) = .empty,
+bsp_use_clock: u64 = 0,
+compiler_diags_by_root: std.ArrayList(RootCompilerDiags) = .empty,
 
 pub fn init(
     gpa: Allocator,
@@ -120,19 +134,26 @@ pub fn init(
 }
 
 pub fn deinit(self: *Server) void {
-    if (self.bsp_session) |*session| {
-        session.deinit();
-        self.bsp_session = null;
-    }
+    self.clearBspSessions();
+    self.bsp_sessions.deinit(self.gpa);
     for (self.cancelled_requests.items) |cid| cid.deinit(self.gpa);
     self.cancelled_requests.deinit(self.gpa);
-    self.clearCompilerDiags();
+    self.clearAllCompilerDiags();
+    self.compiler_diags_by_root.deinit(self.gpa);
     self.config.deinit(self.gpa);
     if (self.zig_exe) |p| self.gpa.free(p);
     if (self.lib_dir) |p| self.gpa.free(p);
     if (self.global_cache_dir) |p| self.gpa.free(p);
     self.workspace.deinit();
     self.transport.deinit();
+}
+
+fn clearBspSessions(self: *Server) void {
+    for (self.bsp_sessions.items) |*slot| {
+        slot.session.deinit();
+        self.gpa.free(slot.root_dir);
+    }
+    self.bsp_sessions.clearRetainingCapacity();
 }
 
 fn featureOptions(self: *const Server) Features.FeatureOptions {
@@ -176,11 +197,78 @@ fn consumeCancellation(self: *Server, id: Transport.RequestId) bool {
     return false;
 }
 
-fn clearCompilerDiags(self: *Server) void {
-    for (self.compiler_diags) |*d| d.deinit(self.gpa);
-    self.gpa.free(self.compiler_diags);
-    self.compiler_diags = &.{};
+fn freeCompilerDiagSlice(gpa: Allocator, diags: []BuildHost.CompilerDiagnostic) void {
+    for (diags) |*d| d.deinit(gpa);
+    if (diags.len > 0) gpa.free(diags);
+}
+
+fn clearAllCompilerDiags(self: *Server) void {
+    for (self.compiler_diags_by_root.items) |*entry| {
+        freeCompilerDiagSlice(self.gpa, entry.diags);
+        self.gpa.free(entry.root_dir);
+    }
+    self.compiler_diags_by_root.clearRetainingCapacity();
     self.bsp_gen += 1;
+}
+
+/// Replaces compiler diagnostics for `root_dir` only, preserving diagnostics from
+/// other subprojects in a monorepo. Takes ownership of `new_diags`.
+fn replaceCompilerDiagsForRoot(
+    self: *Server,
+    root_dir: []const u8,
+    new_diags: []BuildHost.CompilerDiagnostic,
+) void {
+    for (self.compiler_diags_by_root.items) |*entry| {
+        if (std.mem.eql(u8, entry.root_dir, root_dir)) {
+            freeCompilerDiagSlice(self.gpa, entry.diags);
+            entry.diags = new_diags;
+            self.bsp_gen += 1;
+            return;
+        }
+    }
+    if (new_diags.len == 0) {
+        self.bsp_gen += 1;
+        return;
+    }
+    const root_dup = self.gpa.dupe(u8, root_dir) catch {
+        freeCompilerDiagSlice(self.gpa, new_diags);
+        return;
+    };
+    self.compiler_diags_by_root.append(self.gpa, .{
+        .root_dir = root_dup,
+        .diags = new_diags,
+    }) catch {
+        self.gpa.free(root_dup);
+        freeCompilerDiagSlice(self.gpa, new_diags);
+        return;
+    };
+    self.bsp_gen += 1;
+}
+
+fn compilerDiagsCountForRoot(self: *const Server, root_dir: []const u8) usize {
+    for (self.compiler_diags_by_root.items) |entry| {
+        if (std.mem.eql(u8, entry.root_dir, root_dir)) return entry.diags.len;
+    }
+    return 0;
+}
+
+fn allCompilerDiagsSlice(self: *const Server, arena: Allocator) Allocator.Error![]const BuildHost.CompilerDiagnostic {
+    const roots = self.compiler_diags_by_root.items;
+    if (roots.len == 0) return &.{};
+    if (roots.len == 1) return roots[0].diags;
+
+    var total: usize = 0;
+    for (roots) |entry| total += entry.diags.len;
+    if (total == 0) return &.{};
+
+    const flat = try arena.alloc(BuildHost.CompilerDiagnostic, total);
+    var offset: usize = 0;
+    for (roots) |entry| {
+        if (entry.diags.len == 0) continue;
+        @memcpy(flat[offset .. offset + entry.diags.len], entry.diags);
+        offset += entry.diags.len;
+    }
+    return flat;
 }
 
 /// Runs the blocking LSP read-dispatch-respond loop until `exit` or EOF.
@@ -458,7 +546,8 @@ fn dispatch(self: *Server, arena: Allocator, obj: std.json.ObjectMap) !void {
             return;
         };
         const client_diags = try extractContextDiagnostics(arena, params);
-        const res = try Features.codeAction(arena, &self.workspace, doc_id, range, client_diags);
+        const only_kinds = try extractContextOnlyKinds(arena, params);
+        const res = try Features.codeActionWithContext(arena, &self.workspace, doc_id, range, client_diags, only_kinds);
         try self.transport.writeResponse(id, res);
         return;
     }
@@ -685,7 +774,19 @@ fn dispatch(self: *Server, arena: Allocator, obj: std.json.ObjectMap) !void {
             try self.transport.writeError(id, .invalid_params, "Missing command");
             return;
         };
-        try self.handleExecuteCommand(arena, id, cmd);
+        const target_path: ?[]const u8 = blk: {
+            const p = params orelse break :blk null;
+            if (p != .object) break :blk null;
+            const args_v = p.object.get("arguments") orelse break :blk null;
+            if (args_v != .array or args_v.array.items.len == 0) break :blk null;
+            if (args_v.array.items[0] != .string) break :blk null;
+            const uri = args_v.array.items[0].string;
+            if (self.workspace.findByUri(uri)) |doc_id| {
+                break :blk self.workspace.getDoc(doc_id).path;
+            }
+            break :blk Transport.uriToPath(arena, uri) catch null;
+        };
+        try self.handleExecuteCommand(arena, id, cmd, target_path);
         return;
     }
 
@@ -834,9 +935,9 @@ fn handleDidChangeConfiguration(self: *Server, params: ?std.json.Value) !void {
     if (p != .object) return;
     const settings = p.object.get("settings") orelse return;
     const bsp_changed = try self.applyConfigJson(settings);
-    if (bsp_changed and self.bsp_session != null) {
-        self.bsp_session.?.deinit();
-        self.bsp_session = null;
+    if (bsp_changed and (self.bsp_sessions.items.len > 0 or self.compiler_diags_by_root.items.len > 0)) {
+        self.clearBspSessions();
+        self.clearAllCompilerDiags();
         if (self.initialized) {
             self.refreshBuildGraph(false, null);
         }
@@ -979,7 +1080,8 @@ fn handleDocumentDiagnostic(
         }
     }
 
-    const diags = try Features.diagnostics(arena, &self.workspace, doc_id, self.compiler_diags);
+    const compiler_diags = try self.allCompilerDiagsSlice(arena);
+    const diags = try Features.diagnostics(arena, &self.workspace, doc_id, compiler_diags);
     try self.transport.writeResponse(id, Transport.DocumentDiagnosticReport{
         .full = .{
             .resultId = result_id,
@@ -1000,6 +1102,7 @@ fn handleDidOpen(self: *Server, arena: Allocator, params: ?std.json.Value) !void
 
     const version: ?i64 = if (td.object.get("version")) |v| (if (v == .integer) v.integer else null) else null;
     const doc_id = try self.workspace.openDocument(uri_v.string, version, text_v.string);
+    self.ensureBuildGraphForPath(self.workspace.getDoc(doc_id).path);
     try self.publishDiagnosticsFor(arena, doc_id);
 }
 
@@ -1064,9 +1167,130 @@ fn buildSessionArgs(self: *const Server, scratch: *std.ArrayList([]const u8)) []
     return scratch.items;
 }
 
+fn findBspSlotIndex(self: *const Server, root_dir: []const u8) ?usize {
+    for (self.bsp_sessions.items, 0..) |slot, i| {
+        if (std.mem.eql(u8, slot.root_dir, root_dir)) return i;
+    }
+    return null;
+}
+
+fn removeBspSlot(self: *Server, idx: usize) void {
+    var removed = self.bsp_sessions.orderedRemove(idx);
+    removed.session.deinit();
+    self.gpa.free(removed.root_dir);
+}
+
+fn acquireBspSlot(
+    self: *Server,
+    io: Io,
+    zig_exe: []const u8,
+    build_root: []const u8,
+    force_restart: bool,
+) !usize {
+    self.bsp_use_clock += 1;
+    if (self.findBspSlotIndex(build_root)) |idx| {
+        self.bsp_sessions.items[idx].last_used = self.bsp_use_clock;
+        if (force_restart or !self.bsp_sessions.items[idx].session.isAlive()) {
+            self.bsp_sessions.items[idx].session.restart() catch |err| {
+                self.removeBspSlot(idx);
+                return err;
+            };
+        }
+        return idx;
+    }
+
+    // Evict least-recently-used subproject session if pool is at capacity (`max_bsp_sessions`).
+    if (self.bsp_sessions.items.len >= max_bsp_sessions) {
+        var lru_idx: usize = 0;
+        var lru_time: u64 = self.bsp_sessions.items[0].last_used;
+        for (self.bsp_sessions.items[1..], 1..) |slot, i| {
+            if (slot.last_used < lru_time) {
+                lru_time = slot.last_used;
+                lru_idx = i;
+            }
+        }
+        self.removeBspSlot(lru_idx);
+    }
+
+    var arg_scratch: std.ArrayList([]const u8) = .empty;
+    defer arg_scratch.deinit(self.gpa);
+
+    const root_dup = try self.gpa.dupe(u8, build_root);
+    errdefer self.gpa.free(root_dup);
+
+    var session = try BuildHost.PersistentSession.start(self.gpa, io, zig_exe, build_root, .{
+        .zig_lib_dir = self.lib_dir,
+        .global_cache_dir = self.global_cache_dir,
+        .check_step_name = self.config.stepName(),
+        .build_args = self.buildSessionArgs(&arg_scratch),
+    });
+    errdefer session.deinit();
+
+    // Keep `bsp_sessions` sorted lexicographically by `root_dir` so `syncAllSessionModules`
+    // is completely deterministic regardless of open/eviction history.
+    var insert_idx: usize = self.bsp_sessions.items.len;
+    for (self.bsp_sessions.items, 0..) |slot, i| {
+        if (std.mem.order(u8, root_dup, slot.root_dir) == .lt) {
+            insert_idx = i;
+            break;
+        }
+    }
+
+    try self.bsp_sessions.insert(self.gpa, insert_idx, .{
+        .root_dir = root_dup,
+        .session = session,
+        .last_used = self.bsp_use_clock,
+    });
+    return insert_idx;
+}
+
+fn isPathUnderDir(file_path: []const u8, dir_path: []const u8) bool {
+    if (dir_path.len == 0 or file_path.len < dir_path.len) return false;
+    if (!std.mem.startsWith(u8, file_path, dir_path)) return false;
+    if (file_path.len == dir_path.len) return true;
+    if (dir_path[dir_path.len - 1] == std.fs.path.sep) return true;
+    return file_path[dir_path.len] == std.fs.path.sep;
+}
+
+/// Resolves the normalized nearest enclosing directory containing `build.zig`.
+/// Returns `null` when no `build.zig` exists (standalone files / non-project dirs stay in AST+ZIR mode).
+fn resolveBuildRoot(self: *const Server, io: Io, target_path: ?[]const u8) ?[]u8 {
+    if (target_path) |tp| {
+        if (BuildHost.findNearestBuildRoot(io, self.gpa, tp, self.workspace.root_path)) |found| {
+            if (found) |dir| return dir;
+        } else |_| {}
+    }
+    const root = self.workspace.root_path orelse return null;
+    if (!BuildHost.hasBuildZig(io, self.gpa, root)) return null;
+    return std.fs.path.resolve(self.gpa, &.{root}) catch null;
+}
+
+/// On `textDocument/didOpen`, warms a monorepo subproject's BSP module graph once when
+/// its nearest `build.zig` is not yet in the session pool. Never spawns sessions for
+/// external files (stdlib / package cache) outside `workspace.root_path`.
+fn ensureBuildGraphForPath(self: *Server, doc_path: []const u8) void {
+    const io = self.io orelse return;
+    if (!std.mem.endsWith(u8, doc_path, ".zig") and !std.mem.endsWith(u8, doc_path, ".zon")) return;
+
+    if (self.workspace.root_path) |root| {
+        const norm_doc = std.fs.path.resolve(self.gpa, &.{doc_path}) catch return;
+        defer self.gpa.free(norm_doc);
+        const norm_root = std.fs.path.resolve(self.gpa, &.{root}) catch return;
+        defer self.gpa.free(norm_root);
+        if (!isPathUnderDir(norm_doc, norm_root)) return;
+    }
+
+    const build_root = self.resolveBuildRoot(io, doc_path) orelse return;
+    defer self.gpa.free(build_root);
+
+    if (self.findBspSlotIndex(build_root) != null) return;
+    self.refreshBuildGraph(false, doc_path);
+}
+
 fn refreshBuildGraph(self: *Server, run_check: bool, saved_path: ?[]const u8) void {
     const io = self.io orelse return;
-    const root = self.workspace.root_path orelse return;
+    const build_root = self.resolveBuildRoot(io, saved_path) orelse return;
+    defer self.gpa.free(build_root);
     const zig_exe = self.effectiveZigExe();
 
     const build_manifest_changed = if (saved_path) |p| blk: {
@@ -1074,34 +1298,19 @@ fn refreshBuildGraph(self: *Server, run_check: bool, saved_path: ?[]const u8) vo
         break :blk std.mem.eql(u8, base, "build.zig") or std.mem.eql(u8, base, "build.zig.zon");
     } else false;
 
-    var arg_scratch: std.ArrayList([]const u8) = .empty;
-    defer arg_scratch.deinit(self.gpa);
+    const slot_idx = self.acquireBspSlot(io, zig_exe, build_root, build_manifest_changed) catch {
+        self.refreshBuildGraphFallback(io, zig_exe, build_root, run_check);
+        return;
+    };
 
-    if (self.bsp_session == null) {
-        self.bsp_session = BuildHost.PersistentSession.start(self.gpa, io, zig_exe, root, .{
-            .zig_lib_dir = self.lib_dir,
-            .global_cache_dir = self.global_cache_dir,
-            .check_step_name = self.config.stepName(),
-            .build_args = self.buildSessionArgs(&arg_scratch),
-        }) catch {
-            self.refreshBuildGraphFallback(io, zig_exe, root, run_check);
-            return;
-        };
-    } else if (build_manifest_changed or !self.bsp_session.?.isAlive()) {
-        self.bsp_session.?.restart() catch {
-            self.bsp_session.?.deinit();
-            self.bsp_session = null;
-            self.refreshBuildGraphFallback(io, zig_exe, root, run_check);
-            return;
-        };
-    }
-
-    const session = &self.bsp_session.?;
-    self.syncSessionModules(session);
+    self.syncAllSessionModules();
+    const session = &self.bsp_sessions.items[slot_idx].session;
 
     if (!session.configured) {
-        self.clearCompilerDiags();
-        self.compiler_diags = cloneCompilerDiagnostics(self.gpa, session.config_diagnostics) catch &.{};
+        self.replaceCompilerDiagsForRoot(
+            build_root,
+            cloneCompilerDiagnostics(self.gpa, session.config_diagnostics) catch &.{},
+        );
         return;
     }
 
@@ -1111,7 +1320,7 @@ fn refreshBuildGraph(self: *Server, run_check: bool, saved_path: ?[]const u8) vo
             if (session.warmGeneratedSteps()) |warm_val| {
                 var warm = warm_val;
                 defer warm.deinit(self.gpa);
-                if (warm.modules_updated) self.syncSessionModules(session);
+                if (warm.modules_updated) self.syncAllSessionModules();
             } else |_| {}
         }
         return;
@@ -1120,43 +1329,47 @@ fn refreshBuildGraph(self: *Server, run_check: bool, saved_path: ?[]const u8) vo
     var res = session.runCheck() catch blk: {
         // Recover once from a broken pipe / exited child by restarting the persistent BSP session.
         session.restart() catch {
-            session.deinit();
-            self.bsp_session = null;
-            self.refreshBuildGraphFallback(io, zig_exe, root, true);
+            self.removeBspSlot(slot_idx);
+            self.refreshBuildGraphFallback(io, zig_exe, build_root, true);
             return;
         };
-        self.syncSessionModules(session);
+        self.syncAllSessionModules();
         if (!session.configured) {
-            self.clearCompilerDiags();
-            self.compiler_diags = cloneCompilerDiagnostics(self.gpa, session.config_diagnostics) catch &.{};
+            self.replaceCompilerDiagsForRoot(
+                build_root,
+                cloneCompilerDiagnostics(self.gpa, session.config_diagnostics) catch &.{},
+            );
             return;
         }
         break :blk session.runCheck() catch {
-            self.refreshBuildGraphFallback(io, zig_exe, root, true);
+            self.refreshBuildGraphFallback(io, zig_exe, build_root, true);
             return;
         };
     };
     defer res.deinit(self.gpa);
 
     if (res.modules_updated) {
-        self.syncSessionModules(session);
+        self.syncAllSessionModules();
     }
 
-    self.clearCompilerDiags();
-    self.compiler_diags = res.diagnostics;
+    self.replaceCompilerDiagsForRoot(build_root, res.diagnostics);
     res.diagnostics = &.{};
 }
 
-fn syncSessionModules(self: *Server, session: *const BuildHost.PersistentSession) void {
+fn syncAllSessionModules(self: *Server) void {
     self.workspace.clearModuleImportEdges();
-    for (session.inMemoryModuleSlice()) |im| {
-        _ = self.workspace.setModuleSource(im.name, im.virtual_path, im.source) catch {};
-    }
-    for (session.moduleSlice()) |mod| {
-        self.workspace.setModuleRoot(mod.name, mod.root_source_path) catch {};
-    }
-    for (session.scopedImportSlice()) |edge| {
-        self.workspace.setModuleImportEdge(edge.owner_root_path, edge.import_name, edge.target_root_path) catch {};
+    // `bsp_sessions` is maintained in sorted `root_dir` order, so sync order is deterministic.
+    for (self.bsp_sessions.items) |*slot| {
+        const session = &slot.session;
+        for (session.inMemoryModuleSlice()) |im| {
+            _ = self.workspace.setModuleSource(im.name, im.virtual_path, im.source) catch {};
+        }
+        for (session.moduleSlice()) |mod| {
+            self.workspace.setModuleRoot(mod.name, mod.root_source_path) catch {};
+        }
+        for (session.scopedImportSlice()) |edge| {
+            self.workspace.setModuleImportEdge(edge.owner_root_path, edge.import_name, edge.target_root_path) catch {};
+        }
     }
 }
 
@@ -1164,7 +1377,7 @@ fn refreshBuildGraphFallback(self: *Server, io: Io, zig_exe: []const u8, root: [
     var snap = BuildHost.inspectAndCheck(self.gpa, io, zig_exe, root, run_check) catch return;
     defer snap.deinit(self.gpa);
 
-    self.workspace.clearModuleImportEdges();
+    self.syncAllSessionModules();
     for (snap.in_memory_modules) |im| {
         _ = self.workspace.setModuleSource(im.name, im.virtual_path, im.source) catch {};
     }
@@ -1175,8 +1388,7 @@ fn refreshBuildGraphFallback(self: *Server, io: Io, zig_exe: []const u8, root: [
         self.workspace.setModuleImportEdge(edge.owner_root_path, edge.import_name, edge.target_root_path) catch {};
     }
     if (run_check) {
-        self.clearCompilerDiags();
-        self.compiler_diags = snap.diagnostics;
+        self.replaceCompilerDiagsForRoot(root, snap.diagnostics);
         snap.diagnostics = &.{};
     }
 }
@@ -1242,7 +1454,8 @@ fn cloneCompilerDiagnostics(gpa: Allocator, src: []const BuildHost.CompilerDiagn
 
 fn publishDiagnosticsFor(self: *Server, arena: Allocator, doc_id: Workspace.DocId) !void {
     const doc = self.workspace.getDoc(doc_id);
-    const diags = try Features.diagnostics(arena, &self.workspace, doc_id, self.compiler_diags);
+    const compiler_diags = try self.allCompilerDiagsSlice(arena);
+    const diags = try Features.diagnostics(arena, &self.workspace, doc_id, compiler_diags);
     try self.transport.writeNotification("textDocument/publishDiagnostics", Transport.PublishDiagnosticsParams{
         .uri = doc.uri,
         .version = doc.version,
@@ -1250,7 +1463,7 @@ fn publishDiagnosticsFor(self: *Server, arena: Allocator, doc_id: Workspace.DocI
     });
 }
 
-fn handleExecuteCommand(self: *Server, arena: Allocator, id: Transport.RequestId, cmd: []const u8) !void {
+fn handleExecuteCommand(self: *Server, arena: Allocator, id: Transport.RequestId, cmd: []const u8, target_path: ?[]const u8) !void {
     const is_test = std.mem.eql(u8, cmd, "zls.runTest");
     const is_check = std.mem.eql(u8, cmd, "zls.runCheck");
     if (!is_test and !is_check) {
@@ -1260,18 +1473,15 @@ fn handleExecuteCommand(self: *Server, arena: Allocator, id: Transport.RequestId
 
     var ok = true;
     var duration_ms: f64 = 0.0;
+    var diag_count: usize = 0;
     if (self.io) |io| {
-        if (self.workspace.root_path) |root| {
+        if (self.resolveBuildRoot(io, target_path)) |root| {
+            defer self.gpa.free(root);
             const zig_exe = self.effectiveZigExe();
-            if (is_test) {
-                const run_info = self.runPersistentBspStep(io, zig_exe, root, true);
-                ok = run_info.ok;
-                duration_ms = run_info.duration_ms;
-            } else {
-                const run_info = self.runPersistentBspStep(io, zig_exe, root, false);
-                ok = run_info.ok;
-                duration_ms = run_info.duration_ms;
-            }
+            const run_info = self.runPersistentBspStep(io, zig_exe, root, is_test);
+            ok = run_info.ok;
+            duration_ms = run_info.duration_ms;
+            diag_count = self.compilerDiagsCountForRoot(root);
             for (self.workspace.docs.items) |doc| {
                 if (doc.is_open) {
                     try self.publishDiagnosticsFor(arena, doc.id);
@@ -1283,7 +1493,7 @@ fn handleExecuteCommand(self: *Server, arena: Allocator, id: Transport.RequestId
     try self.transport.writeResponse(id, .{
         .ok = ok,
         .command = cmd,
-        .diagnostics = self.compiler_diags.len,
+        .diagnostics = diag_count,
         .durationMs = duration_ms,
     });
 }
@@ -1294,42 +1504,29 @@ const BspCommandOutcome = struct {
 };
 
 fn runPersistentBspStep(self: *Server, io: Io, zig_exe: []const u8, root: []const u8, run_test: bool) BspCommandOutcome {
-    var arg_scratch: std.ArrayList([]const u8) = .empty;
-    defer arg_scratch.deinit(self.gpa);
+    const slot_idx = self.acquireBspSlot(io, zig_exe, root, false) catch return .{ .ok = false };
+    self.syncAllSessionModules();
+    const session = &self.bsp_sessions.items[slot_idx].session;
 
-    if (self.bsp_session == null) {
-        self.bsp_session = BuildHost.PersistentSession.start(self.gpa, io, zig_exe, root, .{
-            .zig_lib_dir = self.lib_dir,
-            .global_cache_dir = self.global_cache_dir,
-            .check_step_name = self.config.stepName(),
-            .build_args = self.buildSessionArgs(&arg_scratch),
-        }) catch return .{ .ok = false };
-    } else if (!self.bsp_session.?.isAlive()) {
-        self.bsp_session.?.restart() catch {
-            self.bsp_session.?.deinit();
-            self.bsp_session = null;
-            return .{ .ok = false };
-        };
-    }
-
-    const session = &self.bsp_session.?;
-    self.syncSessionModules(session);
     if (!session.configured) {
-        self.clearCompilerDiags();
-        self.compiler_diags = cloneCompilerDiagnostics(self.gpa, session.config_diagnostics) catch &.{};
+        self.replaceCompilerDiagsForRoot(
+            root,
+            cloneCompilerDiagnostics(self.gpa, session.config_diagnostics) catch &.{},
+        );
         return .{ .ok = false };
     }
 
     var res = (if (run_test) session.runTest() else session.runCheck()) catch blk: {
         session.restart() catch {
-            session.deinit();
-            self.bsp_session = null;
+            self.removeBspSlot(slot_idx);
             return .{ .ok = false };
         };
-        self.syncSessionModules(session);
+        self.syncAllSessionModules();
         if (!session.configured) {
-            self.clearCompilerDiags();
-            self.compiler_diags = cloneCompilerDiagnostics(self.gpa, session.config_diagnostics) catch &.{};
+            self.replaceCompilerDiagsForRoot(
+                root,
+                cloneCompilerDiagnostics(self.gpa, session.config_diagnostics) catch &.{},
+            );
             return .{ .ok = false };
         }
         break :blk (if (run_test) session.runTest() else session.runCheck()) catch return .{ .ok = false };
@@ -1337,14 +1534,13 @@ fn runPersistentBspStep(self: *Server, io: Io, zig_exe: []const u8, root: []cons
     defer res.deinit(self.gpa);
 
     if (res.modules_updated) {
-        self.syncSessionModules(session);
+        self.syncAllSessionModules();
     }
 
     const ok = res.summary.ok();
     const dur_ms = @as(f64, @floatFromInt(res.summary.total_duration_ns)) / 1_000_000.0;
 
-    self.clearCompilerDiags();
-    self.compiler_diags = res.diagnostics;
+    self.replaceCompilerDiagsForRoot(root, res.diagnostics);
     res.diagnostics = &.{};
     return .{ .ok = ok, .duration_ms = dur_ms };
 }
@@ -1384,6 +1580,21 @@ fn extractRangeParam(params: ?std.json.Value) ?Transport.Range {
     if (p != .object) return null;
     const rv = p.object.get("range") orelse return null;
     return parseRange(rv);
+}
+
+fn extractContextOnlyKinds(arena: Allocator, params: ?std.json.Value) ![]const []const u8 {
+    const p = params orelse return &.{};
+    if (p != .object) return &.{};
+    const ctx = p.object.get("context") orelse return &.{};
+    if (ctx != .object) return &.{};
+    const arr = ctx.object.get("only") orelse return &.{};
+    if (arr != .array) return &.{};
+
+    var out: std.ArrayList([]const u8) = .empty;
+    for (arr.array.items) |item| {
+        if (item == .string) try out.append(arena, item.string);
+    }
+    return out.items;
 }
 
 fn extractContextDiagnostics(arena: Allocator, params: ?std.json.Value) ![]Transport.Diagnostic {
@@ -1615,7 +1826,9 @@ test "End-to-end LSP session: full feature suite, $/cancelRequest, and lifecycle
             saw_caps = true;
         }
         if (std.mem.indexOf(u8, msg, "\"id\":2") != null and std.mem.indexOf(u8, msg, "pub fn make(val: i32) Box") != null) saw_sig = true;
-        if (std.mem.indexOf(u8, msg, "\"id\":3") != null and std.mem.indexOf(u8, msg, "\": Box\"") != null) saw_inlay = true;
+        if (std.mem.indexOf(u8, msg, "\"id\":3") != null and
+            std.mem.indexOf(u8, msg, "\"value\":\"Box\"") != null and
+            std.mem.indexOf(u8, msg, "\"location\":") != null) saw_inlay = true;
         if (std.mem.indexOf(u8, msg, "\"id\":4") != null and std.mem.indexOf(u8, msg, "\"placeholder\":\"b\"") != null) saw_prep = true;
         if (std.mem.indexOf(u8, msg, "\"id\":5") != null and std.mem.indexOf(u8, msg, "\"kind\":3") != null) saw_hl = true;
         if (std.mem.indexOf(u8, msg, "\"id\":6") != null and std.mem.indexOf(u8, msg, "\"kind\":\"comment\"") != null) saw_fold = true;
@@ -1849,4 +2062,352 @@ test "End-to-end LSP Wave 3: config, snippetSupport, declaration, pull diagnosti
     try std.testing.expect(saw_diag_unchanged);
     try std.testing.expect(saw_resolved_doc);
     try std.testing.expect(saw_no_var_hint);
+}
+
+test "End-to-end LSP Wave 4: DiagnosticTag.unnecessary, clickable inlay hints, context.only organizeImports, unnest, create method, .zon documentSymbol" {
+    const gpa = std.testing.allocator;
+
+    var client_stream: std.ArrayList(u8) = .empty;
+    defer client_stream.deinit(gpa);
+
+    try appendFrame(&client_stream, gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+    try appendFrame(&client_stream, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendFrame(&client_stream, gpa,
+        \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/w4_e2e.zig","languageId":"zig","version":1,"text":"const b = @import(\"b.zig\");\nconst std = @import(\"std\");\nconst std = @import(\"std\");\npub const Item = extern struct { a: u8, b: u64 };\npub fn make() Item { return .{ .a = 1, .b = 2 }; }\npub fn use(alloc: std.mem.Allocator) void {\n    const it = make();\n    _ = it;\n    _ = alloc;\n}\n"}}}
+    );
+    try appendFrame(&client_stream, gpa,
+        \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/w4_unused.zig","languageId":"zig","version":1,"text":"pub fn f() void { const unused_x = 1; }\n"}}}
+    );
+    try appendFrame(&client_stream, gpa,
+        \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/build.zig.zon","languageId":"zig","version":1,"text":".{ .name = .app, .dependencies = .{ .dep_a = .{ .path = \"../a\" } } }\n"}}}
+    );
+    // 1. Hover on `Item` shows `*Layout*: size = 16, align = 8, padding = 7`
+    try appendFrame(&client_stream, gpa,
+        \\{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///tmp/w4_e2e.zig"},"position":{"line":3,"character":11}}}
+    );
+    // 2. Clickable inlay hint on `const it = make();`
+    try appendFrame(&client_stream, gpa,
+        \\{"jsonrpc":"2.0","id":3,"method":"textDocument/inlayHint","params":{"textDocument":{"uri":"file:///tmp/w4_e2e.zig"},"range":{"start":{"line":6,"character":0},"end":{"line":9,"character":0}}}}
+    );
+    // 3. Explicit `context.only: ["source.organizeImports"]` from line 9 deduplicates `std`
+    try appendFrame(&client_stream, gpa,
+        \\{"jsonrpc":"2.0","id":4,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///tmp/w4_e2e.zig"},"range":{"start":{"line":9,"character":0},"end":{"line":9,"character":1}},"context":{"diagnostics":[],"only":["source.organizeImports"]}}}
+    );
+    // 4. `.zon` hierarchical documentSymbol
+    try appendFrame(&client_stream, gpa,
+        \\{"jsonrpc":"2.0","id":5,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///tmp/build.zig.zon"}}}
+    );
+    try appendFrame(&client_stream, gpa, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\",\"params\":null}");
+    try appendFrame(&client_stream, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var in_reader: Io.Reader = .fixed(client_stream.items);
+    var out_buf: Io.Writer.Allocating = .init(gpa);
+    defer out_buf.deinit();
+
+    var srv = try Server.init(gpa, null, &in_reader, &out_buf.writer, .{
+        .enable_bsp_on_save = false,
+    });
+    defer srv.deinit();
+
+    try srv.run();
+    try std.testing.expectEqual(@as(u8, 0), srv.exitCode());
+
+    var verify_reader: Io.Reader = .fixed(out_buf.written());
+    var dummy_out: Io.Writer.Allocating = .init(gpa);
+    defer dummy_out.deinit();
+    var vt = Transport.init(gpa, &verify_reader, &dummy_out.writer);
+    defer vt.deinit();
+
+    var saw_unnecessary_tag = false;
+    var saw_layout_hover = false;
+    var saw_clickable_inlay = false;
+    var saw_org_dedup = false;
+    var saw_zon_sym = false;
+
+    while (try vt.readRawMessage(gpa)) |msg| {
+        defer gpa.free(msg);
+        if (std.mem.indexOf(u8, msg, "publishDiagnostics") != null and std.mem.indexOf(u8, msg, "\"tags\":[1]") != null) {
+            saw_unnecessary_tag = true;
+        }
+        if (std.mem.indexOf(u8, msg, "\"id\":2") != null and std.mem.indexOf(u8, msg, "size = 16, align = 8, padding = 7") != null) {
+            saw_layout_hover = true;
+        }
+        if (std.mem.indexOf(u8, msg, "\"id\":3") != null and
+            std.mem.indexOf(u8, msg, "\"value\":\"Item\"") != null and
+            std.mem.indexOf(u8, msg, "\"location\":") != null)
+        {
+            saw_clickable_inlay = true;
+        }
+        if (std.mem.indexOf(u8, msg, "\"id\":4") != null and std.mem.indexOf(u8, msg, "\"kind\":\"source.organizeImports\"") != null) {
+            saw_org_dedup = true;
+        }
+        if (std.mem.indexOf(u8, msg, "\"id\":5") != null and std.mem.indexOf(u8, msg, "\"name\":\"dep_a\"") != null) {
+            saw_zon_sym = true;
+        }
+    }
+
+    try std.testing.expect(saw_unnecessary_tag);
+    try std.testing.expect(saw_layout_hover);
+    try std.testing.expect(saw_clickable_inlay);
+    try std.testing.expect(saw_org_dedup);
+    try std.testing.expect(saw_zon_sym);
+}
+
+test "End-to-end LSP: directory without build.zig stays alive cleanly in AST+ZIR mode" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd);
+    const tmp_abs = try std.fs.path.resolve(gpa, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_abs);
+
+    const file_abs = try std.fs.path.resolve(gpa, &.{ tmp_abs, "standalone.zig" });
+    defer gpa.free(file_abs);
+    try tmp.dir.writeFile(io, .{ .sub_path = "standalone.zig", .data = "pub fn f() void { const dead = 1; }\n" });
+
+    const root_uri = try Transport.pathToUri(gpa, tmp_abs);
+    defer gpa.free(root_uri);
+    const file_uri = try Transport.pathToUri(gpa, file_abs);
+    defer gpa.free(file_uri);
+
+    var client_stream: std.ArrayList(u8) = .empty;
+    defer client_stream.deinit(gpa);
+
+    const init_msg = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"rootUri\":\"{s}\"}}}}",
+        .{root_uri},
+    );
+    defer gpa.free(init_msg);
+    try appendFrame(&client_stream, gpa, init_msg);
+    try appendFrame(&client_stream, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+
+    const open_msg = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"languageId\":\"zig\",\"version\":1,\"text\":\"pub fn f() void {{ const dead = 1; }}\\n\"}}}}}}",
+        .{file_uri},
+    );
+    defer gpa.free(open_msg);
+    try appendFrame(&client_stream, gpa, open_msg);
+    try appendFrame(&client_stream, gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}");
+    try appendFrame(&client_stream, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var in_reader: Io.Reader = .fixed(client_stream.items);
+    var out_buf: Io.Writer.Allocating = .init(gpa);
+    defer out_buf.deinit();
+
+    var srv = try Server.init(gpa, io, &in_reader, &out_buf.writer, .{
+        .enable_bsp_on_save = true,
+    });
+    defer srv.deinit();
+
+    try srv.run();
+    try std.testing.expectEqual(@as(u8, 0), srv.exitCode());
+    try std.testing.expectEqual(@as(usize, 0), srv.bsp_sessions.items.len);
+
+    var verify_reader: Io.Reader = .fixed(out_buf.written());
+    var dummy_out: Io.Writer.Allocating = .init(gpa);
+    defer dummy_out.deinit();
+    var vt = Transport.init(gpa, &verify_reader, &dummy_out.writer);
+    defer vt.deinit();
+
+    var saw_zir_diag = false;
+    while (try vt.readRawMessage(gpa)) |msg| {
+        defer gpa.free(msg);
+        if (std.mem.indexOf(u8, msg, "publishDiagnostics") != null and
+            std.mem.indexOf(u8, msg, "unused local constant") != null)
+        {
+            saw_zir_diag = true;
+        }
+    }
+    try std.testing.expect(saw_zir_diag);
+}
+
+test "Server monorepo: compiler_diags partitioned per build root" {
+    const gpa = std.testing.allocator;
+
+    var in_reader: Io.Reader = .fixed("");
+    var out_buf: Io.Writer.Allocating = .init(gpa);
+    defer out_buf.deinit();
+
+    var srv = try Server.init(gpa, null, &in_reader, &out_buf.writer, .{
+        .enable_bsp_on_save = false,
+    });
+    defer srv.deinit();
+
+    // Populate subproject A diagnostics
+    const diags_a = try gpa.alloc(BuildHost.CompilerDiagnostic, 1);
+    diags_a[0] = .{
+        .file_path = try gpa.dupe(u8, "/monorepo/pkg_a/src/a.zig"),
+        .line = 1,
+        .column = 1,
+        .message = try gpa.dupe(u8, "error in pkg_a"),
+    };
+    srv.replaceCompilerDiagsForRoot("/monorepo/pkg_a", diags_a);
+
+    // Populate subproject B diagnostics
+    const diags_b = try gpa.alloc(BuildHost.CompilerDiagnostic, 1);
+    diags_b[0] = .{
+        .file_path = try gpa.dupe(u8, "/monorepo/pkg_b/src/b.zig"),
+        .line = 2,
+        .column = 3,
+        .message = try gpa.dupe(u8, "error in pkg_b"),
+    };
+    srv.replaceCompilerDiagsForRoot("/monorepo/pkg_b", diags_b);
+
+    try std.testing.expectEqual(@as(usize, 1), srv.compilerDiagsCountForRoot("/monorepo/pkg_a"));
+    try std.testing.expectEqual(@as(usize, 1), srv.compilerDiagsCountForRoot("/monorepo/pkg_b"));
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const both = try srv.allCompilerDiagsSlice(arena_state.allocator());
+    try std.testing.expectEqual(@as(usize, 2), both.len);
+
+    // Clearing subproject B (e.g. clean save in pkg_b) must preserve subproject A's diagnostics!
+    srv.replaceCompilerDiagsForRoot("/monorepo/pkg_b", &.{});
+    try std.testing.expectEqual(@as(usize, 1), srv.compilerDiagsCountForRoot("/monorepo/pkg_a"));
+    try std.testing.expectEqual(@as(usize, 0), srv.compilerDiagsCountForRoot("/monorepo/pkg_b"));
+
+    const remaining = try srv.allCompilerDiagsSlice(arena_state.allocator());
+    try std.testing.expectEqual(@as(usize, 1), remaining.len);
+    try std.testing.expectEqualStrings("error in pkg_a", remaining[0].message);
+}
+
+test "End-to-end LSP monorepo: didOpen warms nested subproject BSP graph in sorted order" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd);
+    const mono_abs = try std.fs.path.resolve(gpa, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(mono_abs);
+
+    // Monorepo root has NO build.zig; two nested subprojects `pkg_a` and `pkg_b` each have their own.
+    try tmp.dir.createDirPath(io, "pkg_a/src");
+    try tmp.dir.createDirPath(io, "pkg_b/src");
+    const sub_build =
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    const target = b.standardTargetOptions(.{});
+        \\    const optimize = b.standardOptimizeOption(.{});
+        \\    const helper = b.createModule(.{
+        \\        .root_source_file = b.path("src/helper.zig"),
+        \\        .target = target,
+        \\        .optimize = optimize,
+        \\    });
+        \\    const exe = b.addExecutable(.{
+        \\        .name = "app",
+        \\        .root_module = b.createModule(.{
+        \\            .root_source_file = b.path("src/main.zig"),
+        \\            .target = target,
+        \\            .optimize = optimize,
+        \\            .imports = &.{.{ .name = "helper", .module = helper }},
+        \\        }),
+        \\    });
+        \\    b.installArtifact(exe);
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg_a/build.zig", .data = sub_build });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg_a/src/helper.zig", .data = "pub const val_a: u32 = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg_a/src/main.zig", .data = "const h = @import(\"helper\");\npub fn main() void { _ = h.val_a; }\n" });
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg_b/build.zig", .data = sub_build });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg_b/src/helper.zig", .data = "pub const val_b: u32 = 2;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg_b/src/main.zig", .data = "const h = @import(\"helper\");\npub fn main() void { _ = h.val_b; }\n" });
+
+    const root_uri = try Transport.pathToUri(gpa, mono_abs);
+    defer gpa.free(root_uri);
+
+    const a_main_abs = try std.fs.path.resolve(gpa, &.{ mono_abs, "pkg_a", "src", "main.zig" });
+    defer gpa.free(a_main_abs);
+    const b_main_abs = try std.fs.path.resolve(gpa, &.{ mono_abs, "pkg_b", "src", "main.zig" });
+    defer gpa.free(b_main_abs);
+
+    const a_uri = try Transport.pathToUri(gpa, a_main_abs);
+    defer gpa.free(a_uri);
+    const b_uri = try Transport.pathToUri(gpa, b_main_abs);
+    defer gpa.free(b_uri);
+
+    var client_stream: std.ArrayList(u8) = .empty;
+    defer client_stream.deinit(gpa);
+
+    const init_msg = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"rootUri\":\"{s}\"}}}}",
+        .{root_uri},
+    );
+    defer gpa.free(init_msg);
+    try appendFrame(&client_stream, gpa, init_msg);
+    try appendFrame(&client_stream, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+
+    // Open `pkg_b` first, then `pkg_a`, with NO `didSave`!
+    const open_b = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"languageId\":\"zig\",\"version\":1,\"text\":\"const h = @import(\\\"helper\\\");\\npub fn main() void {{ _ = h.val_b; }}\\n\"}}}}}}",
+        .{b_uri},
+    );
+    defer gpa.free(open_b);
+    try appendFrame(&client_stream, gpa, open_b);
+
+    const open_a = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"languageId\":\"zig\",\"version\":1,\"text\":\"const h = @import(\\\"helper\\\");\\npub fn main() void {{ _ = h.val_a; }}\\n\"}}}}}}",
+        .{a_uri},
+    );
+    defer gpa.free(open_a);
+    try appendFrame(&client_stream, gpa, open_a);
+
+    // Go-to-definition on `h.val_a` in `pkg_a/src/main.zig` must resolve to `pkg_a/src/helper.zig` immediately!
+    const def_a = try std.fmt.allocPrint(
+        gpa,
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/definition\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":1,\"character\":28}}}}}}",
+        .{a_uri},
+    );
+    defer gpa.free(def_a);
+    try appendFrame(&client_stream, gpa, def_a);
+
+    try appendFrame(&client_stream, gpa, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}");
+    try appendFrame(&client_stream, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    var in_reader: Io.Reader = .fixed(client_stream.items);
+    var out_buf: Io.Writer.Allocating = .init(gpa);
+    defer out_buf.deinit();
+
+    var srv = try Server.init(gpa, io, &in_reader, &out_buf.writer, .{
+        .enable_bsp_on_save = true,
+    });
+    defer srv.deinit();
+
+    try srv.run();
+    try std.testing.expectEqual(@as(u8, 0), srv.exitCode());
+
+    // Both subproject BSP slots warmed on `didOpen` and stored in canonical sorted order (`pkg_a` < `pkg_b`).
+    try std.testing.expectEqual(@as(usize, 2), srv.bsp_sessions.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, srv.bsp_sessions.items[0].root_dir, "pkg_a"));
+    try std.testing.expect(std.mem.endsWith(u8, srv.bsp_sessions.items[1].root_dir, "pkg_b"));
+
+    var verify_reader: Io.Reader = .fixed(out_buf.written());
+    var dummy_out: Io.Writer.Allocating = .init(gpa);
+    defer dummy_out.deinit();
+    var vt = Transport.init(gpa, &verify_reader, &dummy_out.writer);
+    defer vt.deinit();
+
+    var saw_def_a = false;
+    while (try vt.readRawMessage(gpa)) |msg| {
+        defer gpa.free(msg);
+        if (std.mem.indexOf(u8, msg, "\"id\":2") != null and
+            std.mem.indexOf(u8, msg, "pkg_a/src/helper.zig") != null)
+        {
+            saw_def_a = true;
+        }
+    }
+    try std.testing.expect(saw_def_a);
 }

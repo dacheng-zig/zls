@@ -18,18 +18,18 @@
 
 ## 为什么做这个项目
 
-- **纯 Zig 0.17 原生，零外部依赖** — 端到端复用标准库（`std.zig`、`std.Build.Configuration`、`std.Io`），`ReleaseFast` 编译产出单一 **~1.9 MB** 静态二进制。
-- **原生二进制 BSP，告别 `build_runner.zig` 注入** — 维护常驻 `zig build --listen=-` 会话，冷启动零构建即可提取 `b.addOptions()`，按模块与 `build.zig` 严格隔离依赖边，并原生支持 `watch` 与 `test`。
-- **三阶段推/拉一体诊断** — 编辑时实时给出语法错误（`zls.ast`）与进程内 ZIR 降级错误（`zls.zir`），保存时经由常驻 `zig.bsp` 返回编译器真值；同时支持推送与 LSP 3.17 拉取诊断。
-- **亚毫秒级交互手感** — 基于内容哈希的增量文档、扁平 DOD 作用域/声明表、零堆分配泛型实参环境（`TypeEnv`），以及 `O(viewport)` 视口级语义高亮。
+- **纯 Zig 0.17 原生，零外部依赖** — 端到端复用标准库（`std.zig`、`std.Build.Configuration`、`std.Io`），`ReleaseFast` 编译产出单一 **~2.0 MB** 静态二进制。
+- **原生二进制 BSP，告别 `build_runner.zig` 注入** — 维护 4 槽 LRU 多子项目常驻 `zig build --listen=-` 会话池（支持 Monorepo 最近 `build.zig` 发现），冷启动零构建提取 `b.addOptions()`，无 `check` 步骤时智能回退至 `.compile` 步骤（跳过 `install` 复制），跨步骤诊断自动去重，按模块与 `build.zig` 严格隔离依赖边，并原生支持 `watch` 与 `test`。
+- **三阶段推/拉一体诊断** — 编辑时实时给出语法错误（`zls.ast`）与进程内 ZIR 降级错误（`zls.zir`，未使用符号自动标注 `DiagnosticTag.unnecessary`），保存时经由常驻 `zig.bsp` 返回编译器真值；同时支持推送与 LSP 3.17 拉取诊断。
+- **亚毫秒级交互手感** — 基于内容哈希的增量文档、扁平 DOD 作用域/声明表、零堆分配泛型实参环境（`TypeEnv`，支持 `std.MultiArrayList(T)` 与 `std.mem.zeroInit`）、主机 ABI 内存布局计算，以及 `O(viewport)` 视口级语义高亮。
 
 ## 开箱即用的核心能力
 
 | 能力域 | 主要特性 |
 | :--- | :--- |
-| **导航与代码理解** | 富悬停（预览容器字段/变体与 `comptime` 编译期值）、定义 / 声明 / 类型定义跳转、跨文件引用、调用层次（Call Hierarchy）、文档与工作区符号、`@import` / `@embedFile` 直达链接 |
-| **补全与编辑辅助** | 智能排序补全（成员链、结构体 `.field = `、已覆盖剪枝的 `switch` 分支、Zig 0.17 `@builtin`、`@import` 路径、Snippet 与 9 种后缀模板）、懒加载 `completionItem/resolve`、签名提示、去噪内联提示（类型/参数/捕获变量）、智能选区、代码折叠、进程内 `zig fmt` |
-| **重构与代码动作** | 安全的跨文件重命名（含 `prepareRename`）、同符号高亮、一键补齐缺失 `switch` 分支与结构体必填字段、`source.organizeImports`、`source.fixAll`（未使用变量丢弃、`var → const`、多余丢弃清理） |
+| **导航与代码理解** | 富悬停（预览容器字段/变体、`size`/`align`/`padding` 内存布局与 `comptime` 编译期值）、定义 / 声明 / 类型定义跳转（含 `error.<Name>` 与 `.zon` 字段）、跨文件引用、调用层次（Call Hierarchy）、`.zig`/`.zon` 文档与工作区符号、`@import` / `@embedFile` 直达链接 |
+| **补全与编辑辅助** | 智能排序补全（成员链、结构体 `.field = ` 含 `foo(.{ .| })` 与 `zeroInit(T, .{ .| })`、`return error.|` 与剪枝后的 `switch` 枚举/错误集标签、Zig 0.17 `@builtin`、`@import` 路径、Snippet 与 9 种后缀模板）、懒加载 `completionItem/resolve`、签名提示、可点击跳转且自动截断的内联提示（跳过 `// zig fmt: off` 区域；类型/参数/捕获变量）、智能选区、代码折叠、进程内 `zig fmt` |
+| **重构与代码动作** | 安全的跨文件重命名（含 `prepareRename`）、同符号高亮、缺失符号自动导入、生成缺失方法/函数桩、限定标识符提取别名、一键补齐缺失 `switch` 分支（枚举/联合/错误集）与结构体必填字段、作用域限定且去重的 `source.organizeImports`、`source.fixAll`（未使用变量丢弃、`var → const`、多余丢弃清理） |
 | **高亮、测试与 CLI** | 点链语义高亮（精准区分 `method` / `function` / `namespace` / `property` / `struct` / `enum`）+ 4 种标准修饰符（全量与视口范围）、基于 BSP 的可点击 `test` CodeLens、独立 CLI（`--check` / `--test` / `--watch` / `--bench`） |
 
 完整 39 项协议方法与边界说明见 [LSP 能力参考](docs/lsp-capabilities.md)。
@@ -165,19 +165,19 @@ flowchart LR
 
 ## 实测性能
 
-测试环境：Apple M3（`arm64`，macOS `27.0`），Zig `0.17.1`，`ReleaseFast`（`1.9 MB` 二进制）：
+测试环境：Apple M3（`arm64`，macOS `27.0`），Zig `0.17.1`，`ReleaseFast`（`2.0 MB` 二进制 / `2,149,392` 字节）：
 
 | 样本文件 | 体积 | 冷管线（AST + 索引 + ZIR） | 热 `hover` | 热 `definition` | 热 `completion` | `semanticTokens/range`（100 行） | 热 `resolve+type` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `std/Build/Configuration.zig` | 117 KB | 2.21 ms | 0.4 µs | 0.2 µs | 8.1 µs | 37.7 µs（较全量 `57.2x`） | 0.51 µs/query |
-| `src/Workspace.zig` | 303 KB | 8.13 ms | 0.3 µs | 0.3 µs | 23.7 µs | 75.1 µs（较全量 `98.0x`） | 0.67 µs/query |
-| `std/zig/AstGen.zig` | 568 KB | 14.35 ms | 0.3 µs | 0.2 µs | 25.9 µs | 69.8 µs（较全量 `216.8x`） | 1.16 µs/query |
+| `std/Build/Configuration.zig` | 117 KB | 2.05 ms | 0.4 µs | 0.2 µs | 7.4 µs | 46.6 µs（较全量 `45.7x`） | 0.45 µs/query |
+| `src/Workspace.zig` | 403 KB | 9.98 ms | 0.3 µs | 0.1 µs | 21.2 µs | 48.4 µs（较全量 `189.2x`） | 0.61 µs/query |
+| `std/zig/AstGen.zig` | 568 KB | 11.99 ms | 0.4 µs | 0.2 µs | 21.9 µs | 65.3 µs（较全量 `215.9x`） | 0.82 µs/query |
 
 Zig 0.17 BSP 实测：
-- `zls --check .`：`76.7 ms`（6 个步骤，0 诊断）
-- `zls --test .`：`74.2 ms`（5 个步骤全部通过，退出码 `0`）
-- `zls --watch .`：`75.6 ms` 增量重建
-- 20 模块多包工作区（62 条隔离导入边、4 个冷启动 `Step.Options` 模块、5 个 `-D` 选项）：`167.4 ms`
+- `zls --check .`：`69.7 ms`（6 个步骤，2 个模块，1 个冷启动 `Step.Options`，0 诊断）
+- `zls --test .`：`70.3 ms`（6 个步骤全部通过，退出码 `0`）
+- `zls --watch .`：`69.0 ms` 增量重建
+- 20 模块多包工作区（62 条隔离导入边、4 个冷启动 `Step.Options` 模块、5 个 `-D` 选项）：`223.4 ms`
 
 本地复现：`zls --bench <file.zig>`。完整指标口径与全量数据见 [性能与基准测试](docs/performance.md)。
 

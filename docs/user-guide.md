@@ -49,9 +49,11 @@ zls --version
 # Expected: zls 0.1.0-zig0.17 (zig 0.17.1, std: /path/to/lib/zig/std)
 ```
 
-## 3. Enabling Fast On-Save Compiler Checks (`check` Step)
+## 3. Enabling Fast On-Save Compiler Checks (`check` Step & Monorepo Support)
 
-`zls` connects directly to `zig build --listen=-` using Zig 0.17's native Build System Protocol (BSP). When a project's `build.zig` defines a top-level `check` step, `zls` automatically selects it for on-save diagnostics (falling back to the build's default step if no `check` step exists).
+`zls` connects directly to `zig build --listen=-` using Zig 0.17's native Build System Protocol (BSP). When a project's `build.zig` defines a top-level `check` step (or you set `build_on_save_step` in settings), `zls` selects it automatically. If no `check` step exists, `zls` automatically falls back to running reachable `.compile` steps directly — skipping heavy `install` artifact copies and `zig-out/` writes — and deduplicates identical diagnostics across compile steps.
+
+In monorepos containing multiple nested `build.zig` files, `zls` resolves the nearest enclosing `build.zig` per file (`BuildHost.findNearestBuildRoot`) and manages an isolated 4-slot LRU pool of persistent BSP sessions automatically.
 
 Add a lightweight `check` step to your project's `build.zig` that runs semantic analysis without emitting artifacts:
 

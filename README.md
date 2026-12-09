@@ -18,18 +18,18 @@
 
 ## Why This Project
 
-- **Zig 0.17 native, zero dependencies** — Uses Zig's standard library end-to-end (`std.zig`, `std.Build.Configuration`, `std.Io`), compiling to a single **~1.9 MB** `ReleaseFast` binary.
-- **Native binary BSP, no `build_runner.zig` hacks** — Maintains a persistent `zig build --listen=-` session, resolves `b.addOptions()` on cold start with zero build execution, isolates per-module and `build.zig` imports, and supports live `watch` and `test` execution.
-- **Three-stage diagnostics (push & pull)** — Real-time syntax errors (`zls.ast`), instant in-process ZIR lowering errors (`zls.zir`), and compiler ground truth on save (`zig.bsp`), served via both `publishDiagnostics` and LSP 3.17 pull diagnostics.
-- **Sub-millisecond interactive feel** — Content-hashed incremental documents, flat DOD scope/declaration tables, stack-allocated generic instantiation (`TypeEnv`), and `O(viewport)` range semantic highlighting.
+- **Zig 0.17 native, zero dependencies** — Uses Zig's standard library end-to-end (`std.zig`, `std.Build.Configuration`, `std.Io`), compiling to a single **~2.0 MB** `ReleaseFast` binary.
+- **Native binary BSP, no `build_runner.zig` hacks** — Maintains a 4-slot LRU pool of persistent `zig build --listen=-` sessions across monorepo subprojects, resolves `b.addOptions()` on cold start with zero build execution, falls back directly to `.compile` steps when no `check` step exists (skipping `install` copies), deduplicates cross-step diagnostics, isolates per-module and `build.zig` imports, and supports live `watch` and `test` execution.
+- **Three-stage diagnostics (push & pull)** — Real-time syntax errors (`zls.ast`), instant in-process ZIR lowering errors (`zls.zir`, tagging unused symbols with `DiagnosticTag.unnecessary`), and compiler ground truth on save (`zig.bsp`), served via both `publishDiagnostics` and LSP 3.17 pull diagnostics.
+- **Sub-millisecond interactive feel** — Content-hashed incremental documents, flat DOD scope/declaration tables, stack-allocated generic instantiation (`TypeEnv`, incl. `std.MultiArrayList(T)` & `std.mem.zeroInit`), host-target ABI layout computation, and `O(viewport)` range semantic highlighting.
 
 ## What Works Out of the Box
 
 | Area | Highlights |
 | :--- | :--- |
-| **Navigation & Understanding** | Rich hover (struct/enum previews & evaluated `comptime` values), Go to Definition / Declaration / Type Definition, References, Call Hierarchy, Document & Workspace Symbols, `@import` / `@embedFile` Document Links |
-| **Completion & Editing** | Ranked completions (dot members, `.field = ` struct literals, pruned `switch` tags, Zig 0.17 `@builtins`, `@import` paths, snippets & 9 postfix templates), lazy `completionItem/resolve`, Signature Help, noise-filtered Inlay Hints (types, params, captures), Selection Range, Folding, in-process `zig fmt` |
-| **Refactoring & Code Actions** | Safe cross-file Rename (`prepareRename`), Document Highlight, Fill missing `switch` arms & struct fields, `source.organizeImports`, `source.fixAll` (unused discards, `var → const`, pointless discards) |
+| **Navigation & Understanding** | Rich hover (struct/enum previews, `size`/`align`/`padding` `*Layout*`, & evaluated `comptime` values), Go to Definition / Declaration / Type Definition (incl. `error.<Name>` & `.zon` fields), References, Call Hierarchy, `.zig`/`.zon` Document & Workspace Symbols, `@import` / `@embedFile` Document Links |
+| **Completion & Editing** | Ranked completions (dot members, `.field = ` struct literals incl. `foo(.{ .| })` & `zeroInit(T, .{ .| })`, `return error.|` & pruned `switch` enum/error tags, Zig 0.17 `@builtins`, `@import` paths, snippets & 9 postfix templates), lazy `completionItem/resolve`, Signature Help, clickable truncated Inlay Hints (`// zig fmt: off` aware; types, params, captures), Selection Range, Folding, in-process `zig fmt` |
+| **Refactoring & Code Actions** | Safe cross-file Rename (`prepareRename`), Document Highlight, Auto-Import missing symbols, Create missing method/function stubs, Unnest qualified identifiers, Fill missing `switch` arms (enum/union/error set) & struct fields, scoped deduplicating `source.organizeImports`, `source.fixAll` (unused discards, `var → const`, pointless discards) |
 | **Highlighting, Tests & CLI** | Dot-chain semantic tokens (`method` / `function` / `namespace` / `property` / `struct` / `enum`) + 4 standard LSP modifiers (`full` & `range`), runnable `test` CodeLens via BSP, standalone CLI (`--check`, `--test`, `--watch`, `--bench`) |
 
 See the full 39-method matrix in [LSP Capabilities & Reference](docs/lsp-capabilities.md).
@@ -165,19 +165,19 @@ Deep dive: [Architecture & Deep-Module Design](docs/architecture.md).
 
 ## Benchmarks
 
-Measured on Apple M3 (`arm64`, macOS `27.0`), Zig `0.17.1`, `ReleaseFast` (`1.9 MB` binary):
+Measured on Apple M3 (`arm64`, macOS `27.0`), Zig `0.17.1`, `ReleaseFast` (`2.0 MB` binary / `2,149,392` bytes):
 
 | File | Size | Cold (AST + Index + ZIR) | Warm `hover` | Warm `definition` | Warm `completion` | `semanticTokens/range` (100 lines) | Warm `resolve+type` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `std/Build/Configuration.zig` | 117 KB | 2.21 ms | 0.4 µs | 0.2 µs | 8.1 µs | 37.7 µs (`57.2x` vs full) | 0.51 µs/query |
-| `src/Workspace.zig` | 303 KB | 8.13 ms | 0.3 µs | 0.3 µs | 23.7 µs | 75.1 µs (`98.0x` vs full) | 0.67 µs/query |
-| `std/zig/AstGen.zig` | 568 KB | 14.35 ms | 0.3 µs | 0.2 µs | 25.9 µs | 69.8 µs (`216.8x` vs full) | 1.16 µs/query |
+| `std/Build/Configuration.zig` | 117 KB | 2.05 ms | 0.4 µs | 0.2 µs | 7.4 µs | 46.6 µs (`45.7x` vs full) | 0.45 µs/query |
+| `src/Workspace.zig` | 403 KB | 9.98 ms | 0.3 µs | 0.1 µs | 21.2 µs | 48.4 µs (`189.2x` vs full) | 0.61 µs/query |
+| `std/zig/AstGen.zig` | 568 KB | 11.99 ms | 0.4 µs | 0.2 µs | 21.9 µs | 65.3 µs (`215.9x` vs full) | 0.82 µs/query |
 
 Live Zig 0.17 BSP timings:
-- `zls --check .`: `76.7 ms` (6 steps, 0 diagnostics)
-- `zls --test .`: `74.2 ms` (5 steps passed, exit `0`)
-- `zls --watch .`: `75.6 ms` incremental rebuild
-- Multi-package workspace (20 modules, 62 scoped imports, 4 cold-start `Step.Options`, 5 `-D` options): `167.4 ms`
+- `zls --check .`: `69.7 ms` (6 steps, 2 modules, 1 cold-start `Step.Options`, 0 diagnostics)
+- `zls --test .`: `70.3 ms` (6 steps passed, exit `0`)
+- `zls --watch .`: `69.0 ms` incremental rebuild
+- Multi-package workspace (20 modules, 62 scoped imports, 4 cold-start `Step.Options`, 5 `-D` options): `223.4 ms`
 
 Reproduce locally: `zls --bench <file.zig>`. Full methodology in [Performance & Benchmarks](docs/performance.md).
 

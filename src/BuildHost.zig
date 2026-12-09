@@ -197,6 +197,7 @@ pub const Snapshot = struct {
     default_step: ?Configuration.Step.Index = null,
     check_step: ?Configuration.Step.Index = null,
     test_step: ?Configuration.Step.Index = null,
+    fallback_compile_steps: []Configuration.Step.Index = &.{},
     steps: []StepInfo = &.{},
     modules: []ModuleInfo = &.{},
     scoped_imports: []ScopedModuleImport = &.{},
@@ -499,6 +500,62 @@ pub fn fetchBuiltinSource(gpa: Allocator, io: Io, zig_exe_override: ?[]const u8)
     return res.stdout;
 }
 
+/// Walks upward from `path` (a file or directory) to find the nearest ancestor
+/// directory containing `build.zig`, stopping after checking `stop_dir` (inclusive)
+/// or at the filesystem root. Caller owns the returned normalized directory slice.
+pub fn findNearestBuildRoot(
+    io: Io,
+    gpa: Allocator,
+    path: []const u8,
+    stop_dir: ?[]const u8,
+) !?[]u8 {
+    if (path.len == 0) return null;
+
+    const norm_path = try std.fs.path.resolve(gpa, &.{path});
+    defer gpa.free(norm_path);
+
+    const norm_stop: ?[]u8 = if (stop_dir) |sd|
+        (if (sd.len > 0) try std.fs.path.resolve(gpa, &.{sd}) else null)
+    else
+        null;
+    defer if (norm_stop) |sd| gpa.free(sd);
+
+    // Start at `norm_path` if it is an existing directory, otherwise its parent dir.
+    var cur: []const u8 = blk: {
+        if (Io.Dir.cwd().openDir(io, norm_path, .{})) |d| {
+            d.close(io);
+            break :blk norm_path;
+        } else |_| {
+            break :blk std.fs.path.dirname(norm_path) orelse return null;
+        }
+    };
+
+    while (true) {
+        const candidate = try std.fs.path.resolve(gpa, &.{ cur, "build.zig" });
+        const exists = fileExists(io, candidate);
+        gpa.free(candidate);
+        if (exists) {
+            return try gpa.dupe(u8, cur);
+        }
+
+        if (norm_stop) |sd| {
+            if (std.mem.eql(u8, cur, sd)) return null;
+        }
+
+        const parent = std.fs.path.dirname(cur) orelse return null;
+        if (std.mem.eql(u8, parent, cur)) return null;
+        cur = parent;
+    }
+}
+
+/// Returns true iff `dir_path` directly contains a readable `build.zig` file.
+pub fn hasBuildZig(io: Io, gpa: Allocator, dir_path: []const u8) bool {
+    if (dir_path.len == 0) return false;
+    const candidate = std.fs.path.resolve(gpa, &.{ dir_path, "build.zig" }) catch return false;
+    defer gpa.free(candidate);
+    return fileExists(io, candidate);
+}
+
 fn extractZonStringField(gpa: Allocator, zon: []const u8, field_name: []const u8) ![]u8 {
     var needle_buf: [64]u8 = undefined;
     const needle = std.fmt.bufPrint(&needle_buf, "{s} = \"", .{field_name}) catch return error.InvalidZigEnv;
@@ -715,6 +772,7 @@ pub const PersistentSession = struct {
     default_step: ?Configuration.Step.Index = null,
     check_step: ?Configuration.Step.Index = null,
     test_step: ?Configuration.Step.Index = null,
+    fallback_compile_steps: []Configuration.Step.Index = &.{},
     steps: []StepInfo = &.{},
     all_step_names: [][]u8 = &.{},
     modules: std.ArrayList(ModuleInfo) = .empty,
@@ -746,67 +804,72 @@ pub const PersistentSession = struct {
         project_dir: []const u8,
         options: SessionOptions,
     ) !PersistentSession {
-        const zig_exe_owned = try gpa.dupe(u8, zig_exe);
-        errdefer gpa.free(zig_exe_owned);
+        // Scope initial allocation `errdefer`s inside `blk` so once ownership transfers
+        // into `self`, only `errdefer self.deinit()` runs if `spawnAndConfigure()` fails
+        // (avoiding a double-free on startup failure).
+        var self: PersistentSession = blk: {
+            const zig_exe_owned = try gpa.dupe(u8, zig_exe);
+            errdefer gpa.free(zig_exe_owned);
 
-        const project_dir_owned = try gpa.dupe(u8, project_dir);
-        errdefer gpa.free(project_dir_owned);
+            const project_dir_owned = try gpa.dupe(u8, project_dir);
+            errdefer gpa.free(project_dir_owned);
 
-        const local_cache_owned = if (options.local_cache_dir) |d|
-            try gpa.dupe(u8, d)
-        else
-            try std.fs.path.resolve(gpa, &.{ project_dir, ".zig-cache" });
-        errdefer gpa.free(local_cache_owned);
+            const local_cache_owned = if (options.local_cache_dir) |d|
+                try gpa.dupe(u8, d)
+            else
+                try std.fs.path.resolve(gpa, &.{ project_dir, ".zig-cache" });
+            errdefer gpa.free(local_cache_owned);
 
-        const zig_lib_owned: ?[]u8 = if (options.zig_lib_dir) |d| try gpa.dupe(u8, d) else null;
-        errdefer if (zig_lib_owned) |d| gpa.free(d);
+            const zig_lib_owned: ?[]u8 = if (options.zig_lib_dir) |d| try gpa.dupe(u8, d) else null;
+            errdefer if (zig_lib_owned) |d| gpa.free(d);
 
-        const global_cache_owned: ?[]u8 = if (options.global_cache_dir) |d| try gpa.dupe(u8, d) else null;
-        errdefer if (global_cache_owned) |d| gpa.free(d);
+            const global_cache_owned: ?[]u8 = if (options.global_cache_dir) |d| try gpa.dupe(u8, d) else null;
+            errdefer if (global_cache_owned) |d| gpa.free(d);
 
-        const check_step_name_owned: ?[]u8 = if (options.check_step_name) |s|
-            (if (s.len > 0) try gpa.dupe(u8, s) else null)
-        else
-            null;
-        errdefer if (check_step_name_owned) |s| gpa.free(s);
+            const check_step_name_owned: ?[]u8 = if (options.check_step_name) |s|
+                (if (s.len > 0) try gpa.dupe(u8, s) else null)
+            else
+                null;
+            errdefer if (check_step_name_owned) |s| gpa.free(s);
 
-        const build_args_owned: [][]u8 = if (options.build_args.len == 0) &.{} else blk: {
-            const list = try gpa.alloc([]u8, options.build_args.len);
-            var filled: usize = 0;
+            const build_args_owned: [][]u8 = if (options.build_args.len == 0) &.{} else args_blk: {
+                const list = try gpa.alloc([]u8, options.build_args.len);
+                var filled: usize = 0;
+                errdefer {
+                    for (list[0..filled]) |a| gpa.free(a);
+                    gpa.free(list);
+                }
+                for (options.build_args, 0..) |arg, i| {
+                    list[i] = try gpa.dupe(u8, arg);
+                    filled = i + 1;
+                }
+                break :args_blk list;
+            };
             errdefer {
-                for (list[0..filled]) |a| gpa.free(a);
-                gpa.free(list);
+                for (build_args_owned) |a| gpa.free(a);
+                if (build_args_owned.len > 0) gpa.free(build_args_owned);
             }
-            for (options.build_args, 0..) |arg, i| {
-                list[i] = try gpa.dupe(u8, arg);
-                filled = i + 1;
-            }
-            break :blk list;
-        };
-        errdefer {
-            for (build_args_owned) |a| gpa.free(a);
-            if (build_args_owned.len > 0) gpa.free(build_args_owned);
-        }
 
-        const in_buf = try gpa.alloc(u8, in_buf_len);
-        errdefer gpa.free(in_buf);
+            const in_buf = try gpa.alloc(u8, in_buf_len);
+            errdefer gpa.free(in_buf);
 
-        const out_buf = try gpa.alloc(u8, out_buf_len);
-        errdefer gpa.free(out_buf);
+            const out_buf = try gpa.alloc(u8, out_buf_len);
+            errdefer gpa.free(out_buf);
 
-        var self: PersistentSession = .{
-            .gpa = gpa,
-            .io = io,
-            .zig_exe = zig_exe_owned,
-            .project_dir = project_dir_owned,
-            .local_cache_dir = local_cache_owned,
-            .local_cache_explicit = options.local_cache_dir != null,
-            .zig_lib_dir = zig_lib_owned,
-            .global_cache_dir = global_cache_owned,
-            .check_step_name = check_step_name_owned,
-            .build_args = build_args_owned,
-            .in_buf = in_buf,
-            .out_buf = out_buf,
+            break :blk .{
+                .gpa = gpa,
+                .io = io,
+                .zig_exe = zig_exe_owned,
+                .project_dir = project_dir_owned,
+                .local_cache_dir = local_cache_owned,
+                .local_cache_explicit = options.local_cache_dir != null,
+                .zig_lib_dir = zig_lib_owned,
+                .global_cache_dir = global_cache_owned,
+                .check_step_name = check_step_name_owned,
+                .build_args = build_args_owned,
+                .in_buf = in_buf,
+                .out_buf = out_buf,
+            };
         };
         errdefer self.deinit();
 
@@ -941,18 +1004,47 @@ pub const PersistentSession = struct {
         return "";
     }
 
-    fn resolveCheckStep(self: *const PersistentSession) ?Configuration.Step.Index {
-        if (self.check_step_name) |custom_name| {
-            if (self.findStep(custom_name)) |idx| return idx;
-        }
-        return self.check_step orelse self.default_step;
+    pub fn fallbackCompileSteps(self: *const PersistentSession) []const Configuration.Step.Index {
+        return self.fallback_compile_steps;
     }
 
-    /// Executes the configured `check_step_name` step (falling back to `"check"` -> `default_step`).
+    /// Resolves the ordered check step(s) for `runCheck()` / `startWatchCheck()`:
+    /// 1. Explicit `check_step_name` (if configured and present)
+    /// 2. Explicit `"check"` top-level step
+    /// 3. Smart fallback: reachable `.compile` steps (avoids heavy `install` artifact copies!)
+    /// 4. `default_step` (only when no compile steps exist)
+    pub fn checkTargetSteps(
+        self: *const PersistentSession,
+        single_buf: *[1]Configuration.Step.Index,
+    ) []const Configuration.Step.Index {
+        if (self.check_step_name) |custom_name| {
+            if (self.findStep(custom_name)) |idx| {
+                single_buf[0] = idx;
+                return single_buf[0..1];
+            }
+        }
+        if (self.check_step) |idx| {
+            single_buf[0] = idx;
+            return single_buf[0..1];
+        }
+        if (self.fallback_compile_steps.len > 0) {
+            return self.fallback_compile_steps;
+        }
+        if (self.default_step) |idx| {
+            single_buf[0] = idx;
+            return single_buf[0..1];
+        }
+        return &.{};
+    }
+
+    /// Executes the configured `check_step_name` step (falling back to `"check"` ->
+    /// reachable `.compile` steps -> `default_step`).
     pub fn runCheck(self: *PersistentSession) !RunResult {
         if (!self.isAlive()) return error.SessionNotAlive;
-        const target = self.resolveCheckStep() orelse return error.NoCheckStep;
-        return self.runStep(target);
+        var single_buf: [1]Configuration.Step.Index = undefined;
+        const targets = self.checkTargetSteps(&single_buf);
+        if (targets.len == 0) return error.NoCheckStep;
+        return self.runSteps(targets);
     }
 
     /// Executes the project's `test` step.
@@ -975,12 +1067,14 @@ pub const PersistentSession = struct {
     }
 
     /// Starts Zig 0.17 native BSP file-watching (`watch = true`) on `check_step_name`
-    /// (falling back to `"check"` -> `default_step`).
+    /// (falling back to `"check"` -> reachable `.compile` steps -> `default_step`).
     /// After calling this, consume live streaming rebuild events via `nextWatchEvent(gpa)`.
     pub fn startWatchCheck(self: *PersistentSession) !void {
         if (!self.isAlive()) return error.SessionNotAlive;
-        const target = self.resolveCheckStep() orelse return error.NoCheckStep;
-        return self.startWatch(target);
+        var single_buf: [1]Configuration.Step.Index = undefined;
+        const targets = self.checkTargetSteps(&single_buf);
+        if (targets.len == 0) return error.NoCheckStep;
+        return self.startWatchSteps(targets);
     }
 
     /// Starts Zig 0.17 native BSP file-watching (`watch = true`) on a single step.
@@ -1126,6 +1220,7 @@ pub const PersistentSession = struct {
                 else
                     0;
 
+                try deduplicateDiagnostics(self.gpa, &self.watch_acc.diags);
                 const diags_copy = try cloneDiagnostics(gpa, self.watch_acc.diags.items);
                 errdefer {
                     for (diags_copy) |*d| d.deinit(gpa);
@@ -1309,6 +1404,7 @@ pub const PersistentSession = struct {
             }
         }
 
+        try deduplicateDiagnostics(self.gpa, &diags);
         summary.step_results = try step_results.toOwnedSlice(self.gpa);
         return .{
             .diagnostics = try diags.toOwnedSlice(self.gpa),
@@ -1395,6 +1491,7 @@ pub const PersistentSession = struct {
                         cfg_diags.deinit(self.gpa);
                     }
                     try appendErrorBundleDiagnostics(self.gpa, self.project_dir, eb, &cfg_diags);
+                    try deduplicateDiagnostics(self.gpa, &cfg_diags);
                     self.clearConfigDiagnostics();
                     self.config_diagnostics = try cfg_diags.toOwnedSlice(self.gpa);
                     self.configured = false;
@@ -1534,6 +1631,13 @@ pub const PersistentSession = struct {
 
         try self.extractBuildZigDependencies(arena, &pkg_by_prefix);
 
+        // Collect reachable `.compile` steps from `default_step` (falling back to all
+        // `.compile` steps) so projects without a manual `"check"` step can run compile
+        // diagnostics directly without executing `install` artifact copies.
+        const fallback_compiles = try collectFallbackCompileSteps(self.gpa, arena, &cfg);
+        errdefer if (fallback_compiles.len > 0) self.gpa.free(fallback_compiles);
+
+        self.fallback_compile_steps = fallback_compiles;
         self.available_options = avail_opts;
         self.all_step_names = all_names;
         self.steps = try steps_list.toOwnedSlice(self.gpa);
@@ -2149,12 +2253,153 @@ pub const PersistentSession = struct {
 
         self.clearConfigDiagnostics();
 
+        if (self.fallback_compile_steps.len > 0) self.gpa.free(self.fallback_compile_steps);
+        self.fallback_compile_steps = &.{};
+
         self.default_step = null;
         self.check_step = null;
         self.test_step = null;
         self.configured = false;
     }
 };
+
+fn collectFallbackCompileSteps(
+    gpa: Allocator,
+    arena: Allocator,
+    cfg: *const Configuration,
+) ![]Configuration.Step.Index {
+    if (cfg.steps.len == 0) return &.{};
+
+    var out: std.ArrayList(Configuration.Step.Index) = .empty;
+    errdefer out.deinit(gpa);
+
+    const visited = try arena.alloc(bool, cfg.steps.len);
+    @memset(visited, false);
+
+    var queue: std.ArrayList(Configuration.Step.Index) = .empty;
+    defer queue.deinit(arena);
+
+    const default_raw: usize = @backingInt(cfg.default_step);
+    if (default_raw < cfg.steps.len) {
+        visited[default_raw] = true;
+        try queue.append(arena, cfg.default_step);
+    }
+
+    var head: usize = 0;
+    while (head < queue.items.len) : (head += 1) {
+        const cur_idx = queue.items[head];
+        const cur_raw: usize = @backingInt(cur_idx);
+        const step = &cfg.steps[cur_raw];
+        if (step.flags(cfg).tag == .compile) {
+            try out.append(gpa, cur_idx);
+            continue;
+        }
+        for (step.deps.slice(cfg)) |dep_idx| {
+            const dep_raw: usize = @backingInt(dep_idx);
+            if (dep_raw < cfg.steps.len and !visited[dep_raw]) {
+                visited[dep_raw] = true;
+                try queue.append(arena, dep_idx);
+            }
+        }
+    }
+
+    // If `default_step` reaches no compile steps (e.g. library-only build.zig),
+    // fall back to all `.compile` steps declared in the configuration.
+    if (out.items.len == 0) {
+        for (cfg.steps, 0..) |step, raw_idx| {
+            if (step.flags(cfg).tag == .compile) {
+                try out.append(gpa, @fromBackingInt(@as(u32, @intCast(raw_idx))));
+            }
+        }
+    }
+
+    return try out.toOwnedSlice(gpa);
+}
+
+const DiagDedupKey = struct {
+    file_path: []const u8,
+    line: u32,
+    column: u32,
+    message: []const u8,
+
+    const Context = struct {
+        pub fn hash(_: @This(), k: DiagDedupKey) u64 {
+            var h = std.hash.Wyhash.init(0);
+            h.update(k.file_path);
+            h.update(&.{0});
+            h.update(std.mem.asBytes(&k.line));
+            h.update(std.mem.asBytes(&k.column));
+            h.update(&.{0});
+            h.update(k.message);
+            return h.final();
+        }
+
+        pub fn eql(_: @This(), a: DiagDedupKey, b: DiagDedupKey) bool {
+            return a.line == b.line and
+                a.column == b.column and
+                std.mem.eql(u8, a.file_path, b.file_path) and
+                std.mem.eql(u8, a.message, b.message);
+        }
+    };
+};
+
+/// Deduplicates identical `(file_path, line, column, message)` diagnostics in-place,
+/// preserving first-seen order and preferring the richer entry if one carries compiler notes.
+pub fn deduplicateDiagnostics(
+    gpa: Allocator,
+    diags: *std.ArrayList(CompilerDiagnostic),
+) Allocator.Error!void {
+    if (diags.items.len <= 1) return;
+
+    var seen: std.HashMapUnmanaged(
+        DiagDedupKey,
+        usize,
+        DiagDedupKey.Context,
+        std.hash_map.default_max_load_percentage,
+    ) = .empty;
+    defer seen.deinit(gpa);
+    try seen.ensureTotalCapacity(gpa, @intCast(diags.items.len));
+
+    var write_idx: usize = 0;
+    for (diags.items, 0..) |*cand, read_idx| {
+        const key: DiagDedupKey = .{
+            .file_path = cand.file_path,
+            .line = cand.line,
+            .column = cand.column,
+            .message = cand.message,
+        };
+        if (seen.getEntry(key)) |entry| {
+            const kept_idx = entry.value_ptr.*;
+            if (diags.items[kept_idx].notes.len == 0 and cand.notes.len > 0) {
+                var old = diags.items[kept_idx];
+                diags.items[kept_idx] = cand.*;
+                // Refresh hash-map key pointers before freeing `old`.
+                entry.key_ptr.* = .{
+                    .file_path = diags.items[kept_idx].file_path,
+                    .line = diags.items[kept_idx].line,
+                    .column = diags.items[kept_idx].column,
+                    .message = diags.items[kept_idx].message,
+                };
+                old.deinit(gpa);
+            } else {
+                cand.deinit(gpa);
+            }
+            continue;
+        }
+        if (write_idx != read_idx) {
+            diags.items[write_idx] = cand.*;
+        }
+        const kept = &diags.items[write_idx];
+        seen.putAssumeCapacity(.{
+            .file_path = kept.file_path,
+            .line = kept.line,
+            .column = kept.column,
+            .message = kept.message,
+        }, write_idx);
+        write_idx += 1;
+    }
+    diags.items.len = write_idx;
+}
 
 fn fileExists(io: Io, abs_path: []const u8) bool {
     const f = Io.Dir.cwd().openFile(io, abs_path, .{}) catch return false;
@@ -2316,19 +2561,29 @@ fn inspectAndRun(
         return snap;
     }
 
-    const maybe_target: ?Configuration.Step.Index = switch (mode) {
-        .inspect_only => null,
-        .check_step => session.check_step orelse session.default_step,
-        .test_step => session.test_step orelse return error.NoTestStep,
-    };
-
-    if (maybe_target) |step_idx| {
-        var run = try session.runStep(step_idx);
-        errdefer run.deinit(gpa);
-        snap.diagnostics = run.diagnostics;
-        run.diagnostics = &.{};
-        snap.summary = run.summary;
-        run.summary = .{};
+    switch (mode) {
+        .inspect_only => {},
+        .check_step => {
+            var single_buf: [1]Configuration.Step.Index = undefined;
+            const targets = session.checkTargetSteps(&single_buf);
+            if (targets.len > 0) {
+                var run = try session.runSteps(targets);
+                errdefer run.deinit(gpa);
+                snap.diagnostics = run.diagnostics;
+                run.diagnostics = &.{};
+                snap.summary = run.summary;
+                run.summary = .{};
+            }
+        },
+        .test_step => {
+            const step_idx = session.test_step orelse return error.NoTestStep;
+            var run = try session.runStep(step_idx);
+            errdefer run.deinit(gpa);
+            snap.diagnostics = run.diagnostics;
+            run.diagnostics = &.{};
+            snap.summary = run.summary;
+            run.summary = .{};
+        },
     }
 
     // Move steps, modules, and scoped imports out of `session` after running the step
@@ -3668,4 +3923,240 @@ test "PersistentSession live BSP: cold-start Step.Options, available_options, bu
     defer check_run.deinit(gpa);
     try std.testing.expect(check_run.summary.ok());
     try std.testing.expectEqual(@as(usize, 0), check_run.diagnostics.len);
+}
+
+test "findNearestBuildRoot discovers nested subproject build.zig and respects stop_dir" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd);
+    const root_abs = try std.fs.path.resolve(gpa, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(root_abs);
+
+    try tmp.dir.createDirPath(io, "packages/sub/src/deep");
+    try tmp.dir.createDirPath(io, "other/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "pub fn build() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/sub/build.zig", .data = "pub fn build() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packages/sub/src/deep/mod.zig", .data = "pub const x = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other/src/main.zig", .data = "pub const y = 2;\n" });
+
+    const sub_dir = try std.fs.path.resolve(gpa, &.{ root_abs, "packages", "sub" });
+    defer gpa.free(sub_dir);
+    const deep_file = try std.fs.path.resolve(gpa, &.{ sub_dir, "src", "deep", "mod.zig" });
+    defer gpa.free(deep_file);
+    const unsaved_file = try std.fs.path.resolve(gpa, &.{ sub_dir, "src", "deep", "unsaved.zig" });
+    defer gpa.free(unsaved_file);
+    const other_file = try std.fs.path.resolve(gpa, &.{ root_abs, "other", "src", "main.zig" });
+    defer gpa.free(other_file);
+    const stop_inside = try std.fs.path.resolve(gpa, &.{ sub_dir, "src" });
+    defer gpa.free(stop_inside);
+
+    // 1. Nested subproject file resolves to `packages/sub`
+    const found_sub = (try findNearestBuildRoot(io, gpa, deep_file, root_abs)).?;
+    defer gpa.free(found_sub);
+    try std.testing.expectEqualStrings(sub_dir, found_sub);
+
+    // 2. Directory input directly matching subproject root resolves immediately
+    const found_dir = (try findNearestBuildRoot(io, gpa, sub_dir, root_abs)).?;
+    defer gpa.free(found_dir);
+    try std.testing.expectEqualStrings(sub_dir, found_dir);
+
+    // 3. Unsaved (non-existent) file inside subproject still resolves to `packages/sub`
+    const found_unsaved = (try findNearestBuildRoot(io, gpa, unsaved_file, root_abs)).?;
+    defer gpa.free(found_unsaved);
+    try std.testing.expectEqualStrings(sub_dir, found_unsaved);
+
+    // 4. File outside subproject falls back to monorepo root (checking `stop_dir` inclusive)
+    const found_root = (try findNearestBuildRoot(io, gpa, other_file, root_abs)).?;
+    defer gpa.free(found_root);
+    try std.testing.expectEqualStrings(root_abs, found_root);
+
+    // 5. Tight `stop_dir` above no `build.zig` returns null cleanly
+    const stopped = try findNearestBuildRoot(io, gpa, deep_file, stop_inside);
+    try std.testing.expect(stopped == null);
+}
+
+test "deduplicateDiagnostics collapses duplicates while preferring entries with notes" {
+    const gpa = std.testing.allocator;
+
+    var list: std.ArrayList(CompilerDiagnostic) = .empty;
+    defer {
+        for (list.items) |*d| d.deinit(gpa);
+        list.deinit(gpa);
+    }
+
+    // 1st occurrence: no notes
+    try list.append(gpa, .{
+        .file_path = try gpa.dupe(u8, "/proj/src/shared.zig"),
+        .line = 4,
+        .column = 10,
+        .message = try gpa.dupe(u8, "expected type 'u8', found 'u32'"),
+    });
+    // Distinct diagnostic in between
+    try list.append(gpa, .{
+        .file_path = try gpa.dupe(u8, "/proj/src/other.zig"),
+        .line = 1,
+        .column = 2,
+        .message = try gpa.dupe(u8, "undeclared identifier 'foo'"),
+    });
+    // 2nd occurrence of 1st diagnostic, WITH a compiler note (should upgrade kept entry)
+    const notes = try gpa.alloc(DiagnosticNote, 1);
+    notes[0] = .{
+        .file_path = null,
+        .message = try gpa.dupe(u8, "note: unsigned 8-bit int cannot represent all u32 values"),
+    };
+    try list.append(gpa, .{
+        .file_path = try gpa.dupe(u8, "/proj/src/shared.zig"),
+        .line = 4,
+        .column = 10,
+        .message = try gpa.dupe(u8, "expected type 'u8', found 'u32'"),
+        .notes = notes,
+    });
+    // 3rd occurrence of 1st diagnostic (verifies map key stayed valid after upgrade!)
+    try list.append(gpa, .{
+        .file_path = try gpa.dupe(u8, "/proj/src/shared.zig"),
+        .line = 4,
+        .column = 10,
+        .message = try gpa.dupe(u8, "expected type 'u8', found 'u32'"),
+    });
+
+    try deduplicateDiagnostics(gpa, &list);
+
+    try std.testing.expectEqual(@as(usize, 2), list.items.len);
+    try std.testing.expectEqualStrings("/proj/src/shared.zig", list.items[0].file_path);
+    try std.testing.expectEqual(@as(usize, 1), list.items[0].notes.len);
+    try std.testing.expectEqualStrings("/proj/src/other.zig", list.items[1].file_path);
+}
+
+test "PersistentSession live BSP: smart compile-step fallback skips install copies and deduplicates shared errors" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var env = try discoverZigEnv(gpa, io, null);
+    defer env.deinit(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd);
+    const tmp_abs = try std.fs.path.resolve(gpa, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(tmp_abs);
+
+    // Build with NO explicit "check" step and TWO installed executables sharing `src/shared.zig`.
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "build.zig",
+        .data =
+        \\const std = @import("std");
+        \\pub fn build(b: *std.Build) void {
+        \\    const target = b.standardTargetOptions(.{});
+        \\    const optimize = b.standardOptimizeOption(.{});
+        \\    const shared = b.createModule(.{
+        \\        .root_source_file = b.path("src/shared.zig"),
+        \\        .target = target,
+        \\        .optimize = optimize,
+        \\    });
+        \\    const exe_a = b.addExecutable(.{
+        \\        .name = "exe_a",
+        \\        .root_module = b.createModule(.{
+        \\            .root_source_file = b.path("src/a.zig"),
+        \\            .target = target,
+        \\            .optimize = optimize,
+        \\            .imports = &.{.{ .name = "shared", .module = shared }},
+        \\        }),
+        \\    });
+        \\    const exe_b = b.addExecutable(.{
+        \\        .name = "exe_b",
+        \\        .root_module = b.createModule(.{
+        \\            .root_source_file = b.path("src/b.zig"),
+        \\            .target = target,
+        \\            .optimize = optimize,
+        \\            .imports = &.{.{ .name = "shared", .module = shared }},
+        \\        }),
+        \\    });
+        \\    b.installArtifact(exe_a);
+        \\    b.installArtifact(exe_b);
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/shared.zig", .data = "pub const val: u32 = 42;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "pub fn main() void { _ = @import(\"shared\").val; }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/b.zig", .data = "pub fn main() void { _ = @import(\"shared\").val; }\n" });
+
+    var session = try PersistentSession.start(gpa, io, env.zig_exe, tmp_abs, .{
+        .zig_lib_dir = env.lib_dir,
+        .global_cache_dir = if (env.global_cache_dir.len > 0) env.global_cache_dir else null,
+    });
+    defer session.deinit();
+
+    try std.testing.expect(session.check_step == null);
+    try std.testing.expectEqual(@as(usize, 2), session.fallbackCompileSteps().len);
+
+    // 1. Clean check runs BOTH compile steps directly WITHOUT creating `zig-out/`!
+    var run1 = try session.runCheck();
+    defer run1.deinit(gpa);
+    try std.testing.expect(run1.summary.ok());
+    try std.testing.expectEqual(@as(u32, 2), run1.summary.steps_succeeded);
+
+    const zig_out = try std.fs.path.resolve(gpa, &.{ tmp_abs, "zig-out" });
+    defer gpa.free(zig_out);
+    if (Io.Dir.cwd().openDir(io, zig_out, .{})) |d| {
+        d.close(io);
+        return error.UnexpectedInstallDirCreated;
+    } else |_| {}
+
+    // 2. Introduce a shared compile error: both `exe_a` and `exe_b` fail,
+    //    yet `run2.diagnostics` collapses the duplicate error down to 1!
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src/shared.zig",
+        .data = "pub const val: u8 = \"not_a_u8\";\n",
+    });
+
+    var run2 = try session.runCheck();
+    defer run2.deinit(gpa);
+    try std.testing.expect(!run2.summary.ok());
+    try std.testing.expectEqual(@as(u32, 2), run2.summary.steps_failed);
+    try std.testing.expectEqual(@as(usize, 1), run2.diagnostics.len);
+    try std.testing.expect(std.mem.endsWith(u8, run2.diagnostics[0].file_path, "src/shared.zig"));
+}
+
+test "PersistentSession.start cleans up without double-free or leak when build.zig is missing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var env = try discoverZigEnv(gpa, io, null);
+    defer env.deinit(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Use a unique directory outside the repo so `zig build --listen=-` cannot walk up
+    // past `.zig-cache/tmp` to `zls/build.zig`, forcing a real `UnexpectedBspEof` failure.
+    const iso_dir = try std.fmt.allocPrint(gpa, "/tmp/zls-nobuild-{s}", .{&tmp.sub_path});
+    defer gpa.free(iso_dir);
+    try Io.Dir.cwd().createDirPath(io, iso_dir);
+    defer Io.Dir.cwd().deleteTree(io, iso_dir) catch {};
+
+    try std.testing.expect(!hasBuildZig(io, gpa, iso_dir));
+
+    // Populate every optional allocation field so all 9 owned buffers are exercised on failure.
+    if (PersistentSession.start(gpa, io, env.zig_exe, iso_dir, .{
+        .local_cache_dir = iso_dir,
+        .zig_lib_dir = env.lib_dir,
+        .global_cache_dir = if (env.global_cache_dir.len > 0) env.global_cache_dir else iso_dir,
+        .check_step_name = "check",
+        .build_args = &.{"-Doptimize=Debug"},
+    })) |s| {
+        var owned = s;
+        owned.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.UnexpectedBspEof, err);
+    }
 }
