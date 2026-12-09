@@ -492,6 +492,7 @@ pub const ContainerTarget = struct {
 
 pub const ExpectedEnumKind = enum(u8) {
     enum_or_union,
+    container_decl,
     field_enum,
     decl_enum,
 };
@@ -3144,26 +3145,37 @@ fn resolveExprTypeUncached(
             if (main_tok > 0) {
                 if (try self.resolveExpectedEnumTargetDepth(doc_id, tree.tokenStart(main_tok - 1), depth + 1)) |et| {
                     const cname = self.containerName(et.doc_id, et.scope);
-                    return switch (et.kind) {
-                        .enum_or_union => .{ .container = .{
+                    switch (et.kind) {
+                        .enum_or_union, .container_decl => {
+                            const tidx = try self.ensureIndex(et.doc_id);
+                            const name = tree.tokenSlice(main_tok);
+                            if (lookupMemberForEnumTarget(tidx, et, name)) |mdecl| {
+                                const d = tidx.decls[@backingInt(mdecl)];
+                                if (d.kind == .function or d.kind == .constant or d.kind == .variable) {
+                                    const mty = try self.resolveDeclTypeWithEnv(et.doc_id, mdecl, et.env_id, depth + 1);
+                                    if (mty != .unknown) return mty;
+                                }
+                            }
+                            return .{ .container = .{
+                                .doc_id = et.doc_id,
+                                .scope = et.scope,
+                                .name = cname,
+                                .env_id = et.env_id,
+                            } };
+                        },
+                        .field_enum => return .{ .field_enum_of = .{
                             .doc_id = et.doc_id,
                             .scope = et.scope,
                             .name = cname,
                             .env_id = et.env_id,
                         } },
-                        .field_enum => .{ .field_enum_of = .{
+                        .decl_enum => return .{ .decl_enum_of = .{
                             .doc_id = et.doc_id,
                             .scope = et.scope,
                             .name = cname,
                             .env_id = et.env_id,
                         } },
-                        .decl_enum => .{ .decl_enum_of = .{
-                            .doc_id = et.doc_id,
-                            .scope = et.scope,
-                            .name = cname,
-                            .env_id = et.env_id,
-                        } },
-                    };
+                    }
                 }
             }
             return .unknown;
@@ -4270,7 +4282,8 @@ fn lookupMemberForEnumTarget(index: *const DocumentIndex, target: ExpectedEnumTa
     for (decls, 0..) |d, off| {
         if (!std.mem.eql(u8, d.name, name)) continue;
         const ok = switch (target.kind) {
-            .enum_or_union => d.kind == .enum_field or d.kind == .container_field,
+            .enum_or_union => d.kind != .test_block,
+            .container_decl => d.kind != .container_field and d.kind != .enum_field and d.kind != .test_block,
             .field_enum => d.kind == .container_field,
             .decl_enum => d.kind != .container_field and d.kind != .enum_field and d.kind != .test_block,
         };
@@ -5177,7 +5190,7 @@ pub fn resolveExpectedEnumTarget(self: *Workspace, doc_id: DocId, byte_offset: u
 }
 
 fn resolveExpectedEnumTargetDepth(self: *Workspace, doc_id: DocId, byte_offset: u32, depth: u8) !?ExpectedEnumTarget {
-    if (depth >= 8) return null;
+    if (depth >= max_resolve_depth) return null;
     const tree = try self.ensureAst(doc_id);
     const index = try self.ensureIndex(doc_id);
 
@@ -5209,6 +5222,14 @@ fn resolveExpectedEnumTargetDepth(self: *Workspace, doc_id: DocId, byte_offset: 
                     .scope = ct.scope,
                     .env_id = ct.env_id,
                     .kind = .enum_or_union,
+                };
+            }
+            if (kind == .container_struct or kind == .container_opaque or kind == .file_root) {
+                break :blk .{
+                    .doc_id = ct.doc_id,
+                    .scope = ct.scope,
+                    .env_id = ct.env_id,
+                    .kind = .container_decl,
                 };
             }
             break :blk null;
@@ -5289,21 +5310,23 @@ fn resolveExpectedTypeAtDot(
     dot_tok: Ast.TokenIndex,
     depth: u8,
 ) Allocator.Error!?ResolvedType {
-    if (depth >= 8 or dot_tok == 0) return null;
+    if (depth >= max_resolve_depth or dot_tok == 0) return null;
     const tree = try self.ensureAst(doc_id);
     const index = try self.ensureIndex(doc_id);
 
     // Handle `.tag == expr` / `.tag != expr` when enum literal sits on LHS of comparison.
-    const after_dot: Ast.TokenIndex = if (dot_tok + 1 < tree.tokens.len and tree.tokenTag(dot_tok + 1) == .identifier)
-        dot_tok + 2
-    else
-        dot_tok + 1;
-    if (after_dot < tree.tokens.len and
-        (tree.tokenTag(after_dot) == .equal_equal or tree.tokenTag(after_dot) == .bang_equal))
-    {
-        if (after_dot + 1 < tree.tokens.len) {
-            const rhs_ty = try self.resolveExprTokensForward(doc_id, scope, after_dot + 1, depth + 1);
-            if (rhs_ty != .unknown) return rhs_ty;
+    if (tree.tokenTag(dot_tok) == .period) {
+        const after_dot: Ast.TokenIndex = if (dot_tok + 1 < tree.tokens.len and tree.tokenTag(dot_tok + 1) == .identifier)
+            dot_tok + 2
+        else
+            dot_tok + 1;
+        if (after_dot < tree.tokens.len and
+            (tree.tokenTag(after_dot) == .equal_equal or tree.tokenTag(after_dot) == .bang_equal))
+        {
+            if (after_dot + 1 < tree.tokens.len) {
+                const rhs_ty = try self.resolveExprTokensForward(doc_id, scope, after_dot + 1, depth + 1);
+                if (rhs_ty != .unknown) return rhs_ty;
+            }
         }
     }
 
@@ -5312,8 +5335,14 @@ fn resolveExpectedTypeAtDot(
 
     switch (prev_tag) {
         .equal => {
-            // Subcase 1: Struct field initializer `.field = .tag` or `.field = .{ ... }`
-            if (prev >= 2 and tree.tokenTag(prev - 1) == .identifier and tree.tokenTag(prev - 2) == .period) {
+            // Subcase 1: Struct field initializer `.field = .tag` or `.field = .{ ... }`.
+            // Require `{` or `,` before `.` so qualified types (`const x: std.Options = .{}`)
+            // and member assignments (`a.b = .tag`) fall through to Subcase 2/3.
+            if (prev >= 3 and
+                tree.tokenTag(prev - 1) == .identifier and
+                tree.tokenTag(prev - 2) == .period and
+                (tree.tokenTag(prev - 3) == .l_brace or tree.tokenTag(prev - 3) == .comma))
+            {
                 const field_name = tree.tokenSlice(prev - 1);
                 if (try self.resolveEnclosingStructInitContainer(doc_id, scope, prev - 2, depth + 1)) |st| {
                     const st_idx = try self.ensureIndex(st.doc_id);
@@ -5375,6 +5404,18 @@ fn resolveExpectedTypeAtDot(
             return null;
         },
 
+        .keyword_try => {
+            // `const x: T = try .init(...)` -> inherit expected type from before `try`.
+            return try self.resolveExpectedTypeAtDot(doc_id, scope, prev, depth + 1);
+        },
+
+        .ampersand => {
+            // `&.{ ... }` -> inherit expected pointer/slice type from before `&`.
+            // Keep `is_slice` intact so `[]const T` feeds `elemType()` for inner elements
+            // without matching `containerTarget()`, while `*const T` still unwraps via `containerTarget()`.
+            return try self.resolveExpectedTypeAtDot(doc_id, scope, prev, depth + 1);
+        },
+
         .l_brace, .comma, .l_paren, .ellipsis3 => {
             // Find the nearest unmatched `{` (switch) or `(` (call or grouped expr).
             return try self.resolveExpectedTypeFromEnclosure(doc_id, index, scope, dot_tok, depth + 1);
@@ -5415,7 +5456,18 @@ fn findTypeAnnotationColonBeforeEqual(tree: *const Ast, eq_tok: Ast.TokenIndex) 
                 bracket_depth -= 1;
             },
             .colon => if (paren_depth == 0 and bracket_depth == 0) return scan,
-            .semicolon, .l_brace, .r_brace, .keyword_const, .keyword_var => return null,
+            .keyword_const => {
+                // Pointer/slice qualifier (`*const T`, `[]const T`, `*align(4) const T`, `*volatile const T`)
+                // is part of the type annotation, not the declaration keyword.
+                if (scan > 0) {
+                    switch (tree.tokenTag(scan - 1)) {
+                        .asterisk, .r_bracket, .r_paren, .keyword_volatile, .keyword_allowzero => continue,
+                        else => {},
+                    }
+                }
+                return null;
+            },
+            .semicolon, .l_brace, .r_brace, .keyword_var => return null,
             else => {},
         }
     }
@@ -5506,7 +5558,7 @@ fn resolveEnclosingStructInitContainer(
     field_dot_tok: Ast.TokenIndex,
     depth: u8,
 ) Allocator.Error!?ContainerTarget {
-    if (depth >= 8) return null;
+    if (depth >= max_resolve_depth) return null;
     const tree = try self.ensureAst(doc_id);
     var brace_depth: i32 = 0;
     var paren_depth: i32 = 0;
@@ -5548,7 +5600,7 @@ fn resolveExpectedTypeFromEnclosure(
     dot_tok: Ast.TokenIndex,
     depth: u8,
 ) Allocator.Error!?ResolvedType {
-    if (depth >= 8) return null;
+    if (depth >= max_resolve_depth) return null;
     const tree = try self.ensureAst(doc_id);
 
     var brace_depth: i32 = 0;
@@ -5571,6 +5623,20 @@ fn resolveExpectedTypeFromEnclosure(
                                 const cond_res = try self.resolveExprTypeBeforeToken(doc_id, cond_scope, scan - 1, depth + 1);
                                 if (cond_res.ty != .unknown) return cond_res.ty;
                             }
+                        }
+                    }
+                    // Anonymous array/slice literal `.{ elem, ... }` or `&.{ elem, ... }`
+                    if (scan > 0 and tree.tokenTag(scan - 1) == .period) {
+                        if (try self.resolveExpectedTypeAtDot(doc_id, scope, scan - 1, depth + 1)) |outer_ty| {
+                            const elem = outer_ty.unwrapPayload().elemType();
+                            if (elem != .unknown) return elem;
+                        }
+                    } else if (scan > 0 and !isNonStructInitBrace(tree, scan)) {
+                        // Explicitly typed array literal `[_]T{ elem, ... }` or `[N]T{ elem, ... }`
+                        if (findArrayTypeStartBeforeBrace(tree, scan)) |arr_start| {
+                            const arr_ty = try self.resolveTypeTokens(doc_id, scope, arr_start, scan, depth + 1);
+                            const elem = arr_ty.unwrapPayload().elemType();
+                            if (elem != .unknown) return elem;
                         }
                     }
                     return null;
@@ -5639,6 +5705,30 @@ fn resolveExpectedTypeFromEnclosure(
             .semicolon => if (brace_depth == 0 and paren_depth == 0 and bracket_depth == 0) return null,
             else => {},
         }
+    }
+    return null;
+}
+
+fn findArrayTypeStartBeforeBrace(tree: *const Ast, lbrace_tok: Ast.TokenIndex) ?Ast.TokenIndex {
+    var cur = lbrace_tok;
+    while (cur > 0) {
+        switch (tree.tokenTag(cur - 1)) {
+            .identifier => {
+                cur -= 1;
+                if (cur > 0 and tree.tokenTag(cur - 1) == .period) {
+                    cur -= 1;
+                    continue;
+                }
+                break;
+            },
+            .r_paren => {
+                cur = findMatchingLParen(tree, cur - 1) orelse return null;
+            },
+            else => break,
+        }
+    }
+    if (cur < lbrace_tok and cur > 0 and tree.tokenTag(cur - 1) == .r_bracket) {
+        return findMatchingLBracket(tree, cur - 1);
     }
     return null;
 }
@@ -6466,7 +6556,27 @@ fn resolveCalleeBeforeLParen(
     const callee_res = try self.resolveExprTypeBeforeToken(doc_id, scope, lparen_tok, depth + 1);
     const sym = switch (callee_res.ty) {
         .function => |s| s,
-        else => return null,
+        else => {
+            // Decl literal call `.fn_name(args...)` resolved from enclosing expected result type
+            // (e.g. `falcon.defaultRuntimeOptions(.exact(2))`, `const d: Duration = .fromSeconds(5)`).
+            if (lparen_tok >= 2 and tree.tokenTag(lparen_tok - 1) == .identifier and tree.tokenTag(lparen_tok - 2) == .period) {
+                const dot_off = tree.tokenStart(lparen_tok - 2);
+                if (try self.resolveExpectedEnumTargetDepth(doc_id, dot_off, depth + 1)) |et| {
+                    const tidx = try self.ensureIndex(et.doc_id);
+                    const fname = tree.tokenSlice(lparen_tok - 1);
+                    if (lookupMemberForEnumTarget(tidx, et, fname)) |mdecl| {
+                        const mty = try self.resolveDeclTypeWithEnv(et.doc_id, mdecl, et.env_id, depth + 1);
+                        if (mty == .function) {
+                            return .{
+                                .sym = mty.function,
+                                .is_method_call = false,
+                            };
+                        }
+                    }
+                }
+            }
+            return null;
+        },
     };
 
     // Determine whether this is a method call `value.method(...)` vs namespace/free call.
@@ -8632,4 +8742,167 @@ test "DX P1.2/P1.4/P2.1/P2.3: fn.return_type, spec.as, switch(@typeInfo), zeroIn
     // P2.3: `resolveTypeTarget` directly maps `ResolvedType` to its container decl.
     const ttarget = (try ws.resolveTypeTarget(rich_state_ty)).?;
     try std.testing.expectEqual(lookupMember(idx, .root, "RichState").?, ttarget.decl.decl_index);
+}
+
+test "Expected type: qualified struct annotation, nested &.{ .{ ... } } slice/array literals, enum tags, and member assignment" {
+    const alloc = std.testing.allocator;
+    var ws = Workspace.init(alloc, null);
+    defer ws.deinit();
+
+    const src =
+        \\const ns = struct {
+        \\    pub const Level = enum { err, warn, info, debug };
+        \\    pub const ScopeLevel = struct {
+        \\        scope: @EnumLiteral(),
+        \\        level: Level,
+        \\    };
+        \\    pub const Options = struct {
+        \\        log_level: Level = .info,
+        \\        log_scope_levels: []const ScopeLevel = &.{},
+        \\    };
+        \\};
+        \\pub const std_options: ns.Options = .{
+        \\    .log_level = .info,
+        \\    .log_scope_levels = &.{
+        \\        .{ .scope = .zio, .level = .warn },
+        \\        .{ .scope = .wing, .level = .info },
+        \\    },
+        \\};
+        \\const ptr_sl: *const ns.ScopeLevel = &.{ .scope = .db, .level = .err };
+        \\const slice_sl: []const ns.ScopeLevel = &.{ .{ .scope = .auth, .level = .info } };
+        \\const enum_slice: []const ns.Level = &.{ .warn, .debug };
+        \\const typed_arr = [_]ns.ScopeLevel{
+        \\    .{ .scope = .jobs, .level = .debug },
+        \\};
+        \\fn assignMember(sl: *ns.ScopeLevel) void {
+        \\    sl.level = .warn;
+        \\}
+    ;
+
+    const id = try ws.openDocument("file:///tmp/expected_nested_slice.zig", 1, src);
+    const idx = try ws.ensureIndex(id);
+    const ns_scope = idx.decls[@backingInt(lookupMember(idx, .root, "ns").?)].body_scope.unwrap().?;
+    const options_scope = idx.decls[@backingInt(lookupMember(idx, ns_scope, "Options").?)].body_scope.unwrap().?;
+    const scope_level_scope = idx.decls[@backingInt(lookupMember(idx, ns_scope, "ScopeLevel").?)].body_scope.unwrap().?;
+    const level_scope = idx.decls[@backingInt(lookupMember(idx, ns_scope, "Level").?)].body_scope.unwrap().?;
+
+    // 1. Outer qualified type annotation `ns.Options = .{ .log_level = ..., .log_scope_levels = ... }`
+    const log_level_off: u32 = @intCast(std.mem.indexOf(u8, src, ".log_level = .info").? + 1);
+    try std.testing.expectEqual(lookupMember(idx, options_scope, "log_level").?, (try ws.resolveSymbolAt(id, log_level_off)).?.decl.decl_index);
+    const log_level_val_off: u32 = @intCast(std.mem.indexOf(u8, src, ".log_level = .info").? + ".log_level = .".len);
+    try std.testing.expectEqual(lookupMember(idx, level_scope, "info").?, (try ws.resolveSymbolAt(id, log_level_val_off)).?.decl.decl_index);
+
+    const log_scope_levels_off: u32 = @intCast(std.mem.indexOf(u8, src, ".log_scope_levels = &.{").? + 1);
+    try std.testing.expectEqual(lookupMember(idx, options_scope, "log_scope_levels").?, (try ws.resolveSymbolAt(id, log_scope_levels_off)).?.decl.decl_index);
+    try std.testing.expectEqual(options_scope, (try ws.resolveExpectedStructInit(id, log_scope_levels_off)).?.container.scope);
+
+    // Slice literal `&.{` itself must NOT be misclassified as a struct init of `ScopeLevel`.
+    const slice_lbrace_off: u32 = @intCast(std.mem.indexOf(u8, src, "&.{").? + 3);
+    try std.testing.expect((try ws.resolveExpectedStructInit(id, slice_lbrace_off)) == null);
+
+    // 2. Nested slice element struct literals `&.{ .{ .scope = ..., .level = .warn }, .{ .scope = ..., .level = .info } }`
+    const first_elem = std.mem.indexOf(u8, src, ".{ .scope = .zio, .level = .warn }").?;
+    try std.testing.expectEqual(lookupMember(idx, scope_level_scope, "scope").?, (try ws.resolveSymbolAt(id, @intCast(first_elem + 4))).?.decl.decl_index);
+    try std.testing.expectEqual(lookupMember(idx, scope_level_scope, "level").?, (try ws.resolveSymbolAt(id, @intCast(first_elem + 19))).?.decl.decl_index);
+    try std.testing.expectEqual(lookupMember(idx, level_scope, "warn").?, (try ws.resolveSymbolAt(id, @intCast(first_elem + 28))).?.decl.decl_index);
+    try std.testing.expectEqual(scope_level_scope, (try ws.resolveExpectedStructInit(id, @intCast(first_elem + 4))).?.container.scope);
+
+    const second_elem = std.mem.indexOf(u8, src, ".{ .scope = .wing, .level = .info }").?;
+    try std.testing.expectEqual(lookupMember(idx, scope_level_scope, "scope").?, (try ws.resolveSymbolAt(id, @intCast(second_elem + 4))).?.decl.decl_index);
+    try std.testing.expectEqual(lookupMember(idx, level_scope, "info").?, (try ws.resolveSymbolAt(id, @intCast(second_elem + 29))).?.decl.decl_index);
+
+    // 3. Pointer-to-struct `&.{ .scope = ..., .level = .err }` and `[]const T` annotation
+    const ptr_elem = std.mem.indexOf(u8, src, "&.{ .scope = .db, .level = .err }").?;
+    try std.testing.expectEqual(lookupMember(idx, scope_level_scope, "scope").?, (try ws.resolveSymbolAt(id, @intCast(ptr_elem + 5))).?.decl.decl_index);
+    try std.testing.expectEqual(lookupMember(idx, level_scope, "err").?, (try ws.resolveSymbolAt(id, @intCast(ptr_elem + 28))).?.decl.decl_index);
+
+    const slice_elem = std.mem.indexOf(u8, src, ".{ .scope = .auth, .level = .info }").?;
+    try std.testing.expectEqual(lookupMember(idx, scope_level_scope, "scope").?, (try ws.resolveSymbolAt(id, @intCast(slice_elem + 4))).?.decl.decl_index);
+    try std.testing.expectEqual(lookupMember(idx, level_scope, "info").?, (try ws.resolveSymbolAt(id, @intCast(slice_elem + 29))).?.decl.decl_index);
+
+    // 4. Slice of enums `&.{ .warn, .debug }` and typed array `[_]ns.ScopeLevel{ .{ ... } }`
+    const enum_slice_pos = std.mem.indexOf(u8, src, "&.{ .warn, .debug }").?;
+    try std.testing.expectEqual(lookupMember(idx, level_scope, "warn").?, (try ws.resolveSymbolAt(id, @intCast(enum_slice_pos + 5))).?.decl.decl_index);
+    try std.testing.expectEqual(lookupMember(idx, level_scope, "debug").?, (try ws.resolveSymbolAt(id, @intCast(enum_slice_pos + 12))).?.decl.decl_index);
+
+    const typed_arr_elem = std.mem.indexOf(u8, src, ".{ .scope = .jobs, .level = .debug }").?;
+    try std.testing.expectEqual(lookupMember(idx, scope_level_scope, "scope").?, (try ws.resolveSymbolAt(id, @intCast(typed_arr_elem + 4))).?.decl.decl_index);
+    try std.testing.expectEqual(lookupMember(idx, level_scope, "debug").?, (try ws.resolveSymbolAt(id, @intCast(typed_arr_elem + 29))).?.decl.decl_index);
+
+    // 5. Member assignment `sl.level = .warn;` (Subcase 3 must not be hijacked by Subcase 1)
+    const assign_pos = std.mem.indexOf(u8, src, "sl.level = .warn;").?;
+    try std.testing.expectEqual(lookupMember(idx, level_scope, "warn").?, (try ws.resolveSymbolAt(id, @intCast(assign_pos + "sl.level = .".len))).?.decl.decl_index);
+}
+
+test "Decl literals: struct/enum/union .decl and .fn(...) resolution, call site, and try .init(...)" {
+    const alloc = std.testing.allocator;
+    var ws = Workspace.init(alloc, null);
+    defer ws.deinit();
+
+    const src =
+        \\pub const Executors = struct {
+        \\    count: usize,
+        \\    pub const auto: Executors = .{ .count = 0 };
+        \\    pub fn exact(n: usize) Executors {
+        \\        return .{ .count = n };
+        \\    }
+        \\    pub fn initChecked(limit: usize) !Executors {
+        \\        return .{ .count = limit };
+        \\    }
+        \\    pub fn countValue(self: Executors) usize {
+        \\        return self.count;
+        \\    }
+        \\};
+        \\pub const Mode = union(enum) {
+        \\    fast,
+        \\    custom: usize,
+        \\    pub fn customVal(v: usize) Mode {
+        \\        return .{ .custom = v };
+        \\    }
+        \\};
+        \\pub const falcon = struct {
+        \\    pub fn defaultRuntimeOptions(executors: Executors) void {
+        \\        _ = executors;
+        \\    }
+        \\    pub fn setMode(mode: Mode) void {
+        \\        _ = mode;
+        \\    }
+        \\};
+        \\fn run() !void {
+        \\    falcon.defaultRuntimeOptions(.exact(2));
+        \\    falcon.setMode(.customVal(4));
+        \\    const a: Executors = .auto;
+        \\    const b: Executors = try .initChecked(8);
+        \\    _ = a;
+        \\    _ = b;
+        \\}
+    ;
+
+    const id = try ws.openDocument("file:///tmp/decl_literals.zig", 1, src);
+    const idx = try ws.ensureIndex(id);
+    const exec_scope = idx.decls[@backingInt(lookupMember(idx, .root, "Executors").?)].body_scope.unwrap().?;
+    const mode_scope = idx.decls[@backingInt(lookupMember(idx, .root, "Mode").?)].body_scope.unwrap().?;
+
+    // 1. `.exact(2)` inside `falcon.defaultRuntimeOptions(.exact(2))`
+    const exact_pos = std.mem.indexOf(u8, src, ".exact(2)").?;
+    try std.testing.expectEqual(lookupMember(idx, exec_scope, "exact").?, (try ws.resolveSymbolAt(id, @intCast(exact_pos + 1))).?.decl.decl_index);
+    const exact_cs = (try ws.resolveCallSiteAt(id, @intCast(exact_pos + ".exact(".len))).?;
+    try std.testing.expectEqual(lookupMember(idx, exec_scope, "exact").?, exact_cs.callee.decl_index);
+    try std.testing.expectEqual(@as(u32, 0), exact_cs.active_arg);
+    try std.testing.expect(!exact_cs.is_method_call);
+
+    // 2. `.customVal(4)` on `union(enum)`
+    const custom_pos = std.mem.indexOf(u8, src, ".customVal(4)").?;
+    try std.testing.expectEqual(lookupMember(idx, mode_scope, "customVal").?, (try ws.resolveSymbolAt(id, @intCast(custom_pos + 1))).?.decl.decl_index);
+    const custom_cs = (try ws.resolveCallSiteAt(id, @intCast(custom_pos + ".customVal(".len))).?;
+    try std.testing.expectEqual(lookupMember(idx, mode_scope, "customVal").?, custom_cs.callee.decl_index);
+
+    // 3. `.auto` const decl literal & `try .initChecked(8)`
+    const auto_pos = std.mem.indexOf(u8, src, "= .auto;").?;
+    try std.testing.expectEqual(lookupMember(idx, exec_scope, "auto").?, (try ws.resolveSymbolAt(id, @intCast(auto_pos + 3))).?.decl.decl_index);
+
+    const try_pos = std.mem.indexOf(u8, src, "try .initChecked(8)").?;
+    try std.testing.expectEqual(lookupMember(idx, exec_scope, "initChecked").?, (try ws.resolveSymbolAt(id, @intCast(try_pos + 5))).?.decl.decl_index);
+    const try_cs = (try ws.resolveCallSiteAt(id, @intCast(try_pos + "try .initChecked(".len))).?;
+    try std.testing.expectEqual(lookupMember(idx, exec_scope, "initChecked").?, try_cs.callee.decl_index);
 }

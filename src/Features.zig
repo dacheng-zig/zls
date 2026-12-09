@@ -844,10 +844,12 @@ pub fn completionWithOptions(
             }
         }
 
-        // Contextual enum / tagged-union / `std.meta.FieldEnum` / `std.meta.DeclEnum` literal `.tag` completion
-        // (pruning already-covered `switch` cases!).
+        // Contextual enum / tagged-union / Zig decl literal / `std.meta.FieldEnum` / `std.meta.DeclEnum`
+        // `.tag` / `.decl` / `.fn(...)` completion (pruning already-covered `switch` cases!).
         if (try ws.resolveExpectedEnumTarget(doc_id, dot_off)) |enum_target| {
             const maybe_sw = try ws.resolveSwitchContext(doc_id, dot_off);
+            const in_switch_pattern = if (maybe_sw) |sw| sw.in_case_pattern else false;
+            const tdoc = ws.getDoc(enum_target.doc_id);
             const ttree = try ws.ensureAst(enum_target.doc_id);
             const tidx = try ws.ensureIndex(enum_target.doc_id);
             const tscope = tidx.scopes[@backingInt(enum_target.scope)];
@@ -856,8 +858,13 @@ pub fn completionWithOptions(
             const is_cross_file = enum_target.doc_id != doc_id;
 
             for (decls, 0..) |decl, local_idx| {
+                const is_value_decl_lit = (decl.kind == .constant or decl.kind == .variable or
+                    (decl.kind == .function and !isInstanceMethod(ttree, tidx, tdoc, enum_target.scope, decl))) and
+                    (!is_cross_file or decl.is_pub);
                 const include = switch (enum_target.kind) {
-                    .enum_or_union => decl.kind == .enum_field or decl.kind == .container_field,
+                    .enum_or_union => (decl.kind == .enum_field or decl.kind == .container_field) or
+                        (!in_switch_pattern and is_value_decl_lit),
+                    .container_decl => !in_switch_pattern and is_value_decl_lit,
                     .field_enum => decl.kind == .container_field,
                     .decl_enum => decl.kind != .container_field and
                         decl.kind != .enum_field and
@@ -872,6 +879,26 @@ pub fn completionWithOptions(
                 if (seen.contains(decl.name)) continue;
                 try seen.put(arena, decl.name, {});
 
+                const is_enum_tag = switch (enum_target.kind) {
+                    .enum_or_union => decl.kind == .enum_field or decl.kind == .container_field,
+                    .field_enum, .decl_enum => true,
+                    .container_decl => false,
+                };
+                const comp_kind: Transport.CompletionItemKind = if (is_enum_tag)
+                    .enum_member
+                else
+                    declKindToCompletionKind(decl.kind);
+                const rank: u8 = if (enum_target.kind == .enum_or_union and !is_enum_tag) '1' else '0';
+
+                var insert_text: ?[]const u8 = null;
+                var insert_fmt: ?u8 = null;
+                if (opts.enable_snippets and !is_enum_tag and decl.kind == .function) {
+                    if (try formatFnCallSnippet(arena, ttree, decl, false)) |snip| {
+                        insert_text = snip;
+                        insert_fmt = 2;
+                    }
+                }
+
                 const global_decl_idx: u32 = tscope.decls_start + @as(u32, @intCast(local_idx));
                 const doc_comment = if (!lazy_docs)
                     try Workspace.extractDocComment(arena, ttree, ttree.firstToken(decl.node))
@@ -879,10 +906,12 @@ pub fn completionWithOptions(
                     null;
                 try items.append(arena, .{
                     .label = decl.name,
-                    .kind = .enum_member,
+                    .kind = comp_kind,
                     .detail = try formatDeclSignature(arena, ttree, decl),
                     .documentation = if (doc_comment) |dc| .{ .value = dc } else null,
-                    .sortText = try arena.print("0_{s}", .{decl.name}),
+                    .sortText = try arena.print("{c}_{s}", .{ rank, decl.name }),
+                    .insertText = insert_text,
+                    .insertTextFormat = insert_fmt,
                     .data = if (lazy_docs) .{
                         .docId = @backingInt(enum_target.doc_id),
                         .declIndex = global_decl_idx,
@@ -1592,6 +1621,7 @@ pub fn inlayHintWithOptions(
 
             const lparen_after = tree.tokenStart(call.ast.lparen) + 1;
             const call_site = (try ws.resolveCallSiteAt(doc_id, lparen_after)) orelse continue;
+            if (call_site.lparen_offset != tree.tokenStart(call.ast.lparen)) continue;
             const sig = (try ws.getFnSignatureInfo(arena, call_site.callee, call_site.is_method_call)) orelse continue;
 
             const param_offset: usize = if (sig.is_method_call) 1 else 0;
@@ -3535,7 +3565,11 @@ fn classifyDotMemberToken(
     const next_tag: ?std.zig.Token.Tag = if (tok + 1 < tree.tokens.len) tree.tokenTag(tok + 1) else null;
 
     // Struct literal field initializer `.field = expr` is always a property.
-    if (next_tag == .equal) {
+    // Require `{` or `,` before `.` so qualified types (`const x: std.Options = .{}`)
+    // and member assignments (`a.b = .tag`) resolve via the semantic engine.
+    if (next_tag == .equal and tok >= 2 and
+        (tree.tokenTag(tok - 2) == .l_brace or tree.tokenTag(tok - 2) == .comma))
+    {
         return .{ .kind = .property };
     }
 
@@ -5823,4 +5857,232 @@ test "Features DX P0/P1/P2: generic hover expansion, FieldEnum/DeclEnum, dot is_
         if (std.mem.eql(u8, it.label, "id")) de_saw_id = true;
     }
     try std.testing.expect(de_saw_helper and !de_saw_id);
+}
+
+test "Features: completion, hover, definition, and semanticTokens for qualified struct & nested &.{ .{ ... } }" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(std.testing.allocator, null);
+    defer ws.deinit();
+
+    const src =
+        \\const ns = struct {
+        \\    pub const Level = enum { err, warn, info, debug };
+        \\    pub const ScopeLevel = struct {
+        \\        scope: @EnumLiteral(),
+        \\        level: Level,
+        \\    };
+        \\    pub const Options = struct {
+        \\        log_level: Level = .info,
+        \\        log_scope_levels: []const ScopeLevel = &.{},
+        \\    };
+        \\};
+        \\pub const std_options: ns.Options = .{
+        \\    .log_level = .info,
+        \\    .log_scope_levels = &.{
+        \\        .{ .scope = .zio, .level = .warn },
+        \\    },
+        \\};
+        \\pub const comp_outer: ns.Options = .{
+        \\    .
+        \\};
+        \\pub const comp_inner: ns.Options = .{
+        \\    .log_scope_levels = &.{
+        \\        .{ .
+        \\    },
+        \\};
+        \\pub const comp_enum: ns.Options = .{
+        \\    .log_scope_levels = &.{
+        \\        .{ .scope = .zio, .level = .
+        \\    },
+        \\};
+    ;
+
+    const id = try ws.openDocument("file:///tmp/feat_nested_options.zig", 1, src);
+    const doc = ws.getDoc(id);
+
+    // 1. Hover & definition on `.log_level`, `.log_scope_levels`, `.scope`, `.warn`
+    for ([_][]const u8{ ".log_level = .info", ".log_scope_levels = &.{", ".scope = .zio", ".warn }" }) |needle| {
+        const off: u32 = @intCast(std.mem.indexOf(u8, src, needle).? + 1);
+        const pos = doc.line_index.byteOffsetToPosition(src, off);
+        try std.testing.expect((try hover(arena, &ws, id, pos)) != null);
+        try std.testing.expect((try definition(arena, &ws, id, pos)) != null);
+    }
+
+    // 2. Completion inside `ns.Options = .{ .| }`
+    const outer_off: u32 = @intCast(std.mem.indexOf(u8, src, "comp_outer: ns.Options = .{\n    .\n").? + "comp_outer: ns.Options = .{\n    .".len);
+    const outer_comp = try completion(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, outer_off));
+    var saw_log_level = false;
+    var saw_log_scope_levels = false;
+    for (outer_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "log_level")) saw_log_level = true;
+        if (std.mem.eql(u8, it.label, "log_scope_levels")) saw_log_scope_levels = true;
+    }
+    try std.testing.expect(saw_log_level and saw_log_scope_levels);
+
+    // 3. Completion inside `.log_scope_levels = &.{ .{ .| } }`
+    const inner_off: u32 = @intCast(std.mem.indexOf(u8, src, ".{ .\n").? + ".{ .".len);
+    const inner_comp = try completion(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, inner_off));
+    var saw_scope = false;
+    var saw_level = false;
+    for (inner_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "scope")) saw_scope = true;
+        if (std.mem.eql(u8, it.label, "level")) saw_level = true;
+    }
+    try std.testing.expect(saw_scope and saw_level);
+
+    // 4. Completion inside `.log_scope_levels = &.{ .{ .scope = .zio, .level = .| } }`
+    const enum_off: u32 = @intCast(std.mem.indexOf(u8, src, ".level = .\n").? + ".level = .".len);
+    const enum_comp = try completion(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, enum_off));
+    var saw_warn = false;
+    var saw_info = false;
+    for (enum_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "warn")) saw_warn = true;
+        if (std.mem.eql(u8, it.label, "info")) saw_info = true;
+    }
+    try std.testing.expect(saw_warn and saw_info);
+
+    // 5. Semantic token for `Options` in `pub const std_options: ns.Options = .{` is `.@"struct"`, not `.property`
+    const tok_data = try semanticTokens(arena, &ws, id);
+    const opts_off: u32 = @intCast(std.mem.indexOf(u8, src, "std_options: ns.Options").? + "std_options: ns.".len);
+    const opts_pos = doc.line_index.byteOffsetToPosition(src, opts_off);
+    var cur_line: u32 = 0;
+    var cur_char: u32 = 0;
+    var found_opts_kind: ?u32 = null;
+    var i: usize = 0;
+    while (i + 4 < tok_data.data.len) : (i += 5) {
+        const dl = tok_data.data[i];
+        const dc = tok_data.data[i + 1];
+        cur_line += dl;
+        cur_char = if (dl == 0) cur_char + dc else dc;
+        if (cur_line == opts_pos.line and cur_char == opts_pos.character) {
+            found_opts_kind = tok_data.data[i + 3];
+            break;
+        }
+    }
+    try std.testing.expectEqual(@as(?u32, @intFromEnum(Transport.SemanticTokenType.@"struct")), found_opts_kind);
+}
+
+test "Features: decl literals hover, definition, completion, signatureHelp, and accurate inlayHints" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(std.testing.allocator, null);
+    defer ws.deinit();
+
+    const src =
+        \\pub const Executors = struct {
+        \\    count: usize,
+        \\    pub const auto: Executors = .{ .count = 0 };
+        \\    pub fn exact(n: usize) Executors {
+        \\        return .{ .count = n };
+        \\    }
+        \\    pub fn countValue(self: Executors) usize {
+        \\        return self.count;
+        \\    }
+        \\};
+        \\pub const Mode = enum {
+        \\    fast,
+        \\    slow,
+        \\    pub fn defaultMode() Mode {
+        \\        return .fast;
+        \\    }
+        \\};
+        \\pub const falcon = struct {
+        \\    pub fn defaultRuntimeOptions(executors: Executors) void {
+        \\        _ = executors;
+        \\    }
+        \\};
+        \\fn run(m: Mode) void {
+        \\    falcon.defaultRuntimeOptions(.exact(2));
+        \\    falcon.defaultRuntimeOptions(.
+        \\    const x: Mode = .
+        \\    switch (m) {
+        \\        .
+        \\    }
+        \\}
+    ;
+
+    const id = try ws.openDocument("file:///tmp/feat_decl_literals.zig", 1, src);
+    const doc = ws.getDoc(id);
+
+    // 1. Hover & definition on `.exact` inside `falcon.defaultRuntimeOptions(.exact(2))`
+    const exact_off: u32 = @intCast(std.mem.indexOf(u8, src, ".exact(2)").? + 1);
+    const exact_pos = doc.line_index.byteOffsetToPosition(src, exact_off);
+    const exact_hov = (try hover(arena, &ws, id, exact_pos)).?;
+    try std.testing.expect(std.mem.indexOf(u8, exact_hov.contents.value, "pub fn exact(n: usize) Executors") != null);
+    try std.testing.expect((try definition(arena, &ws, id, exact_pos)) != null);
+
+    // 2. SignatureHelp inside `.exact(2)` targets `exact(n: usize)`, NOT `defaultRuntimeOptions`!
+    const exact_arg_off: u32 = @intCast(std.mem.indexOf(u8, src, ".exact(2)").? + ".exact(".len);
+    const sig = (try signatureHelp(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, exact_arg_off))).?;
+    try std.testing.expect(std.mem.indexOf(u8, sig.signatures[0].label, "exact(n: usize)") != null);
+
+    // 3. Inlay hints on `falcon.defaultRuntimeOptions(.exact(2))`: `executors:` on `.exact(2)` and `n:` on `2`!
+    const call_line_start: u32 = @intCast(std.mem.indexOf(u8, src, "falcon.defaultRuntimeOptions(.exact(2))").?);
+    const call_line_end: u32 = call_line_start + @as(u32, @intCast("falcon.defaultRuntimeOptions(.exact(2));".len));
+    const hints = try inlayHint(arena, &ws, id, .{
+        .start = doc.line_index.byteOffsetToPosition(src, call_line_start),
+        .end = doc.line_index.byteOffsetToPosition(src, call_line_end),
+    });
+    var saw_executors_hint = false;
+    var saw_n_hint = false;
+    var saw_bogus_executors_on_2 = false;
+    const arg2_pos = doc.line_index.byteOffsetToPosition(src, exact_arg_off);
+    for (hints) |h| {
+        const lbl = switch (h.label) {
+            .string => |s| s,
+            .parts => "",
+        };
+        if (std.mem.eql(u8, lbl, "executors:")) {
+            if (h.position.character == arg2_pos.character) {
+                saw_bogus_executors_on_2 = true;
+            } else {
+                saw_executors_hint = true;
+            }
+        }
+        if (std.mem.eql(u8, lbl, "n:") and h.position.character == arg2_pos.character) {
+            saw_n_hint = true;
+        }
+    }
+    try std.testing.expect(saw_executors_hint and saw_n_hint and !saw_bogus_executors_on_2);
+
+    // 4. Completion inside `falcon.defaultRuntimeOptions(.|)`: static decls (`auto`, `exact`), NO field `count`, NO method `countValue`
+    const comp_exec_off: u32 = @intCast(std.mem.indexOf(u8, src, "defaultRuntimeOptions(.\n").? + "defaultRuntimeOptions(.".len);
+    const comp_exec = try completion(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, comp_exec_off));
+    var saw_auto = false;
+    var saw_exact = false;
+    var saw_count_field = false;
+    var saw_count_method = false;
+    for (comp_exec.items) |it| {
+        if (std.mem.eql(u8, it.label, "auto")) saw_auto = true;
+        if (std.mem.eql(u8, it.label, "exact")) saw_exact = true;
+        if (std.mem.eql(u8, it.label, "count")) saw_count_field = true;
+        if (std.mem.eql(u8, it.label, "countValue")) saw_count_method = true;
+    }
+    try std.testing.expect(saw_auto and saw_exact and !saw_count_field and !saw_count_method);
+
+    // 5. Enum value completion `const x: Mode = .|` includes tags + static `defaultMode`; `switch (m) { .| }` excludes `defaultMode`
+    const mode_val_off: u32 = @intCast(std.mem.indexOf(u8, src, "const x: Mode = .\n").? + "const x: Mode = .".len);
+    const mode_val_comp = try completion(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, mode_val_off));
+    var val_saw_fast = false;
+    var val_saw_default_mode = false;
+    for (mode_val_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "fast")) val_saw_fast = true;
+        if (std.mem.eql(u8, it.label, "defaultMode")) val_saw_default_mode = true;
+    }
+    try std.testing.expect(val_saw_fast and val_saw_default_mode);
+
+    const sw_off: u32 = @intCast(std.mem.indexOf(u8, src, "switch (m) {\n        .\n").? + "switch (m) {\n        .".len);
+    const sw_comp = try completion(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, sw_off));
+    var sw_saw_fast = false;
+    var sw_saw_default_mode = false;
+    for (sw_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "fast")) sw_saw_fast = true;
+        if (std.mem.eql(u8, it.label, "defaultMode")) sw_saw_default_mode = true;
+    }
+    try std.testing.expect(sw_saw_fast and !sw_saw_default_mode);
 }
