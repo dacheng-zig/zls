@@ -1,16 +1,67 @@
 //! `zls` CLI & LSP Server Entrypoint (Zig 0.17 Juicy Main).
 //!
 //! Modes:
-//!   zls                   Run LSP server over stdio
-//!   zls --version         Print zls and discovered Zig version
-//!   zls --check [dir]     Inspect Zig 0.17 BSP build graph & run check diagnostics
-//!   zls --test [dir]      Run project tests natively via Zig 0.17 BSP
-//!   zls --watch [dir]     Stream live Zig 0.17 BSP incremental rebuilds (`watch: true`)
-//!   zls --bench <file>    Micro-benchmark cold AST/Index/ZIR & warm LSP query latency
+//!   zls [--config-path <file>] Run LSP server over stdio
+//!   zls --version              Print zls and discovered Zig version
+//!   zls --check [dir]          Inspect Zig 0.17 BSP build graph & run check diagnostics
+//!   zls --test [dir]           Run project tests natively via Zig 0.17 BSP
+//!   zls --watch [dir]          Stream live Zig 0.17 BSP incremental rebuilds (`watch: true`)
+//!   zls --bench <file>         Micro-benchmark cold AST/Index/ZIR & warm LSP query latency
 
 const std = @import("std");
 const Io = std.Io;
 const zls = @import("zls");
+
+const LspFlags = struct {
+    config_path: ?[]const u8 = null,
+    log_level: ?[]const u8 = null,
+    log_file: ?[]const u8 = null,
+    enable_debug_log: bool = false,
+};
+
+const ParseLspFlagsResult = union(enum) {
+    ok: LspFlags,
+    missing_value: []const u8,
+    unknown_arg: []const u8,
+};
+
+fn parseLspFlags(args: []const []const u8) ParseLspFlagsResult {
+    var flags: LspFlags = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--config-path")) {
+            if (i + 1 >= args.len) return .{ .missing_value = arg };
+            i += 1;
+            flags.config_path = args[i];
+        } else if (std.mem.startsWith(u8, arg, "--config-path=")) {
+            const val = arg["--config-path=".len..];
+            if (val.len == 0) return .{ .missing_value = "--config-path" };
+            flags.config_path = val;
+        } else if (std.mem.eql(u8, arg, "--log-level")) {
+            if (i + 1 >= args.len) return .{ .missing_value = arg };
+            i += 1;
+            flags.log_level = args[i];
+        } else if (std.mem.startsWith(u8, arg, "--log-level=")) {
+            const val = arg["--log-level=".len..];
+            if (val.len == 0) return .{ .missing_value = "--log-level" };
+            flags.log_level = val;
+        } else if (std.mem.eql(u8, arg, "--log-file")) {
+            if (i + 1 >= args.len) return .{ .missing_value = arg };
+            i += 1;
+            flags.log_file = args[i];
+        } else if (std.mem.startsWith(u8, arg, "--log-file=")) {
+            const val = arg["--log-file=".len..];
+            if (val.len == 0) return .{ .missing_value = "--log-file" };
+            flags.log_file = val;
+        } else if (std.mem.eql(u8, arg, "--enable-debug-log")) {
+            flags.enable_debug_log = true;
+        } else {
+            return .{ .unknown_arg = arg };
+        }
+    }
+    return .{ .ok = flags };
+}
 
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
@@ -43,24 +94,83 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, args[1], "--bench")) {
             if (args.len < 3) {
                 try Io.File.stderr().writeStreamingAll(io, "usage: zls --bench <file.zig>\n");
-                return 1;
+                return 2;
             }
             try runBench(gpa, io, args[2]);
             return 0;
         }
+        switch (parseLspFlags(args[1..])) {
+            .ok => |flags| return try runLspServer(gpa, arena, io, flags),
+            .missing_value => |flag| {
+                var err_buf: [512]u8 = undefined;
+                var err_w = Io.File.stderr().writer(io, &err_buf);
+                try err_w.interface.print("error: option '{s}' requires a value (run 'zls --help' for usage)\n", .{flag});
+                try err_w.interface.flush();
+                return 2;
+            },
+            .unknown_arg => |bad| {
+                var err_buf: [512]u8 = undefined;
+                var err_w = Io.File.stderr().writer(io, &err_buf);
+                try err_w.interface.print("error: unknown argument '{s}' (run 'zls --help' for usage)\n", .{bad});
+                try err_w.interface.flush();
+                return 2;
+            },
+        }
     }
 
-    return try runLspServer(gpa, io);
+    return try runLspServer(gpa, arena, io, .{});
 }
 
-fn runLspServer(gpa: std.mem.Allocator, io: Io) !u8 {
+fn runLspServer(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, flags: LspFlags) !u8 {
     var stdin_buf: [64 * 1024]u8 = undefined;
     var stdout_buf: [64 * 1024]u8 = undefined;
     var stdin_reader = Io.File.stdin().reader(io, &stdin_buf);
     var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
 
-    var server = try zls.Server.init(gpa, io, &stdin_reader.interface, &stdout_writer.interface, .{});
+    var server = try zls.Server.init(gpa, io, &stdin_reader.interface, &stdout_writer.interface, .{
+        .bsp_mode = .async_worker,
+    });
     defer server.deinit();
+
+    // Honest CLI diagnostics on stderr (never pollutes LSP stdio JSON-RPC on stdout).
+    if (flags.log_file) |lf| {
+        var note_buf: [512]u8 = undefined;
+        var note_w = Io.File.stderr().writer(io, &note_buf);
+        note_w.interface.print("zls: note: --log-file '{s}' is accepted for client compatibility; file logging is disabled (stderr only)\n", .{lf}) catch {};
+        note_w.interface.flush() catch {};
+    }
+    if (flags.log_level) |lvl| {
+        const valid = std.mem.eql(u8, lvl, "err") or std.mem.eql(u8, lvl, "error") or
+            std.mem.eql(u8, lvl, "warn") or std.mem.eql(u8, lvl, "info") or
+            std.mem.eql(u8, lvl, "debug");
+        if (!valid) {
+            var note_buf: [256]u8 = undefined;
+            var note_w = Io.File.stderr().writer(io, &note_buf);
+            note_w.interface.print("zls: warning: unrecognized --log-level '{s}' (expected err|warn|info|debug)\n", .{lvl}) catch {};
+            note_w.interface.flush() catch {};
+        }
+    } else if (flags.enable_debug_log) {
+        var note_buf: [256]u8 = undefined;
+        var note_w = Io.File.stderr().writer(io, &note_buf);
+        note_w.interface.print("zls: note: --enable-debug-log accepted for legacy client compatibility\n", .{}) catch {};
+        note_w.interface.flush() catch {};
+    }
+
+    if (flags.config_path) |cfg_path| {
+        if (Io.Dir.cwd().readFileAlloc(io, cfg_path, arena, .limited(1024 * 1024))) |cfg_bytes| {
+            server.applyConfigJsonBytes(cfg_bytes) catch |err| {
+                var warn_buf: [512]u8 = undefined;
+                var warn_w = Io.File.stderr().writer(io, &warn_buf);
+                warn_w.interface.print("warning: failed to parse config '{s}': {s}\n", .{ cfg_path, @errorName(err) }) catch {};
+                warn_w.interface.flush() catch {};
+            };
+        } else |err| {
+            var warn_buf: [512]u8 = undefined;
+            var warn_w = Io.File.stderr().writer(io, &warn_buf);
+            warn_w.interface.print("warning: failed to read config '{s}': {s}\n", .{ cfg_path, @errorName(err) }) catch {};
+            warn_w.interface.flush() catch {};
+        }
+    }
 
     try server.run();
     return server.exitCode();
@@ -84,8 +194,8 @@ fn printUsage(io: Io) !void {
         \\zls — Zig 0.17 Native Deep-Module Language Server
         \\
         \\Usage:
-        \\  zls                   Start LSP server over stdio
-        \\  zls --version         Show zls & discovered Zig toolchain versions
+        \\  zls [--config-path <file>]  Start LSP server over stdio (accepts --log-level, --log-file, --enable-debug-log)
+        \\  zls --version               Show zls & discovered Zig toolchain versions
         \\  zls --check [dir]     Connect via Zig 0.17 BSP (--listen=-), print module graph & diagnostics
         \\  zls --test [dir]      Run project tests natively via Zig 0.17 BSP (exit 0 pass / 1 fail)
         \\  zls --watch [dir]     Stream live incremental rebuilds via Zig 0.17 BSP watch mode
@@ -96,12 +206,12 @@ fn printUsage(io: Io) !void {
 }
 
 fn resolveProjectDir(gpa: std.mem.Allocator, io: Io, raw_dir: []const u8) ![]u8 {
-    if (std.fs.path.isAbsolute(raw_dir)) {
+    if (std.Io.Dir.path.isAbsolute(raw_dir)) {
         return try gpa.dupe(u8, raw_dir);
     }
     const cwd = try std.process.currentPathAlloc(io, gpa);
     defer gpa.free(cwd);
-    return try std.fs.path.resolve(gpa, &.{ cwd, raw_dir });
+    return try std.Io.Dir.path.resolve(gpa, &.{ cwd, raw_dir });
 }
 
 fn writeDiagnostics(w: *Io.Writer, diagnostics: []const zls.BuildHost.CompilerDiagnostic) !void {
@@ -141,7 +251,10 @@ fn runCheck(gpa: std.mem.Allocator, io: Io, raw_dir: []const u8) !u8 {
     const project_dir = try resolveProjectDir(gpa, io, raw_dir);
     defer gpa.free(project_dir);
 
-    var snap = try zls.BuildHost.inspectAndCheck(gpa, io, env.zig_exe, project_dir, true);
+    var snap = try zls.BuildHost.runOnce(gpa, io, env.zig_exe, project_dir, .{
+        .zig_lib_dir = env.lib_dir,
+        .global_cache_dir = if (env.global_cache_dir.len > 0) env.global_cache_dir else null,
+    }, .check);
     defer snap.deinit(gpa);
 
     var out_buf: [4096]u8 = undefined;
@@ -197,7 +310,10 @@ fn runTest(gpa: std.mem.Allocator, io: Io, raw_dir: []const u8) !u8 {
     const project_dir = try resolveProjectDir(gpa, io, raw_dir);
     defer gpa.free(project_dir);
 
-    var snap = try zls.BuildHost.inspectAndTest(gpa, io, env.zig_exe, project_dir);
+    var snap = try zls.BuildHost.runOnce(gpa, io, env.zig_exe, project_dir, .{
+        .zig_lib_dir = env.lib_dir,
+        .global_cache_dir = if (env.global_cache_dir.len > 0) env.global_cache_dir else null,
+    }, .@"test");
     defer snap.deinit(gpa);
 
     var out_buf: [4096]u8 = undefined;
@@ -247,12 +363,13 @@ fn runWatch(gpa: std.mem.Allocator, io: Io, raw_dir: []const u8) !u8 {
     var out_buf: [4096]u8 = undefined;
     var w = Io.File.stdout().writer(io, &out_buf);
 
-    if (!session.configured) {
+    if (!session.isConfigured()) {
+        const cfg_diags = session.configDiagnostics();
         try w.interface.print("Watch failed to configure {s} ({d} diagnostics):\n", .{
             project_dir,
-            session.config_diagnostics.len,
+            cfg_diags.len,
         });
-        try writeDiagnostics(&w.interface, session.config_diagnostics);
+        try writeDiagnostics(&w.interface, cfg_diags);
         try w.interface.flush();
         return 1;
     }
@@ -261,16 +378,16 @@ fn runWatch(gpa: std.mem.Allocator, io: Io, raw_dir: []const u8) !u8 {
         "Watching {s} (Zig 0.17 BSP watch_supported={}, modules={d}, scoped_imports={d})\n",
         .{
             project_dir,
-            session.watch_supported,
+            session.watchSupported(),
             session.moduleSlice().len,
             session.scopedImportSlice().len,
         },
     );
     try w.interface.flush();
 
-    try session.startWatchCheck();
+    try session.startWatch(.check);
 
-    while (try session.nextWatchEvent(gpa)) |ev_val| {
+    while (try session.nextWatchEvent()) |ev_val| {
         var ev = ev_val;
         defer ev.deinit(gpa);
 
@@ -310,18 +427,61 @@ fn runWatch(gpa: std.mem.Allocator, io: Io, raw_dir: []const u8) !u8 {
                     .{ session.moduleSlice().len, session.scopedImportSlice().len },
                 );
                 try w.interface.flush();
-                session.startWatchCheck() catch {};
+                session.startWatch(.check) catch |err| {
+                    try w.interface.print("[watch] failed to resume watch: {s}\n", .{@errorName(err)});
+                    try w.interface.flush();
+                    return 1;
+                };
             },
             .configuration_failed => |diags| {
                 try w.interface.print("[watch] configuration failed ({d} diagnostics):\n", .{diags.len});
                 try writeDiagnostics(&w.interface, diags);
                 try w.interface.flush();
             },
-            .eof => break,
         }
     }
     return 0;
 }
+
+const CountingAllocator = struct {
+    child: std.mem.Allocator,
+    alloc_count: usize = 0,
+
+    fn allocator(self: *CountingAllocator) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = allocFn,
+                .resize = resizeFn,
+                .remap = remapFn,
+                .free = freeFn,
+            },
+        };
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.alloc_count += 1;
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const res = self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        if (res != null and res.? != memory.ptr) self.alloc_count += 1;
+        return res;
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
 
 fn runBench(gpa: std.mem.Allocator, io: Io, file_path: []const u8) !void {
     const bytes = try Io.Dir.cwd().readFileAlloc(io, file_path, gpa, .limited(32 * 1024 * 1024));
@@ -346,6 +506,47 @@ fn runBench(gpa: std.mem.Allocator, io: Io, file_path: []const u8) !void {
 
     const t1 = Io.Timestamp.now(io, .awake);
     const cold_us = @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / @as(f64, @floatFromInt(cold_iters)) / 1000.0;
+
+    // Measure exact allocation count of a single cold `ensureIndex` pass.
+    var idx_allocs: usize = 0;
+    {
+        var counting: CountingAllocator = .{ .child = gpa };
+        var cws = zls.Workspace.init(counting.allocator(), null);
+        defer cws.deinit();
+        const cid = try cws.openDocument("file:///bench_alloc.zig", 1, bytes);
+        _ = try cws.ensureAst(cid);
+        counting.alloc_count = 0;
+        _ = try cws.ensureIndex(cid);
+        idx_allocs = counting.alloc_count;
+    }
+
+    // Measure incremental single-line `applyChanges` latency & allocation count.
+    const edit_iters: usize = 200;
+    var edit_us: f64 = 0.0;
+    var edit_allocs: usize = 0;
+    {
+        var counting: CountingAllocator = .{ .child = gpa };
+        var ews = zls.Workspace.init(counting.allocator(), null);
+        defer ews.deinit();
+        _ = try ews.openDocument("file:///bench_edit.zig", 1, bytes);
+        counting.alloc_count = 0;
+        const e0 = Io.Timestamp.now(io, .awake);
+        var ver: i64 = 2;
+        for (0..edit_iters) |ei| {
+            const repl = if ((ei & 1) == 0) "x" else " ";
+            _ = try ews.applyChanges("file:///bench_edit.zig", ver, &.{.{
+                .range = .{
+                    .start = .{ .line = 0, .character = 0 },
+                    .end = .{ .line = 0, .character = 1 },
+                },
+                .text = repl,
+            }});
+            ver += 1;
+        }
+        const e1 = Io.Timestamp.now(io, .awake);
+        edit_us = @as(f64, @floatFromInt(e0.durationTo(e1).nanoseconds)) / @as(f64, @floatFromInt(edit_iters)) / 1000.0;
+        edit_allocs = counting.alloc_count;
+    }
 
     // 2. Warm cached query benchmark on an already-parsed & indexed Workspace.
     var ws = zls.Workspace.init(gpa, null);
@@ -390,7 +591,7 @@ fn runBench(gpa: std.mem.Allocator, io: Io, file_path: []const u8) !void {
 
     const d0 = Io.Timestamp.now(io, .awake);
     for (0..warm_iters) |_| {
-        _ = try zls.Features.definition(arena_state.allocator(), &ws, doc_id, probe_pos);
+        _ = try zls.Features.definition(&ws, doc_id, probe_pos);
         _ = arena_state.reset(.retain_capacity);
     }
     const d1 = Io.Timestamp.now(io, .awake);
@@ -398,7 +599,7 @@ fn runBench(gpa: std.mem.Allocator, io: Io, file_path: []const u8) !void {
 
     const c0 = Io.Timestamp.now(io, .awake);
     for (0..warm_iters) |_| {
-        _ = try zls.Features.completion(arena_state.allocator(), &ws, doc_id, probe_pos);
+        _ = try zls.Features.completion(arena_state.allocator(), &ws, doc_id, probe_pos, .{});
         _ = arena_state.reset(.retain_capacity);
     }
     const c1 = Io.Timestamp.now(io, .awake);
@@ -429,6 +630,14 @@ fn runBench(gpa: std.mem.Allocator, io: Io, file_path: []const u8) !void {
     const sem_range_us = @as(f64, @floatFromInt(sr0.durationTo(sr1).nanoseconds)) / @as(f64, @floatFromInt(warm_iters)) / 1000.0;
     const sem_speedup = if (sem_range_us > 0.0) sem_us / sem_range_us else 1.0;
 
+    const ih0 = Io.Timestamp.now(io, .awake);
+    for (0..warm_iters) |_| {
+        _ = try zls.Features.inlayHint(arena_state.allocator(), &ws, doc_id, vp_range, .{});
+        _ = arena_state.reset(.retain_capacity);
+    }
+    const ih1 = Io.Timestamp.now(io, .awake);
+    const inlay_us = @as(f64, @floatFromInt(ih0.durationTo(ih1).nanoseconds)) / @as(f64, @floatFromInt(warm_iters)) / 1000.0;
+
     const q0 = Io.Timestamp.now(io, .awake);
     const qstats = try ws.runWarmQueryPass(doc_id, 200);
     const q1 = Io.Timestamp.now(io, .awake);
@@ -441,20 +650,23 @@ fn runBench(gpa: std.mem.Allocator, io: Io, file_path: []const u8) !void {
     var w = Io.File.stdout().writer(io, &out_buf);
     try w.interface.print(
         "Bench {s} ({d} bytes, {d} scopes, {d} decls):\n" ++
-            "  cold (AST + DOD Index + ZIR): {d:.1} us/iter ({d} iters)\n" ++
+            "  cold (AST + DOD Index + ZIR): {d:.1} us/iter ({d} iters, index allocs={d})\n" ++
+            "  incremental single-line edit: {d:.2} us/iter ({d} iters, total allocs={d})\n" ++
             "  warm hover:                   {d:.1} us/iter ({d} iters)\n" ++
             "  warm definition:              {d:.1} us/iter ({d} iters)\n" ++
             "  warm completion:              {d:.1} us/iter ({d} iters)\n" ++
             "  warm semanticTokens/full:     {d:.1} us/iter ({d} iters)\n" ++
             "  warm semanticTokens/range:    {d:.1} us/iter (100-line viewport, {d:.1}x vs full, {d} iters)\n" ++
+            "  warm inlayHint/viewport:      {d:.1} us/iter (100-line viewport, {d} iters)\n" ++
             "  warm resolve+type sweep:      {d:.2} us/query ({d} queries, {d} resolved, {d} cache entries)\n",
         .{
-            file_path,            bytes.len,  total_scopes,       total_decls,
-            cold_us,              cold_iters, hover_us,           warm_iters,
-            def_us,               warm_iters, comp_us,            warm_iters,
-            sem_us,               sem_iters,  sem_range_us,       sem_speedup,
-            warm_iters,           q_avg_us,   qstats.queries_run, qstats.resolved_count,
-            qstats.cache_entries,
+            file_path,          bytes.len,             total_scopes,         total_decls,
+            cold_us,            cold_iters,            idx_allocs,           edit_us,
+            edit_iters,         edit_allocs,           hover_us,             warm_iters,
+            def_us,             warm_iters,            comp_us,              warm_iters,
+            sem_us,             sem_iters,             sem_range_us,         sem_speedup,
+            warm_iters,         inlay_us,              warm_iters,           q_avg_us,
+            qstats.queries_run, qstats.resolved_count, qstats.cache_entries,
         },
     );
     try w.interface.flush();
@@ -464,4 +676,25 @@ test "main module compiles" {
     const parsed = try std.SemanticVersion.parse(zls.version);
     try std.testing.expect(zls.version.len > 0);
     _ = parsed;
+}
+
+test "parseLspFlags accepts ZLS client flags and rejects unknown arguments" {
+    const r1 = parseLspFlags(&.{ "--config-path", "/tmp/zls.json", "--log-level", "debug", "--enable-debug-log" });
+    try std.testing.expect(r1 == .ok);
+    try std.testing.expectEqualStrings("/tmp/zls.json", r1.ok.config_path.?);
+    try std.testing.expectEqualStrings("debug", r1.ok.log_level.?);
+    try std.testing.expect(r1.ok.enable_debug_log);
+
+    const r2 = parseLspFlags(&.{ "--config-path=/tmp/alt.json", "--log-file=/tmp/zls.log" });
+    try std.testing.expect(r2 == .ok);
+    try std.testing.expectEqualStrings("/tmp/alt.json", r2.ok.config_path.?);
+    try std.testing.expectEqualStrings("/tmp/zls.log", r2.ok.log_file.?);
+
+    const r3 = parseLspFlags(&.{"--config-path"});
+    try std.testing.expect(r3 == .missing_value);
+    try std.testing.expectEqualStrings("--config-path", r3.missing_value);
+
+    const r4 = parseLspFlags(&.{"--unknown-flag"});
+    try std.testing.expect(r4 == .unknown_arg);
+    try std.testing.expectEqualStrings("--unknown-flag", r4.unknown_arg);
 }

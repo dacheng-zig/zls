@@ -7,6 +7,7 @@ pub fn build(b: *std.Build) void {
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", manifest.version);
+    build_options.addOption([]const u8, "zig_exe", b.graph.zig_exe);
 
     const lib_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),

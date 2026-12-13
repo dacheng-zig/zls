@@ -1,11 +1,11 @@
 //! `zls` — A small, deep-module, Zig 0.17 native Language Server.
 //!
-//! Architecture (strict acyclic DAG, 5 deep modules):
+//! Architecture (strict acyclic DAG, zero external dependencies, 5 deep modules):
 //!   Server -> Transport, Features, BuildHost, Workspace
-//!   Features -> Workspace, BuildHost
-//!   Workspace -> std.zig (Ast, AstGen, Zir, BuiltinFn)
-//!   BuildHost -> std.zig.Client / Server + std.Build.Configuration (Zig 0.17 BSP)
-//!   Transport -> JSON-RPC 2.0 + LSP wire types over std.Io.Reader / Writer
+//!   Features -> Transport, Workspace, BuildHost
+//!   Workspace -> Transport, workspace/{store,comptime_eval,sema,error_sets,layout}
+//!   BuildHost -> std.zig.Client / Server + std.Build.Configuration (zero internal deps)
+//!   Transport -> JSON-RPC 2.0 + LSP wire types over std.Io.Reader / Writer (zero internal deps)
 
 pub const Transport = @import("Transport.zig");
 pub const Workspace = @import("Workspace.zig");

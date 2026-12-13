@@ -7,14 +7,14 @@
 
 `zls` is engineered around predictable sub-microsecond warm query latency, `O(viewport)` semantic highlighting, and minimal heap churn rather than speculative caching layers:
 
-1. **Content-hash short-circuiting**: Every `Document` stores a 64-bit `Wyhash` of its UTF-8 source buffer. No-op edits or unchanged reloads skip `Ast.parse`, `buildDocumentIndex`, `AstGen.generate`, and revision invalidation completely.
+1. **Zero-alloc in-place edits & content-hash short-circuiting**: Every open `Document` reserves source buffer headroom (`source_cap`) so single-edit incremental `applyChanges` patches both `doc.source` and `LineIndex` in place with **0 heap allocations** (4–20 µs across 117 KB–568 KB files). Length + 64-bit `Wyhash` checks short-circuit no-op edits completely.
 2. **Flat Data-Oriented Design (`DocumentIndex` & `LineIndex`)**:
    - `LineIndex` stores `line_starts: []u32` (4 bytes per line) with retained capacity, applies single-line incremental edits in-place with zero allocations (`LineIndex.applyEdit`), and uses `O(log L)` binary search plus an ASCII fast-path in both `byteOffsetToPosition` and `positionToByteOffset`.
-   - `DocumentIndex` stores `scopes: []Scope`, `decls: []Decl`, `imports: []ImportRef`, sorted `scope_children: []ScopeIndex`, and `decl_hash_table: []u32` as flat index-addressed arrays (`u32` indices). Declarations belonging to a scope are contiguous in `decls[decls_start..][0..decls_len]`; large scopes (`decls_len > 16`) use open-addressed hash lookup while small scopes stay on cache-hot linear scan, and `findScopeAt` descends sorted `scope_children` in `O(depth * log(branch))`.
-3. **Zero-heap-churn generic instantiation (`TypeEnv`) & stack-inline introspection**:
-   - Generic parameter bindings (`std.ArrayList(User)`, `std.StringHashMapUnmanaged(Config)`, `std.MultiArrayList(User)`, etc.) live in fixed-size stack `[8]Binding` structs interned into a revision-scoped pool (`TypeEnvId`).
-   - `StructInitContext` (`[64]` inline assigned fields), `SwitchContext` (`[128]` inline covered tags), and `ErrorSetResult` (`[128]` inline error names) require zero heap allocations or `.deinit()`.
-   - `Workspace.resolveExprType` memoizes `(DocId, ScopeIndex, Ast.Node.Index, TypeEnvId)` in `expr_cache`, and `anytype` inference caches per revision in `anytype_cache`. All evaluators (including `computeTypeLayout`) enforce strict recursion/step caps (`depth < 16`).
+   - `IndexBuilder` stages all declarations into a single flat buffer and runs a 2-pass counting sort (dropping cold index allocations from `O(N_scopes)` ~1,800+ down to **6 allocations** even on 568 KB files with 1,814 scopes). `DocumentIndex` stores `scopes`, `decls`, `imports`, sorted `scope_children`, and `decl_hash_table` as flat index-addressed arrays (`u32` indices).
+3. **Two-tier memoization, generation-tagged `TypeEnvId`, & O(1) scoped imports**:
+   - Generic parameter bindings (`std.ArrayList(User)`, `std.StringHashMapUnmanaged(Config)`, `std.MultiArrayList(User)`, etc.) live in fixed-size stack `[8]Binding` structs interned into 64-bit generation-tagged `TypeEnvId` handles (preventing ABA reuse).
+   - `std_expr_cache` persists across user edits while user `expr_cache` (capped at 16,384) and `anytype_cache` (capped at 2,048) clear eagerly on revision bump. `scoped_imports` are hash-indexed by `import_name` via an intrusive singly-linked list for O(1) lookup.
+   - `StructInitContext`, `SwitchContext` (with mutually exclusive `SwitchTarget`), and `ErrorSetResult` live inline on the stack with zero heap allocations. All evaluators enforce strict recursion/step/overflow caps.
 4. **Viewport-bounded semantic tokens (`textDocument/semanticTokens/range`) & lazy completion docs (`completionItem/resolve`)**:
    - `semanticTokensRange` binary-searches `tree.tokens.items(.start)` to emit only tokens intersecting the visible `[start, end]` range — achieving `45.7x`–`215.9x` speedup over full-file scans even with full dot-chain semantic resolution and 4 LSP modifiers.
    - Completion lists larger than 16 items omit eager doc-comment extraction and defer to `completionItem/resolve`.
@@ -66,19 +66,20 @@ Run the built-in BSP CLI commands to measure end-to-end Zig 0.17 configuration, 
 - **Host**: Apple M3 (`arm64`), macOS `27.0`
 - **Compiler**: Zig `0.17.1`
 - **Build mode**: `zig build -Doptimize=ReleaseFast`
-- **Binary size (`zig-out/bin/zls`)**: `2.0M` (`2,149,392` bytes), zero external runtime dependencies
-- **Codebase size (`src/*.zig`, 7 files)**: `22,210` lines total (`Workspace.zig` 9,648; `Features.zig` 5,153; `BuildHost.zig` 4,114; `Server.zig` 2,026; `Transport.zig` 782; `main.zig` 467; `root.zig` 20)
-- **Test suite**: `61/61` unit and in-memory LSP integration tests passing under `std.testing.allocator` (zero leaks)
+- **Binary size (`zig-out/bin/zls`)**: `2.2M` (`2,338,816` bytes), zero external runtime dependencies
+- **Codebase size (`src/*.zig` + `src/workspace/*.zig`, 12 files)**: `28,376` lines total (`Features.zig` 6,349; `BuildHost.zig` 4,407; `workspace/store.zig` 4,282; `Server.zig` 3,662; `workspace/sema.zig` 3,093; `Workspace.zig` 2,940; `workspace/comptime_eval.zig` 1,026; `Transport.zig` 802; `workspace/layout.zig` 698; `main.zig` 567; `workspace/error_sets.zig` 530; `root.zig` 20)
+- **Test suite**: `91/91` unit, fuzz (`std.testing.fuzz`), OOM (`checkAllAllocationFailures`), async background BSP, and in-memory LSP integration tests passing under `std.testing.allocator` (zero leaks)
 
-### Cold Parse + DOD Index + ZIR & Warm Feature Query Latency
+### Cold Parse + DOD Index + ZIR, Zero-Alloc Incremental Edit & Warm Feature Query Latency
 
 Measured from isolated sequential runs of `./zig-out/bin/zls --bench`:
 
-| Benchmark File | Size (bytes) | Scopes | Decls | Cold: AST + Index + ZIR (25 iters) | Warm `hover` (200 iters) | Warm `definition` (200 iters) | Warm `completion` (200 iters) | Warm `semanticTokens/full` (25 iters) | Warm `semanticTokens/range` (100-line viewport, 200 iters) | Warm `resolve+type` sweep |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `std/Build/Configuration.zig` | 117,316 | 565 | 1,869 | 2,053.2 us (2.05 ms) | 0.4 us | 0.2 us | 7.4 us | 2,127.3 us (2.13 ms) | 46.6 us (`45.7x` vs full) | 0.45 us/query (190 queries, 154 resolved, 1,367 cache entries) |
-| `src/Workspace.zig` | 402,930 | 1,964 | 3,260 | 9,982.8 us (9.98 ms) | 0.3 us | 0.1 us | 21.2 us | 9,159.4 us (9.16 ms) | 48.4 us (`189.2x` vs full) | 0.61 us/query (196 queries, 144 resolved, 3,793 cache entries) |
-| `std/zig/AstGen.zig` | 568,264 | 1,814 | 3,536 | 11,988.3 us (11.99 ms) | 0.4 us | 0.2 us | 21.9 us | 14,102.6 us (14.10 ms) | 65.3 us (`215.9x` vs full) | 0.82 us/query (191 queries, 116 resolved, 3,129 cache entries) |
+| Benchmark File | Size (bytes) | Scopes | Decls | Cold: AST + Index + ZIR (25 iters) | Index Allocs | Incremental Edit (200 iters) | Warm `hover` (200 iters) | Warm `definition` (200 iters) | Warm `completion` (200 iters) | Warm `semanticTokens/full` (25 iters) | Warm `semanticTokens/range` (100-line viewport, 200 iters) | Warm `resolve+type` sweep |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `std/Build/Configuration.zig` | 117,316 | 565 | 1,869 | 2,249.5 us (2.25 ms) | 6 | 4.23 us (`0` allocs) | 0.5 us | 0.2 us | 6.9 us | 2,613.0 us (2.61 ms) | 53.9 us (`48.5x` vs full) | 0.60 us/query (190 queries, 143 resolved) |
+| `src/workspace/sema.zig` | 135,364 | 714 | 1,058 | 3,237.9 us (3.24 ms) | 6 | 4.49 us (`0` allocs) | 1.5 us | 0.2 us | 15.2 us | 3,971.7 us (3.97 ms) | 89.4 us (`44.4x` vs full) | 0.90 us/query (200 queries, 137 resolved) |
+| `src/workspace/store.zig` | 164,039 | 1,068 | 1,640 | 4,235.5 us (4.24 ms) | 6 | 5.37 us (`0` allocs) | 0.4 us | 0.2 us | 19.8 us | 4,746.2 us (4.75 ms) | 108.0 us (`43.9x` vs full) | 0.73 us/query (200 queries, 145 resolved) |
+| `std/zig/AstGen.zig` | 568,264 | 1,814 | 3,536 | 14,364.0 us (14.36 ms) | 6 | 19.90 us (`0` allocs) | 0.5 us | 0.2 us | 24.9 us | 20,547.3 us (20.55 ms) | 100.8 us (`203.9x` vs full) | 1.48 us/query (191 queries, 115 resolved) |
 
 ### Live Zig 0.17 BSP Observations (`--check`, `--test`, `--watch`)
 

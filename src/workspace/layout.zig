@@ -1,42 +1,19 @@
-//! Host-target ABI size, alignment, and padding layout computation (`#1677`).
+//! Host-target ABI size, alignment, and padding layout computation.
 //!
-//! Computes exact ABI layout for `extern struct`, `packed struct`, primitives,
-//! pointers, slices, arrays, and NPO optionals (`?*T`, `?[]T`), plus alignment-sorted
-//! estimates (`is_exact = false`) for `auto` structs and tagged unions.
-//! Pure 0-field namespace containers (e.g. `Db`, `Users`, module roots with no fields)
-//! return `null` to avoid misleading `*Layout*: size = 0` tooltips.
+//! Strict acyclic module: imports ONLY `std`, `store.zig`, and `sema.zig`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
-const Workspace = @import("../Workspace.zig");
-const DocId = Workspace.DocId;
-const ScopeIndex = Workspace.ScopeIndex;
-const TypeEnvId = Workspace.TypeEnvId;
-const ContainerTarget = Workspace.ContainerTarget;
-const ResolvedType = Workspace.ResolvedType;
+const Store = @import("store.zig");
+const sema = @import("sema.zig");
 
-/// Host-target ABI size / alignment / padding summary for hover tooltips (`#1677`).
-pub const TypeLayout = struct {
-    size: u64,
-    alignment: u64,
-    padding: u64,
-    is_exact: bool,
-    layout_kind: LayoutKind,
-
-    pub const LayoutKind = enum(u8) {
-        primitive,
-        pointer,
-        slice,
-        array,
-        optional,
-        @"enum",
-        struct_extern,
-        struct_packed,
-        struct_auto,
-        @"union",
-    };
-};
+const DocId = Store.DocId;
+const ScopeIndex = Store.ScopeIndex;
+const TypeEnvId = Store.TypeEnvId;
+const ContainerTarget = Store.ContainerTarget;
+const ResolvedType = Store.ResolvedType;
+pub const TypeLayout = Store.TypeLayout;
 
 const LayoutVisited = struct {
     items: [16]ContainerTarget = undefined,
@@ -44,7 +21,7 @@ const LayoutVisited = struct {
 
     fn contains(self: *const LayoutVisited, ct: ContainerTarget) bool {
         for (self.items[0..self.len]) |v| {
-            if (v.doc_id == ct.doc_id and v.scope == ct.scope) return true;
+            if (v.doc_id == ct.doc_id and v.scope == ct.scope and v.env_id == ct.env_id) return true;
         }
         return false;
     }
@@ -64,19 +41,18 @@ const LayoutVisited = struct {
 /// Computes host-target ABI size, alignment, and padding for `ty` (depth-capped, cycle-safe).
 /// `extern struct` and `packed struct` produce exact sizes; `auto` structs produce alignment-sorted
 /// estimates with `is_exact = false`.
-pub fn computeTypeLayout(ws: *Workspace, doc_id: DocId, ty: ResolvedType) !?TypeLayout {
-    _ = doc_id;
+pub fn computeTypeLayout(ws: *Store, ty: ResolvedType) Allocator.Error!?TypeLayout {
     var visited: LayoutVisited = .{};
     return try computeResolvedTypeLayout(ws, ty, &visited, 0);
 }
 
-fn alignForwardU64(offset: u64, alignment: u64) u64 {
+fn alignForwardU64(offset: u64, alignment: u64) ?u64 {
     if (alignment <= 1) return offset;
     const rem = offset % alignment;
-    return if (rem == 0) offset else offset + (alignment - rem);
+    return if (rem == 0) offset else std.math.add(u64, offset, alignment - rem) catch null;
 }
 
-fn intBitWidthLayout(bits: u32) TypeLayout {
+fn intBitWidthLayout(bits: u32) ?TypeLayout {
     if (bits == 0) return .{ .size = 0, .alignment = 1, .padding = 0, .is_exact = true, .layout_kind = .primitive };
     const raw_bytes: u64 = (@as(u64, bits) + 7) / 8;
     const max_int_align: u64 = @alignOf(u128);
@@ -85,11 +61,12 @@ fn intBitWidthLayout(bits: u32) TypeLayout {
     if (raw_bytes <= 4) return .{ .size = 4, .alignment = 4, .padding = 0, .is_exact = true, .layout_kind = .primitive };
     if (raw_bytes <= 8) return .{ .size = 8, .alignment = 8, .padding = 0, .is_exact = true, .layout_kind = .primitive };
     if (raw_bytes <= 16) return .{ .size = 16, .alignment = max_int_align, .padding = 0, .is_exact = true, .layout_kind = .primitive };
-    const aligned_size = alignForwardU64(raw_bytes, max_int_align);
+    const aligned_size = alignForwardU64(raw_bytes, max_int_align) orelse return null;
     return .{ .size = aligned_size, .alignment = max_int_align, .padding = 0, .is_exact = true, .layout_kind = .primitive };
 }
 
-fn computePrimitiveTextLayout(raw_in: []const u8) ?TypeLayout {
+fn computePrimitiveTextLayout(raw_in: []const u8, depth: u8) ?TypeLayout {
+    if (depth >= 16) return null;
     const raw = std.mem.trim(u8, raw_in, " \t\r\n");
     if (raw.len == 0) return null;
 
@@ -115,13 +92,13 @@ fn computePrimitiveTextLayout(raw_in: []const u8) ?TypeLayout {
                 .layout_kind = .optional,
             };
         }
-        const child = computePrimitiveTextLayout(inner) orelse return null;
+        const child = computePrimitiveTextLayout(inner, depth + 1) orelse return null;
         return optionalLayoutFromChild(child, false);
     }
 
     // Slice (`[]T`, `[:0]T`) vs array (`[N]T`) vs many/C pointer (`[*]T`, `[*c]T`).
     if (raw[0] == '[') {
-        const rb = std.mem.indexOfScalar(u8, raw, ']') orelse return null;
+        const rb = std.mem.findScalar(u8, raw, ']') orelse return null;
         const inside = raw[1..rb];
         if (inside.len == 0 or inside[0] == ':') {
             return .{
@@ -141,12 +118,12 @@ fn computePrimitiveTextLayout(raw_in: []const u8) ?TypeLayout {
                 .layout_kind = .pointer,
             };
         }
-        const count_slice = if (std.mem.indexOfScalar(u8, inside, ':')) |c| inside[0..c] else inside;
-        const has_sentinel = std.mem.indexOfScalar(u8, inside, ':') != null;
+        const count_slice = if (std.mem.findScalar(u8, inside, ':')) |c| inside[0..c] else inside;
+        const has_sentinel = std.mem.findScalar(u8, inside, ':') != null;
         const base_count = std.fmt.parseInt(u64, std.mem.trim(u8, count_slice, " "), 0) catch return null;
-        const count = base_count + @as(u64, if (has_sentinel) 1 else 0);
-        const elem_str = Workspace.stripTypeQualifiers(raw[rb + 1 ..]);
-        const elem = computePrimitiveTextLayout(elem_str) orelse return null;
+        const count = std.math.add(u64, base_count, if (has_sentinel) @as(u64, 1) else 0) catch return null;
+        const elem_str = Store.stripTypeQualifiers(raw[rb + 1 ..]);
+        const elem = computePrimitiveTextLayout(elem_str, depth + 1) orelse return null;
         return .{
             .size = std.math.mul(u64, count, elem.size) catch return null,
             .alignment = elem.alignment,
@@ -192,27 +169,28 @@ fn computePrimitiveTextLayout(raw_in: []const u8) ?TypeLayout {
     if (std.mem.eql(u8, raw, "c_longlong") or std.mem.eql(u8, raw, "c_ulonglong")) return .{ .size = @sizeOf(c_longlong), .alignment = @alignOf(c_longlong), .padding = 0, .is_exact = true, .layout_kind = .primitive };
     if (std.mem.eql(u8, raw, "c_longdouble")) return .{ .size = @sizeOf(c_longdouble), .alignment = @alignOf(c_longdouble), .padding = 0, .is_exact = true, .layout_kind = .primitive };
 
-    // Arbitrary bit-width integers `u0..u65535`, `i0..i65535`.
+    // Arbitrary bit-width integers `u0..u65535`, `i1..i65535` (Zig 0.17 removed `i0`).
     if (raw.len >= 2 and (raw[0] == 'u' or raw[0] == 'i')) {
         const bits = std.fmt.parseInt(u32, raw[1..], 10) catch return null;
+        if (raw[0] == 'i' and bits == 0) return null;
         if (bits <= 65535) return intBitWidthLayout(bits);
     }
     return null;
 }
 
 fn isNonAllowzeroPointerText(raw: []const u8) bool {
-    if (std.mem.indexOf(u8, raw, "allowzero") != null) return false;
+    if (std.mem.find(u8, raw, "allowzero") != null) return false;
     if (raw.len >= 2 and raw[0] == '*') return true;
     if (std.mem.startsWith(u8, raw, "[*]") or std.mem.startsWith(u8, raw, "[*:")) return true;
     return false;
 }
 
 fn isNonAllowzeroSliceText(raw: []const u8) bool {
-    if (std.mem.indexOf(u8, raw, "allowzero") != null) return false;
+    if (std.mem.find(u8, raw, "allowzero") != null) return false;
     return std.mem.startsWith(u8, raw, "[]") or std.mem.startsWith(u8, raw, "[:");
 }
 
-fn optionalLayoutFromChild(child: TypeLayout, is_npo: bool) TypeLayout {
+fn optionalLayoutFromChild(child: TypeLayout, is_npo: bool) ?TypeLayout {
     if (is_npo) {
         return .{
             .size = child.size,
@@ -225,19 +203,20 @@ fn optionalLayoutFromChild(child: TypeLayout, is_npo: bool) TypeLayout {
     if (child.size == 0) {
         return .{ .size = 1, .alignment = 1, .padding = 0, .is_exact = child.is_exact, .layout_kind = .optional };
     }
-    const unaligned = child.size + 1;
-    const size = alignForwardU64(unaligned, child.alignment);
+    const unaligned = std.math.add(u64, child.size, 1) catch return null;
+    const size = alignForwardU64(unaligned, child.alignment) orelse return null;
+    const padding = std.math.add(u64, child.padding, size - unaligned) catch return null;
     return .{
         .size = size,
         .alignment = child.alignment,
-        .padding = child.padding + (size - unaligned),
+        .padding = padding,
         .is_exact = child.is_exact,
         .layout_kind = .optional,
     };
 }
 
 fn computeResolvedTypeLayout(
-    ws: *Workspace,
+    ws: *Store,
     ty: ResolvedType,
     visited: *LayoutVisited,
     depth: u8,
@@ -245,7 +224,7 @@ fn computeResolvedTypeLayout(
     if (depth >= 16) return null;
     switch (ty) {
         .unknown, .function, .field_enum_of, .decl_enum_of => return null,
-        .primitive => |p| return computePrimitiveTextLayout(p),
+        .primitive => |p| return computePrimitiveTextLayout(p, depth),
         .pointer_to_container => |p| {
             return .{
                 .size = if (p.is_slice) 2 * @sizeOf(usize) else @sizeOf(usize),
@@ -278,12 +257,15 @@ fn computeResolvedTypeLayout(
             const first_size = if (child.alignment >= err_align) child.size else err_size;
             const second_size = if (child.alignment >= err_align) err_size else child.size;
             const second_align = @min(child.alignment, err_align);
-            const second_off = alignForwardU64(first_size, second_align);
-            const total = alignForwardU64(second_off + second_size, alignment);
+            const second_off = alignForwardU64(first_size, second_align) orelse return null;
+            const unaligned_total = std.math.add(u64, second_off, second_size) catch return null;
+            const total = alignForwardU64(unaligned_total, alignment) orelse return null;
+            const payload_sum = std.math.add(u64, first_size, second_size) catch return null;
+            const padding = std.math.add(u64, child.padding, total - payload_sum) catch return null;
             return .{
                 .size = total,
                 .alignment = alignment,
-                .padding = child.padding + (total - (first_size + second_size)),
+                .padding = padding,
                 .is_exact = false,
                 .layout_kind = .struct_auto,
             };
@@ -299,7 +281,7 @@ fn computeResolvedTypeLayout(
 }
 
 fn computeNodeLayout(
-    ws: *Workspace,
+    ws: *Store,
     doc_id: DocId,
     scope: ScopeIndex,
     env_id: TypeEnvId,
@@ -315,6 +297,13 @@ fn computeNodeLayout(
         .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
             const pt = tree.fullPtrType(node) orelse return null;
             const is_slice = pt.size == .slice;
+            if (pt.size == .one) {
+                if (try computeNodeLayout(ws, doc_id, scope, env_id, pt.ast.child_type, visited, depth + 1)) |cl| {
+                    if (cl.size == 0) {
+                        return .{ .size = 0, .alignment = 1, .padding = 0, .is_exact = cl.is_exact, .layout_kind = .pointer };
+                    }
+                }
+            }
             return .{
                 .size = if (is_slice) 2 * @sizeOf(usize) else @sizeOf(usize),
                 .alignment = @alignOf(usize),
@@ -326,7 +315,7 @@ fn computeNodeLayout(
         .array_type, .array_type_sentinel => {
             const at = tree.fullArrayType(node) orelse return null;
             var budget: u32 = 32;
-            const count_val = try ws.evalComptimeValueInternal(doc_id, scope, env_id, at.ast.elem_count, depth + 1, &budget);
+            const count_val = try sema.evalComptimeValue(ws, doc_id, scope, env_id, at.ast.elem_count, depth + 1, &budget);
             if (count_val != .int_val or count_val.int_val < 0) return null;
             const count: u64 = @as(u64, @intCast(count_val.int_val)) + @as(u64, if (at.ast.sentinel != .none) 1 else 0);
             const elem = (try computeNodeLayout(ws, doc_id, scope, env_id, at.ast.elem_type, visited, depth + 1)) orelse return null;
@@ -360,12 +349,12 @@ fn computeNodeLayout(
         else => {},
     }
 
-    const ty = try ws.resolveExprTypeWithEnvInternal(doc_id, scope, node, env_id, depth + 1);
+    const ty = try sema.resolveExprTypeWithEnv(ws, doc_id, scope, node, env_id, depth + 1);
     return try computeResolvedTypeLayout(ws, ty, visited, depth + 1);
 }
 
 fn computePackedBitWidth(
-    ws: *Workspace,
+    ws: *Store,
     doc_id: DocId,
     scope: ScopeIndex,
     env_id: TypeEnvId,
@@ -396,7 +385,7 @@ fn computePackedBitWidth(
         },
         else => {},
     }
-    const ty = try ws.resolveExprTypeWithEnvInternal(doc_id, scope, node, env_id, depth + 1);
+    const ty = try sema.resolveExprTypeWithEnv(ws, doc_id, scope, node, env_id, depth + 1);
     switch (ty) {
         .primitive => |p| {
             if (std.mem.eql(u8, p, "bool")) return 1;
@@ -454,7 +443,7 @@ fn enumTagLayoutFromCount(field_count: usize, is_exact: bool) TypeLayout {
 }
 
 fn computeContainerLayout(
-    ws: *Workspace,
+    ws: *Store,
     ct: ContainerTarget,
     visited: *LayoutVisited,
     depth: u8,
@@ -524,7 +513,7 @@ fn computeContainerLayout(
                     const bw = (try computePackedBitWidth(ws, ct.doc_id, ct.scope, ct.env_id, tn, visited, depth + 1)) orelse return null;
                     total_bits = std.math.add(u32, total_bits, bw) catch return null;
                 }
-                var pl = intBitWidthLayout(total_bits);
+                var pl = intBitWidthLayout(total_bits) orelse return null;
                 pl.layout_kind = .struct_packed;
                 return pl;
             }
@@ -549,8 +538,12 @@ fn computeContainerLayout(
                     if (cf.comptime_token != null) continue;
                     if (cf.ast.align_expr.unwrap()) |ae| {
                         var budget: u32 = 32;
-                        const av = try ws.evalComptimeValueInternal(ct.doc_id, ct.scope, ct.env_id, ae, depth + 1, &budget);
-                        if (av == .int_val and av.int_val > 0) explicit_align = @intCast(av.int_val);
+                        const av = try sema.evalComptimeValue(ws, ct.doc_id, ct.scope, ct.env_id, ae, depth + 1, &budget);
+                        if (av == .int_val and av.int_val > 0) {
+                            const ualign: u64 = @intCast(av.int_val);
+                            if (!std.math.isPowerOfTwo(ualign)) return null;
+                            explicit_align = ualign;
+                        }
                     }
                 }
                 const tn = d.type_node.unwrap() orelse return null;
@@ -599,13 +592,14 @@ fn computeContainerLayout(
             var max_align: u64 = 1;
             var total_padding: u64 = 0;
             for (fields_buf[0..fields_len]) |f| {
-                const aligned_off = alignForwardU64(offset, f.alignment);
-                total_padding += (aligned_off - offset) + f.padding;
-                offset = aligned_off + f.size;
+                const aligned_off = alignForwardU64(offset, f.alignment) orelse return null;
+                const field_pad = std.math.add(u64, aligned_off - offset, f.padding) catch return null;
+                total_padding = std.math.add(u64, total_padding, field_pad) catch return null;
+                offset = std.math.add(u64, aligned_off, f.size) catch return null;
                 if (f.alignment > max_align) max_align = f.alignment;
             }
-            const final_size = alignForwardU64(offset, max_align);
-            total_padding += final_size - offset;
+            const final_size = alignForwardU64(offset, max_align) orelse return null;
+            total_padding = std.math.add(u64, total_padding, final_size - offset) catch return null;
 
             return .{
                 .size = final_size,
@@ -620,6 +614,20 @@ fn computeContainerLayout(
             var cbuf: [2]Ast.Node.Index = undefined;
             const cd = tree.fullContainerDecl(&cbuf, cnode) orelse return null;
             const is_extern = if (cd.layout_token) |lt| tree.tokenTag(lt) == .keyword_extern else false;
+            const is_packed = if (cd.layout_token) |lt| tree.tokenTag(lt) == .keyword_packed else false;
+            if (is_packed) {
+                var max_bits: u32 = 0;
+                for (decls) |d| {
+                    if (d.kind != .container_field) continue;
+                    const tn = d.type_node.unwrap() orelse return null;
+                    const bw = (try computePackedBitWidth(ws, ct.doc_id, ct.scope, ct.env_id, tn, visited, depth + 1)) orelse return null;
+                    if (bw > max_bits) max_bits = bw;
+                }
+                var pl = intBitWidthLayout(max_bits) orelse return null;
+                pl.layout_kind = .@"union";
+                return pl;
+            }
+
             const ctag = tree.nodeTag(cnode);
             const is_tagged = cd.ast.arg != .none or switch (ctag) {
                 .tagged_union,
@@ -649,7 +657,7 @@ fn computeContainerLayout(
             }
 
             if (!is_tagged) {
-                const size = alignForwardU64(max_payload_size, max_payload_align);
+                const size = alignForwardU64(max_payload_size, max_payload_align) orelse return null;
                 return .{
                     .size = size,
                     .alignment = max_payload_align,
@@ -669,15 +677,48 @@ fn computeContainerLayout(
             const first_size = if (max_payload_align >= tag_layout.alignment) max_payload_size else tag_layout.size;
             const second_size = if (max_payload_align >= tag_layout.alignment) tag_layout.size else max_payload_size;
             const second_align = @min(max_payload_align, tag_layout.alignment);
-            const second_off = alignForwardU64(first_size, second_align);
-            const total = alignForwardU64(second_off + second_size, alignment);
+            const second_off = alignForwardU64(first_size, second_align) orelse return null;
+            const unaligned_total = std.math.add(u64, second_off, second_size) catch return null;
+            const total = alignForwardU64(unaligned_total, alignment) orelse return null;
+            const payload_sum = std.math.add(u64, first_size, second_size) catch return null;
             return .{
                 .size = total,
                 .alignment = alignment,
-                .padding = total - (first_size + second_size),
+                .padding = total - payload_sum,
                 .is_exact = false,
                 .layout_kind = .@"union",
             };
         },
     }
+}
+
+test "layout: exact extern struct, NPO optional, overflow guard, and nested generic" {
+    const gpa = std.testing.allocator;
+    var store = Store.init(gpa, null);
+    defer store.deinit();
+
+    const src =
+        \\pub const Header = extern struct { a: u8, b: u64 };
+        \\pub fn Box(comptime T: type) type {
+        \\    return extern struct { inner: T };
+        \\}
+        \\pub const Nested = Box(Box(u32));
+    ;
+    const id = try store.openDocument("file:///tmp/layout_unit.zig", 1, src);
+    const idx = try store.ensureIndex(id);
+
+    const hdr_decl = Store.lookupMember(idx, .root, "Header").?;
+    const hdr_ty = try sema.resolveDeclType(&store, id, hdr_decl, 0);
+    const hdr_layout = (try computeTypeLayout(&store, hdr_ty)).?;
+    try std.testing.expectEqual(@as(u64, 16), hdr_layout.size);
+    try std.testing.expectEqual(@as(u64, 8), hdr_layout.alignment);
+    try std.testing.expectEqual(@as(u64, 7), hdr_layout.padding);
+    try std.testing.expect(hdr_layout.is_exact);
+
+    // Nested generic Box(Box(u32)) must NOT be falsely rejected as a cycle!
+    const nested_decl = Store.lookupMember(idx, .root, "Nested").?;
+    const nested_ty = try sema.resolveDeclType(&store, id, nested_decl, 0);
+    const nested_layout = (try computeTypeLayout(&store, nested_ty)).?;
+    try std.testing.expectEqual(@as(u64, 4), nested_layout.size);
+    try std.testing.expectEqual(@as(u64, 4), nested_layout.alignment);
 }

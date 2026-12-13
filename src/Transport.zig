@@ -13,14 +13,22 @@ const Transport = @This();
 
 /// Hard cap to prevent OOM from corrupted or hostile Content-Length headers (64 MiB).
 pub const max_message_bytes: usize = 64 * 1024 * 1024;
+/// Maximum HTTP header lines (including stray blank lines) tolerated per frame.
+const max_header_lines: usize = 64;
+/// High-water mark above which reusable read/write buffers shrink back to avoid permanent pinning.
+const scratch_shrink_threshold: usize = 1024 * 1024;
 
+gpa: Allocator,
 in: *Reader,
 out: *Writer,
 /// Reusable serialization buffer to eliminate per-response heap churn.
 scratch: std.Io.Writer.Allocating,
+/// Reusable read payload buffer to eliminate per-request heap churn in synchronous loops.
+read_buf: std.ArrayList(u8) = .empty,
 
 pub fn init(gpa: Allocator, in: *Reader, out: *Writer) Transport {
     return .{
+        .gpa = gpa,
         .in = in,
         .out = out,
         .scratch = .init(gpa),
@@ -29,6 +37,7 @@ pub fn init(gpa: Allocator, in: *Reader, out: *Writer) Transport {
 
 pub fn deinit(self: *Transport) void {
     self.scratch.deinit();
+    self.read_buf.deinit(self.gpa);
 }
 
 pub const ReadError = error{
@@ -41,14 +50,16 @@ pub const ReadError = error{
     OutOfMemory,
 };
 
-/// Reads the next framed LSP JSON payload into `gpa`-owned memory.
-/// Returns `null` on clean EOF before any header bytes are read.
-pub fn readRawMessage(self: *Transport, gpa: Allocator) ReadError!?[]u8 {
+fn readContentLength(in: *Reader) ReadError!?usize {
     var content_length: ?usize = null;
     var saw_any_header = false;
+    var lines_read: usize = 0;
 
     while (true) {
-        const line = self.in.takeDelimiterInclusive('\n') catch |err| switch (err) {
+        lines_read += 1;
+        if (lines_read > max_header_lines) return error.InvalidHeader;
+
+        const line = in.takeDelimiterInclusive('\n') catch |err| switch (err) {
             error.EndOfStream => {
                 if (!saw_any_header) return null;
                 return error.EndOfStream;
@@ -64,7 +75,7 @@ pub fn readRawMessage(self: *Transport, gpa: Allocator) ReadError!?[]u8 {
         }
         saw_any_header = true;
 
-        const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse return error.InvalidHeader;
+        const colon = std.mem.findScalar(u8, trimmed, ':') orelse return error.InvalidHeader;
         const name = std.mem.trim(u8, trimmed[0..colon], " \t");
         const value = std.mem.trim(u8, trimmed[colon + 1 ..], " \t");
 
@@ -75,15 +86,43 @@ pub fn readRawMessage(self: *Transport, gpa: Allocator) ReadError!?[]u8 {
         }
     }
 
-    const len = content_length orelse return error.MissingContentLength;
+    return content_length orelse return error.MissingContentLength;
+}
+
+/// Reads the next framed LSP JSON payload into `self.read_buf` (zero per-message heap churn).
+/// Returned slice is valid until the next `readRawMessage()` or `deinit()`.
+/// Returns `null` on clean EOF before any header bytes are read.
+pub fn readRawMessage(self: *Transport) ReadError!?[]const u8 {
+    const len = (try readContentLength(self.in)) orelse return null;
+    if (self.read_buf.capacity > scratch_shrink_threshold and len <= scratch_shrink_threshold / 4) {
+        self.read_buf.clearAndFree(self.gpa);
+    }
+    try self.read_buf.resize(self.gpa, len);
+    self.in.readSliceAll(self.read_buf.items) catch |err| switch (err) {
+        error.EndOfStream => return error.EndOfStream,
+        error.ReadFailed => return error.ReadFailed,
+    };
+    return self.read_buf.items;
+}
+
+/// Reads the next framed LSP JSON payload into caller-owned `gpa` memory (for cross-thread handoff).
+pub fn readMessageAlloc(in: *Reader, gpa: Allocator) ReadError!?[]u8 {
+    const len = (try readContentLength(in)) orelse return null;
     const payload = try gpa.alloc(u8, len);
     errdefer gpa.free(payload);
-
-    self.in.readSliceAll(payload) catch |err| switch (err) {
+    in.readSliceAll(payload) catch |err| switch (err) {
         error.EndOfStream => return error.EndOfStream,
         error.ReadFailed => return error.ReadFailed,
     };
     return payload;
+}
+
+fn finishScratchWrite(self: *Transport) Writer.Error!void {
+    try self.writeRawMessage(self.scratch.written());
+    if (self.scratch.writer.buffer.len > scratch_shrink_threshold) {
+        self.scratch.deinit();
+        self.scratch = .init(self.gpa);
+    }
 }
 
 /// Writes a pre-serialized JSON payload with LSP `Content-Length` framing.
@@ -108,7 +147,7 @@ pub fn writeResponse(self: *Transport, id: RequestId, result: anytype) !void {
     try jw.objectField("result");
     try jw.write(result);
     try jw.endObject();
-    try self.writeRawMessage(self.scratch.written());
+    try self.finishScratchWrite();
 }
 
 /// Serializes and sends a JSON-RPC 2.0 error response.
@@ -135,7 +174,7 @@ pub fn writeError(self: *Transport, id: ?RequestId, code: ErrorCode, message: []
     try jw.write(message);
     try jw.endObject();
     try jw.endObject();
-    try self.writeRawMessage(self.scratch.written());
+    try self.finishScratchWrite();
 }
 
 /// Serializes and sends a JSON-RPC 2.0 server notification.
@@ -153,7 +192,27 @@ pub fn writeNotification(self: *Transport, method: []const u8, params: anytype) 
     try jw.objectField("params");
     try jw.write(params);
     try jw.endObject();
-    try self.writeRawMessage(self.scratch.written());
+    try self.finishScratchWrite();
+}
+
+/// Serializes and sends a JSON-RPC 2.0 server-to-client request (e.g. `workspace/diagnostic/refresh`).
+pub fn writeRequest(self: *Transport, id: RequestId, method: []const u8, params: anytype) !void {
+    self.scratch.clearRetainingCapacity();
+    var jw: std.json.Stringify = .{
+        .writer = &self.scratch.writer,
+        .options = .{ .emit_null_optional_fields = false },
+    };
+    try jw.beginObject();
+    try jw.objectField("jsonrpc");
+    try jw.write("2.0");
+    try jw.objectField("id");
+    try writeRequestId(&jw, id);
+    try jw.objectField("method");
+    try jw.write(method);
+    try jw.objectField("params");
+    try jw.write(params);
+    try jw.endObject();
+    try self.finishScratchWrite();
 }
 
 fn writeRequestId(jw: *std.json.Stringify, id: RequestId) !void {
@@ -319,6 +378,7 @@ pub const CompletionItemKind = enum(u8) {
 pub const CompletionResolveData = struct {
     docId: u32,
     declIndex: u32,
+    docRevision: u64 = 0,
 };
 
 pub const CompletionItem = struct {
@@ -636,13 +696,31 @@ pub const SemanticTokenModifier = enum(u5) {
     }
 };
 
+comptime {
+    if (semantic_token_types.len != @typeInfo(SemanticTokenType).@"enum".field_names.len) {
+        @compileError("semantic_token_types legend length must match SemanticTokenType enum");
+    }
+    if (semantic_token_modifiers.len != @typeInfo(SemanticTokenModifier).@"enum".field_names.len) {
+        @compileError("semantic_token_modifiers legend length must match SemanticTokenModifier enum");
+    }
+}
+
+pub const UriError = error{
+    UnsupportedUriScheme,
+    OutOfMemory,
+};
+
 /// Converts a `file://` URI into an OS file path (percent-decoded).
+/// Rejects non-`file://` schemes (e.g. `untitled:`, `git:`) explicitly with `error.UnsupportedUriScheme`.
 /// Caller owns the returned slice.
-pub fn uriToPath(gpa: Allocator, uri: []const u8) ![]u8 {
-    const raw = if (std.mem.startsWith(u8, uri, "file://"))
-        uri["file://".len..]
-    else
-        uri;
+pub fn uriToPath(gpa: Allocator, uri: []const u8) UriError![]u8 {
+    if (!std.mem.startsWith(u8, uri, "file://")) {
+        return error.UnsupportedUriScheme;
+    }
+    var raw = uri["file://".len..];
+    if (std.mem.startsWith(u8, raw, "localhost/")) {
+        raw = raw["localhost".len..];
+    }
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -698,12 +776,11 @@ test "Transport round-trip framing and JSON-RPC responses" {
     var transport = Transport.init(gpa, &in_reader, &out_buf.writer);
     defer transport.deinit();
 
-    const msg = (try transport.readRawMessage(gpa)).?;
-    defer gpa.free(msg);
+    const msg = (try transport.readRawMessage()).?;
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1}\r\n!", msg);
 
     // Clean EOF returns null
-    try std.testing.expectEqual(@as(?[]u8, null), try transport.readRawMessage(gpa));
+    try std.testing.expectEqual(@as(?[]const u8, null), try transport.readRawMessage());
 
     // Write a structured response and verify it parses cleanly back through Transport
     try transport.writeResponse(.{ .integer = 42 }, Hover{
@@ -716,17 +793,23 @@ test "Transport round-trip framing and JSON-RPC responses" {
     var verify_t = Transport.init(gpa, &resp_reader, &dummy_out.writer);
     defer verify_t.deinit();
 
-    const resp_json = (try verify_t.readRawMessage(gpa)).?;
-    defer gpa.free(resp_json);
-    try std.testing.expect(std.mem.indexOf(u8, resp_json, "\"id\":42") != null);
-    try std.testing.expect(std.mem.indexOf(u8, resp_json, "**ok**") != null);
+    const resp_json = (try verify_t.readRawMessage()).?;
+    try std.testing.expect(std.mem.find(u8, resp_json, "\"id\":42") != null);
+    try std.testing.expect(std.mem.find(u8, resp_json, "**ok**") != null);
 }
 
-test "URI path conversion preserves percent encoding" {
+test "URI path conversion preserves percent encoding and rejects non-file schemes" {
     const gpa = std.testing.allocator;
     const path = try uriToPath(gpa, "file:///Users/gdc/my%20project/src/main.zig");
     defer gpa.free(path);
     try std.testing.expectEqualStrings("/Users/gdc/my project/src/main.zig", path);
+
+    const localhost_path = try uriToPath(gpa, "file://localhost/Users/gdc/a.zig");
+    defer gpa.free(localhost_path);
+    try std.testing.expectEqualStrings("/Users/gdc/a.zig", localhost_path);
+
+    try std.testing.expectError(error.UnsupportedUriScheme, uriToPath(gpa, "untitled:Untitled-1"));
+    try std.testing.expectError(error.UnsupportedUriScheme, uriToPath(gpa, "git:/src/main.zig"));
 
     const uri = try pathToUri(gpa, path);
     defer gpa.free(uri);
@@ -760,8 +843,8 @@ test "Transport serializes WorkspaceEdit, CodeAction, InlayHint, DocumentHighlig
         .edit = .{ .files = &files },
     }};
     try transport.writeResponse(.{ .string = "req-1" }, &actions);
-    try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "\"changes\":{\"file:///tmp/a.zig\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "\"isPreferred\":true") != null);
+    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"changes\":{\"file:///tmp/a.zig\"") != null);
+    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"isPreferred\":true") != null);
 
     const rid = try (RequestId{ .string = "abc" }).dupe(gpa);
     defer rid.deinit(gpa);
@@ -778,5 +861,22 @@ test "Transport serializes WorkspaceEdit, CodeAction, InlayHint, DocumentHighlig
         .parent = &outer_sr,
     };
     try transport.writeResponse(.{ .integer = 7 }, &[_]SelectionRange{inner_sr});
-    try std.testing.expect(std.mem.indexOf(u8, out_buf.written(), "\"parent\":{\"range\":") != null);
+    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"parent\":{\"range\":") != null);
+}
+
+test "R1: fuzz Transport.readRawMessage framing resilience" {
+    const Context = struct {
+        fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
+            var buf: [256]u8 = undefined;
+            const input = buf[0..smith.slice(&buf)];
+            const gpa = std.testing.allocator;
+            var in_reader: Reader = .fixed(input);
+            var out_buf: std.Io.Writer.Allocating = .init(gpa);
+            defer out_buf.deinit();
+            var t = Transport.init(gpa, &in_reader, &out_buf.writer);
+            defer t.deinit();
+            if (t.readRawMessage()) |_| {} else |_| {}
+        }
+    };
+    try std.testing.fuzz(Context{}, Context.testOne, .{});
 }

@@ -53,7 +53,7 @@ zls --version
 
 `zls` connects directly to `zig build --listen=-` using Zig 0.17's native Build System Protocol (BSP). When a project's `build.zig` defines a top-level `check` step (or you set `build_on_save_step` in settings), `zls` selects it automatically. If no `check` step exists, `zls` automatically falls back to running reachable `.compile` steps directly — skipping heavy `install` artifact copies and `zig-out/` writes — and deduplicates identical diagnostics across compile steps.
 
-In monorepos containing multiple nested `build.zig` files, `zls` resolves the nearest enclosing `build.zig` per file (`BuildHost.findNearestBuildRoot`) and manages an isolated 4-slot LRU pool of persistent BSP sessions automatically.
+In monorepos containing multiple nested `build.zig` files, `zls` resolves the nearest enclosing `build.zig` per file (`BuildHost.findNearestBuildRoot`), persists each subproject's module graph independently of process eviction, and runs persistent BSP builds on a dedicated background worker thread (with rapid-save coalescing and immutable snapshot swaps) so interactive `hover`/`completion`/`didChange` requests never stall behind `zig build`.
 
 Add a lightweight `check` step to your project's `build.zig` that runs semantic analysis without emitting artifacts:
 
@@ -156,12 +156,12 @@ Install the official Zig Language extension (`ziglang.vscode-zig`) and point it 
 
 | Command | Behavior |
 | --- | --- |
-| `zls` | Start the LSP server over stdio (`Content-Length` framed JSON-RPC 2.0); exits `0` after clean `shutdown`/`exit`, `1` otherwise |
+| `zls [--config-path <file>]` | Start the LSP server over stdio (`Content-Length` framed JSON-RPC 2.0, background BSP worker enabled); loads ZLS JSON config when `--config-path` is given and accepts `--log-level`, `--log-file`, and `--enable-debug-log` for editor client compatibility; exits `0` after clean `shutdown`/`exit`, `1` otherwise (unknown CLI flags exit `2` with an error on stderr) |
 | `zls --version` (or `zls version`) | Print `zls` version (`0.1.0-zig0.17`) and discovered Zig executable / `std` directory |
 | `zls --check [dir]` | Connect to `zig build --listen=-` in `[dir]` (default `.`), print BSP watch support, steps, discovered `@import` module graph, scoped import edges, cold-start `in_memory` `Step.Options` count, `-D` `available_options` summary, generated file count, check status/duration, and compiler diagnostic spans + notes (exits `0` on ok, `1` on failure) |
-| `zls --test [dir]` | Run project tests natively via Zig 0.17 BSP (`BuildHost.inspectAndTest`), printing per-step status, duration, and compiler/test diagnostics (exits `0` on pass, `1` on fail) |
-| `zls --watch [dir]` | Stream live incremental Zig 0.17 BSP rebuilds (`watch: true` via `PersistentSession.startWatchCheck()`), printing build status, duration, and diagnostics on every file change |
-| `zls --bench <file.zig>` | Run cold (`AST + DOD Index + ZIR`) and warm cached query benchmarks (`hover`, `definition`, `completion`, `semanticTokens/full`, `semanticTokens/range` 100-line viewport + speedup ratio, and `resolve+type sweep`) on `<file.zig>` |
+| `zls --test [dir]` | Run project tests natively via Zig 0.17 BSP (`BuildHost.runOnce(..., .@"test")`), printing per-step status, duration, and compiler/test diagnostics (exits `0` on pass, `1` on fail) |
+| `zls --watch [dir]` | Stream live incremental Zig 0.17 BSP rebuilds (`watch: true` via `PersistentSession.startWatch(.check)`), printing build status, duration, and diagnostics on every file change |
+| `zls --bench <file.zig>` | Run cold (`AST + DOD Index + ZIR` + index allocation count), incremental single-line edit (`applyChanges` latency + allocation count), and warm cached query benchmarks (`hover`, `definition`, `completion`, `semanticTokens/full`, `semanticTokens/range` 100-line viewport + speedup ratio, and `resolve+type sweep`) on `<file.zig>` |
 | `zls --help` (or `zls -h`) | Print CLI usage summary |
 
 ## 6. Troubleshooting

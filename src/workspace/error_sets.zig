@@ -1,54 +1,35 @@
-//! Error-set resolution for `return error.<Name>`, `switch (err)`, and `error.<Name>` go-to-definition.
+//! Error-set resolution (`return error.<Name>`, `switch (err)`, `error.<Name>` definition)
+//! and `SwitchContext` introspection.
+//!
+//! Strict acyclic module: imports ONLY `std`, `store.zig`, and `sema.zig`.
+//! Single-pass unified collector populates both error names and declaring `SymbolRef`s.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
-const Workspace = @import("../Workspace.zig");
-const DocId = Workspace.DocId;
-const ScopeIndex = Workspace.ScopeIndex;
-const DeclIndex = Workspace.DeclIndex;
-const TypeEnvId = Workspace.TypeEnvId;
-const SymbolRef = Workspace.SymbolRef;
-const ContainerTarget = Workspace.ContainerTarget;
-const DocumentIndex = Workspace.DocumentIndex;
+const Store = @import("store.zig");
+const sema = @import("sema.zig");
 
-pub const ErrorSetResult = struct {
-    /// Fixed-size inline list of distinct error names in the resolved set (zero heap allocations).
-    names_buf: [128][]const u8 = undefined,
-    names_len: u8 = 0,
-    /// Primary error-set container target when backed by an indexed `error{ ... }` scope.
-    container: ?ContainerTarget = null,
-
-    pub fn names(self: *const ErrorSetResult) []const []const u8 {
-        return self.names_buf[0..self.names_len];
-    }
-
-    pub fn contains(self: *const ErrorSetResult, name: []const u8) bool {
-        for (self.names_buf[0..self.names_len]) |n| {
-            if (std.mem.eql(u8, n, name)) return true;
-        }
-        return false;
-    }
-
-    pub fn addName(self: *ErrorSetResult, name: []const u8) void {
-        if (self.contains(name)) return;
-        if (self.names_len < self.names_buf.len) {
-            self.names_buf[self.names_len] = name;
-            self.names_len += 1;
-        }
-    }
-};
+const DocId = Store.DocId;
+const ScopeIndex = Store.ScopeIndex;
+const DeclIndex = Store.DeclIndex;
+const TypeEnvId = Store.TypeEnvId;
+const SymbolRef = Store.SymbolRef;
+const ContainerTarget = Store.ContainerTarget;
+const DocumentIndex = Store.DocumentIndex;
+const SwitchContext = Store.SwitchContext;
+pub const ErrorSetResult = Store.ErrorSetResult;
 
 /// Resolves the error set of the enclosing function's return type at `byte_offset`
 /// (supports explicit `MyErr!T`, merged `A || B`, `error{ ... }!T`, and inferred `!T` body scan).
-pub fn resolveErrorSetForReturn(ws: *Workspace, doc_id: DocId, byte_offset: u32) !?ErrorSetResult {
+pub fn resolveErrorSetForReturn(ws: *Store, doc_id: DocId, byte_offset: u32) Allocator.Error!?ErrorSetResult {
     const index = try ws.ensureIndex(doc_id);
-    const scope = Workspace.findScopeAt(index, byte_offset);
+    const scope = Store.findScopeAt(index, byte_offset);
     var cur: ?ScopeIndex = scope;
     while (cur) |sidx| {
         const sc = index.scopes[@backingInt(sidx)];
         if (sc.kind == .function) {
-            if (Workspace.findDeclOwningScopeInternal(index, sidx)) |fn_decl_idx| {
+            if (Store.findDeclOwningScope(index, sidx)) |fn_decl_idx| {
                 var out: ErrorSetResult = .{};
                 try collectErrorSetFromFn(ws, doc_id, fn_decl_idx, .none, &out, 0);
                 if (out.names_len > 0 or out.container != null) return out;
@@ -60,16 +41,25 @@ pub fn resolveErrorSetForReturn(ws: *Workspace, doc_id: DocId, byte_offset: u32)
     return null;
 }
 
-pub fn collectErrorSetFromScope(index: *const DocumentIndex, scope: ScopeIndex, out: *ErrorSetResult) void {
+pub fn collectErrorSetFromScope(
+    doc_id: DocId,
+    env_id: TypeEnvId,
+    index: *const DocumentIndex,
+    scope: ScopeIndex,
+    out: *ErrorSetResult,
+) void {
     const sc = index.scopes[@backingInt(scope)];
     if (sc.kind != .error_set) return;
-    for (index.decls[sc.decls_start..][0..sc.decls_len]) |d| {
-        if (d.kind == .enum_field) out.addName(d.name);
+    for (index.decls[sc.decls_start..][0..sc.decls_len], 0..) |d, off| {
+        if (d.kind == .enum_field) {
+            const didx: DeclIndex = @fromBackingInt(sc.decls_start + @as(u32, @intCast(off)));
+            out.addEntry(d.name, .{ .doc_id = doc_id, .decl_index = didx, .env_id = env_id });
+        }
     }
 }
 
 fn collectErrorSetFromNode(
-    ws: *Workspace,
+    ws: *Store,
     doc_id: DocId,
     scope: ScopeIndex,
     env_id: TypeEnvId,
@@ -77,21 +67,21 @@ fn collectErrorSetFromNode(
     out: *ErrorSetResult,
     depth: u8,
 ) Allocator.Error!void {
-    if (depth >= Workspace.max_resolve_depth) return;
+    if (depth >= Store.max_resolve_depth) return;
     const tree = try ws.ensureAst(doc_id);
     const index = try ws.ensureIndex(doc_id);
     switch (tree.nodeTag(node)) {
         .error_set_decl => {
-            if (Workspace.findScopeByNodeInternal(tree, index, node)) |sidx| {
+            if (Store.findScopeByNode(tree, index, node)) |sidx| {
                 if (out.container == null) {
                     out.container = .{ .doc_id = doc_id, .scope = sidx, .env_id = env_id };
                 }
-                collectErrorSetFromScope(index, sidx, out);
+                collectErrorSetFromScope(doc_id, env_id, index, sidx, out);
                 return;
             }
             const pair = tree.nodeData(node).token_and_token;
             var t: Ast.TokenIndex = pair[0] + 1;
-            while (t < pair[1]) : (t += 1) {
+            while (t < pair[1] and t < tree.tokens.len) : (t += 1) {
                 if (tree.tokenTag(t) == .identifier) out.addName(tree.tokenSlice(t));
             }
         },
@@ -109,16 +99,16 @@ fn collectErrorSetFromNode(
         },
         .identifier => {
             const name = tree.tokenSlice(tree.nodeMainToken(node));
-            if (Workspace.lookupInScopeChain(index, scope, name)) |didx| {
+            if (Store.lookupInScopeChain(index, scope, name)) |didx| {
                 try collectErrorSetFromDecl(ws, doc_id, didx, env_id, out, depth + 1);
             }
         },
         .field_access => {
             const pair = tree.nodeData(node).node_and_token;
-            const lhs_ty = try ws.resolveExprTypeWithEnvInternal(doc_id, scope, pair[0], env_id, depth + 1);
+            const lhs_ty = try sema.resolveExprTypeWithEnv(ws, doc_id, scope, pair[0], env_id, depth + 1);
             if (lhs_ty.containerTarget()) |ct| {
                 const tidx = try ws.ensureIndex(ct.doc_id);
-                if (Workspace.lookupMember(tidx, ct.scope, Workspace.stripQuotedIdent(tree.tokenSlice(pair[1])))) |mdecl| {
+                if (Store.lookupMember(tidx, ct.scope, Store.stripQuotedIdent(tree.tokenSlice(pair[1])))) |mdecl| {
                     try collectErrorSetFromDecl(ws, ct.doc_id, mdecl, ct.env_id, out, depth + 1);
                 }
             }
@@ -128,14 +118,14 @@ fn collectErrorSetFromNode(
 }
 
 fn collectErrorSetFromDecl(
-    ws: *Workspace,
+    ws: *Store,
     doc_id: DocId,
     decl_idx: DeclIndex,
     env_id: TypeEnvId,
     out: *ErrorSetResult,
     depth: u8,
 ) Allocator.Error!void {
-    if (depth >= Workspace.max_resolve_depth) return;
+    if (depth >= Store.max_resolve_depth) return;
     const index = try ws.ensureIndex(doc_id);
     const decl = index.decls[@backingInt(decl_idx)];
 
@@ -144,7 +134,7 @@ fn collectErrorSetFromDecl(
             if (out.container == null) {
                 out.container = .{ .doc_id = doc_id, .scope = bs, .env_id = env_id };
             }
-            collectErrorSetFromScope(index, bs, out);
+            collectErrorSetFromScope(doc_id, env_id, index, bs, out);
             return;
         }
     }
@@ -172,7 +162,7 @@ fn collectErrorSetFromDecl(
 }
 
 fn collectErrorSetFromExpr(
-    ws: *Workspace,
+    ws: *Store,
     doc_id: DocId,
     scope: ScopeIndex,
     env_id: TypeEnvId,
@@ -180,7 +170,7 @@ fn collectErrorSetFromExpr(
     out: *ErrorSetResult,
     depth: u8,
 ) Allocator.Error!void {
-    if (depth >= Workspace.max_resolve_depth) return;
+    if (depth >= Store.max_resolve_depth) return;
     const tree = try ws.ensureAst(doc_id);
     switch (tree.nodeTag(expr_node)) {
         .error_set_decl, .merge_error_sets, .error_union, .identifier, .field_access, .grouped_expression => {
@@ -189,7 +179,7 @@ fn collectErrorSetFromExpr(
         .call_one, .call_one_comma, .call, .call_comma => {
             var cbuf: [1]Ast.Node.Index = undefined;
             const call = tree.fullCall(&cbuf, expr_node) orelse return;
-            const callee_ty = try ws.resolveExprTypeWithEnvInternal(doc_id, scope, call.ast.fn_expr, env_id, depth + 1);
+            const callee_ty = try sema.resolveExprTypeWithEnv(ws, doc_id, scope, call.ast.fn_expr, env_id, depth + 1);
             if (callee_ty == .function) {
                 const sym = callee_ty.function;
                 try collectErrorSetFromFn(ws, sym.doc_id, sym.decl_index, sym.env_id, out, depth + 1);
@@ -203,14 +193,14 @@ fn collectErrorSetFromExpr(
 }
 
 fn collectErrorSetFromFn(
-    ws: *Workspace,
+    ws: *Store,
     doc_id: DocId,
     fn_decl_idx: DeclIndex,
     env_id: TypeEnvId,
     out: *ErrorSetResult,
     depth: u8,
 ) Allocator.Error!void {
-    if (depth >= Workspace.max_resolve_depth) return;
+    if (depth >= Store.max_resolve_depth) return;
     const tree = try ws.ensureAst(doc_id);
     const index = try ws.ensureIndex(doc_id);
     const decl = index.decls[@backingInt(fn_decl_idx)];
@@ -223,8 +213,6 @@ fn collectErrorSetFromFn(
         try collectErrorSetFromNode(ws, doc_id, eval_scope, env_id, ret_node, out, depth + 1);
     }
 
-    // Inferred error set (`fn foo() !T`): `firstToken(ret_node) - 1` is `.bang`.
-    // Scan function body tokens for `error.<Name>` literals (bounded).
     const ret_first = tree.firstToken(ret_node);
     const is_inferred_eu = ret_first > 0 and tree.tokenTag(ret_first - 1) == .bang;
     if (is_inferred_eu and out.names_len == 0) {
@@ -245,27 +233,24 @@ fn collectErrorSetFromFn(
 }
 
 pub fn resolveErrorSetFromTokenRange(
-    ws: *Workspace,
+    ws: *Store,
     doc_id: DocId,
     scope: ScopeIndex,
     start_tok: Ast.TokenIndex,
     end_tok: Ast.TokenIndex,
     depth: u8,
 ) Allocator.Error!?ErrorSetResult {
-    if (depth >= Workspace.max_resolve_depth or start_tok >= end_tok) return null;
+    if (depth >= Store.max_resolve_depth or start_tok >= end_tok) return null;
     const tree = try ws.ensureAst(doc_id);
     const index = try ws.ensureIndex(doc_id);
     var out: ErrorSetResult = .{};
 
-    // Simple identifier scrutinee: `switch (err) { ... }`
     if (start_tok + 1 == end_tok and tree.tokenTag(start_tok) == .identifier) {
         const name = tree.tokenSlice(start_tok);
-        if (Workspace.lookupInScopeChain(index, scope, name)) |didx| {
+        if (Store.lookupInScopeChain(index, scope, name)) |didx| {
             try collectErrorSetFromDecl(ws, doc_id, didx, .none, &out, depth + 1);
             if (out.names_len > 0 or out.container != null) return out;
         }
-        // Token-level recovery when mid-typing syntax errors (e.g. `error.|`) cause
-        // `Ast.parse` to drop the enclosing `catch |err|` or `if (...) ... else |err|` node.
         if (try resolveErrorCaptureTokenFallback(ws, doc_id, start_tok, name, depth + 1)) |fallback_set| {
             return fallback_set;
         }
@@ -276,13 +261,13 @@ pub fn resolveErrorSetFromTokenRange(
 }
 
 fn resolveErrorSetEndingBeforeToken(
-    ws: *Workspace,
+    ws: *Store,
     doc_id: DocId,
     scope: ScopeIndex,
     end_tok: Ast.TokenIndex,
     depth: u8,
 ) Allocator.Error!?ErrorSetResult {
-    if (depth >= Workspace.max_resolve_depth or end_tok == 0) return null;
+    if (depth >= Store.max_resolve_depth or end_tok == 0) return null;
     const tree = try ws.ensureAst(doc_id);
     const index = try ws.ensureIndex(doc_id);
     var out: ErrorSetResult = .{};
@@ -290,33 +275,32 @@ fn resolveErrorSetEndingBeforeToken(
     const prev = end_tok - 1;
     switch (tree.tokenTag(prev)) {
         .r_paren => {
-            const lp = Workspace.findMatchingLParenInternal(tree, prev) orelse return null;
+            const lp = Store.findMatchingLParen(tree, prev) orelse return null;
             if (lp > 0) {
                 const before_lp = tree.tokenTag(lp - 1);
                 if (before_lp == .identifier or before_lp == .r_paren or before_lp == .r_bracket or before_lp == .period_asterisk) {
-                    if (try ws.resolveCalleeBeforeLParenInternal(doc_id, scope, lp, depth + 1)) |c| {
+                    if (try sema.resolveCalleeBeforeLParen(ws, doc_id, scope, lp, depth + 1)) |c| {
                         try collectErrorSetFromFn(ws, c.sym.doc_id, c.sym.decl_index, c.sym.env_id, &out, depth + 1);
                         if (out.names_len > 0 or out.container != null) return out;
                     }
                     return null;
                 }
             }
-            // Grouped expression `(expr)` -> unwrap parens.
             return try resolveErrorSetEndingBeforeToken(ws, doc_id, scope, prev, depth + 1);
         },
         .identifier => {
             const ident = tree.tokenSlice(prev);
             if (prev >= 2 and tree.tokenTag(prev - 1) == .period) {
-                if (try ws.resolveDotChainBeforeToken(doc_id, scope, prev - 1)) |ct| {
+                if (try sema.resolveDotChainBeforeTokenWithDepth(ws, doc_id, scope, prev - 1, depth + 1)) |ct| {
                     const tidx = try ws.ensureIndex(ct.doc_id);
-                    if (Workspace.lookupMember(tidx, ct.scope, ident)) |mdecl| {
+                    if (Store.lookupMember(tidx, ct.scope, ident)) |mdecl| {
                         try collectErrorSetFromDecl(ws, ct.doc_id, mdecl, ct.env_id, &out, depth + 1);
                         if (out.names_len > 0 or out.container != null) return out;
                     }
                 }
                 return null;
             }
-            if (Workspace.lookupInScopeChain(index, scope, ident)) |didx| {
+            if (Store.lookupInScopeChain(index, scope, ident)) |didx| {
                 try collectErrorSetFromDecl(ws, doc_id, didx, .none, &out, depth + 1);
                 if (out.names_len > 0 or out.container != null) return out;
             }
@@ -327,13 +311,13 @@ fn resolveErrorSetEndingBeforeToken(
 }
 
 fn resolveErrorCaptureTokenFallback(
-    ws: *Workspace,
+    ws: *Store,
     doc_id: DocId,
     ident_tok: Ast.TokenIndex,
     capture_name: []const u8,
     depth: u8,
 ) Allocator.Error!?ErrorSetResult {
-    if (depth >= Workspace.max_resolve_depth or ident_tok == 0) return null;
+    if (depth >= Store.max_resolve_depth or ident_tok == 0) return null;
     const tree = try ws.ensureAst(doc_id);
     const index = try ws.ensureIndex(doc_id);
 
@@ -352,15 +336,14 @@ fn resolveErrorCaptureTokenFallback(
             std.mem.eql(u8, tree.tokenSlice(scan + 2), capture_name))
         {
             if (tag == .keyword_catch) {
-                const catch_scope = Workspace.findScopeAt(index, tree.tokenStart(scan));
+                const catch_scope = Store.findScopeAt(index, tree.tokenStart(scan));
                 return try resolveErrorSetEndingBeforeToken(ws, doc_id, catch_scope, scan, depth + 1);
             }
-            // `if (<eu_expr>) |_| ... else |err|`
-            if (Workspace.findEnclosingIfTokenInternal(tree, scan)) |if_tok| {
+            if (Store.findEnclosingIfToken(tree, scan)) |if_tok| {
                 if (if_tok + 2 < scan and tree.tokenTag(if_tok + 1) == .l_paren) {
-                    const after_rp = Workspace.skipBalancedParensForwardInternal(tree, if_tok + 1, scan);
+                    const after_rp = Store.skipBalancedParensForward(tree, if_tok + 1, scan);
                     if (after_rp > if_tok + 2 and tree.tokenTag(after_rp - 1) == .r_paren) {
-                        const if_scope = Workspace.findScopeAt(index, tree.tokenStart(if_tok));
+                        const if_scope = Store.findScopeAt(index, tree.tokenStart(if_tok));
                         return try resolveErrorSetEndingBeforeToken(ws, doc_id, if_scope, after_rp - 1, depth + 1);
                     }
                 }
@@ -370,158 +353,184 @@ fn resolveErrorCaptureTokenFallback(
     return null;
 }
 
-/// Resolves `error.<err_name>` to its declaring `enum_field` inside a named `error{ ... }` set.
+/// Resolves `error.<err_name>` to its declaring `enum_field` inside a named `error{ ... }` set,
+/// reusing the single unified collector for both switch scrutinees and merged return error sets.
 pub fn resolveErrorDeclAt(
-    ws: *Workspace,
+    ws: *Store,
     doc_id: DocId,
     scope: ScopeIndex,
     byte_offset: u32,
     err_name: []const u8,
 ) Allocator.Error!?SymbolRef {
-    // 1. Check enclosing switch error set first (e.g. `switch (err) { error.OutOfMemory => ... }`).
-    if (try ws.resolveSwitchContext(doc_id, byte_offset)) |sw| {
-        if (sw.is_error_set) {
-            if (sw.error_set.container) |ct| {
-                const tidx = try ws.ensureIndex(ct.doc_id);
-                if (Workspace.lookupMember(tidx, ct.scope, err_name)) |mdecl| {
-                    return .{ .doc_id = ct.doc_id, .decl_index = mdecl, .env_id = ct.env_id };
-                }
-            }
-            const tree = try ws.ensureAst(doc_id);
-            if (Workspace.findEnclosingSwitchTokensInternal(tree, byte_offset)) |sw_toks| {
-                const cond_scope = Workspace.findScopeAt(try ws.ensureIndex(doc_id), tree.tokenStart(sw_toks.lparen));
-                if (sw_toks.lparen + 2 == sw_toks.rparen and tree.tokenTag(sw_toks.lparen + 1) == .identifier) {
-                    const idx = try ws.ensureIndex(doc_id);
-                    if (Workspace.lookupInScopeChain(idx, cond_scope, tree.tokenSlice(sw_toks.lparen + 1))) |didx| {
-                        if (try findErrorMemberInDecl(ws, doc_id, didx, .none, err_name, 0)) |sym| return sym;
-                    }
-                }
-            }
+    _ = scope;
+    // 1. Check enclosing switch error set first (handles merged `A || B` sets via `findSymbol`).
+    if (try resolveSwitchContext(ws, doc_id, byte_offset)) |sw| {
+        switch (sw.target) {
+            .error_set => |eset| if (eset.findSymbol(err_name)) |sym| return sym,
+            .@"enum", .tagged_union => {},
         }
     }
 
-    // 2. Check enclosing function's return error set (handles merged `A || B` sets).
-    const index = try ws.ensureIndex(doc_id);
-    var cur: ?ScopeIndex = scope;
-    while (cur) |sidx| {
-        const sc = index.scopes[@backingInt(sidx)];
-        if (sc.kind == .function) {
-            if (Workspace.findDeclOwningScopeInternal(index, sidx)) |fn_decl_idx| {
-                const fn_decl = index.decls[@backingInt(fn_decl_idx)];
-                if (fn_decl.type_node.unwrap()) |ret_node| {
-                    if (try findErrorMemberInNode(ws, doc_id, sidx, .none, ret_node, err_name, 0)) |sym| {
-                        return sym;
-                    }
-                }
-            }
-            break;
-        }
-        cur = sc.parent.unwrap();
+    // 2. Check enclosing function's return error set.
+    if (try resolveErrorSetForReturn(ws, doc_id, byte_offset)) |ret_es| {
+        if (ret_es.findSymbol(err_name)) |sym| return sym;
     }
     return null;
 }
 
-fn findErrorMemberInNode(
-    ws: *Workspace,
-    doc_id: DocId,
-    scope: ScopeIndex,
-    env_id: TypeEnvId,
-    node: Ast.Node.Index,
-    err_name: []const u8,
-    depth: u8,
-) Allocator.Error!?SymbolRef {
-    if (depth >= Workspace.max_resolve_depth) return null;
-    const tree = try ws.ensureAst(doc_id);
-    const index = try ws.ensureIndex(doc_id);
-    switch (tree.nodeTag(node)) {
-        .error_set_decl => {
-            if (Workspace.findScopeByNodeInternal(tree, index, node)) |sidx| {
-                if (Workspace.lookupMember(index, sidx, err_name)) |mdecl| {
-                    return .{ .doc_id = doc_id, .decl_index = mdecl, .env_id = env_id };
-                }
-            }
-        },
-        .merge_error_sets => {
-            const pair = tree.nodeData(node).node_and_node;
-            if (try findErrorMemberInNode(ws, doc_id, scope, env_id, pair[0], err_name, depth + 1)) |s| return s;
-            return try findErrorMemberInNode(ws, doc_id, scope, env_id, pair[1], err_name, depth + 1);
-        },
-        .error_union => {
-            return try findErrorMemberInNode(ws, doc_id, scope, env_id, tree.nodeData(node).node_and_node[0], err_name, depth + 1);
-        },
-        .grouped_expression => {
-            return try findErrorMemberInNode(ws, doc_id, scope, env_id, tree.nodeData(node).node_and_token[0], err_name, depth + 1);
-        },
-        .identifier => {
-            const name = tree.tokenSlice(tree.nodeMainToken(node));
-            if (Workspace.lookupInScopeChain(index, scope, name)) |didx| {
-                return try findErrorMemberInDecl(ws, doc_id, didx, env_id, err_name, depth + 1);
-            }
-        },
-        .field_access => {
-            const pair = tree.nodeData(node).node_and_token;
-            const lhs_ty = try ws.resolveExprTypeWithEnvInternal(doc_id, scope, pair[0], env_id, depth + 1);
-            if (lhs_ty.containerTarget()) |ct| {
-                const tidx = try ws.ensureIndex(ct.doc_id);
-                if (Workspace.lookupMember(tidx, ct.scope, Workspace.stripQuotedIdent(tree.tokenSlice(pair[1])))) |mdecl| {
-                    return try findErrorMemberInDecl(ws, ct.doc_id, mdecl, ct.env_id, err_name, depth + 1);
-                }
-            }
-        },
-        else => {},
-    }
-    return null;
-}
+/// enum / tagged-union container target, already-covered tags, `has_else`, `insert_offset`,
+/// and whether the cursor sits on a case pattern LHS.
+pub fn resolveSwitchContext(self: *Store, doc_id: DocId, byte_offset: u32) !?SwitchContext {
+    const tree = try self.ensureAst(doc_id);
+    const index = try self.ensureIndex(doc_id);
+    const starts = tree.tokens.items(.start);
+    if (starts.len == 0) return null;
 
-fn findErrorMemberInDecl(
-    ws: *Workspace,
-    doc_id: DocId,
-    decl_idx: DeclIndex,
-    env_id: TypeEnvId,
-    err_name: []const u8,
-    depth: u8,
-) Allocator.Error!?SymbolRef {
-    if (depth >= Workspace.max_resolve_depth) return null;
-    const index = try ws.ensureIndex(doc_id);
-    const decl = index.decls[@backingInt(decl_idx)];
-    if (decl.body_scope.unwrap()) |bs| {
-        if (index.scopes[@backingInt(bs)].kind == .error_set) {
-            if (Workspace.lookupMember(index, bs, err_name)) |mdecl| {
-                return .{ .doc_id = doc_id, .decl_index = mdecl, .env_id = env_id };
+    const sw_tokens = Store.findEnclosingSwitchTokens(tree, byte_offset) orelse return null;
+    const cond_scope = Store.findScopeAt(index, starts[sw_tokens.lparen]);
+    const cond_res = try sema.resolveExprTypeBeforeToken(self, doc_id, cond_scope, sw_tokens.rparen, 0);
+
+    const target: Store.SwitchTarget = blk: {
+        if (cond_res.ty.unwrapPayload().containerTarget()) |ct| {
+            const tidx = try self.ensureIndex(ct.doc_id);
+            const ckind = tidx.scopes[@backingInt(ct.scope)].kind;
+            if (ckind == .container_enum) {
+                break :blk .{ .@"enum" = ct };
+            } else if (ckind == .container_union) {
+                break :blk .{ .tagged_union = ct };
+            } else if (ckind == .error_set) {
+                var eset: ErrorSetResult = .{ .container = ct };
+                collectErrorSetFromScope(ct.doc_id, ct.env_id, tidx, ct.scope, &eset);
+                break :blk .{ .error_set = eset };
             }
-            return null;
         }
-    }
-    if (decl.kind == .capture and decl.capture_kind == .error_capture) {
-        if (decl.init_node.unwrap()) |eu_node| {
-            const tree = try ws.ensureAst(doc_id);
-            const parent_scope = index.scopes[@backingInt(decl.scope)].parent.unwrap() orelse decl.scope;
-            if (tree.nodeTag(eu_node) == .call_one or tree.nodeTag(eu_node) == .call_one_comma or
-                tree.nodeTag(eu_node) == .call or tree.nodeTag(eu_node) == .call_comma)
-            {
-                var cbuf: [1]Ast.Node.Index = undefined;
-                if (tree.fullCall(&cbuf, eu_node)) |call| {
-                    const callee_ty = try ws.resolveExprTypeWithEnvInternal(doc_id, parent_scope, call.ast.fn_expr, env_id, depth + 1);
-                    if (callee_ty == .function) {
-                        const sym = callee_ty.function;
-                        const cidx = try ws.ensureIndex(sym.doc_id);
-                        const fdecl = cidx.decls[@backingInt(sym.decl_index)];
-                        if (fdecl.type_node.unwrap()) |ret_n| {
-                            const fscope = fdecl.body_scope.unwrap() orelse fdecl.scope;
-                            return try findErrorMemberInNode(ws, sym.doc_id, fscope, sym.env_id, ret_n, err_name, depth + 1);
-                        }
-                    }
-                }
-            }
-            return try findErrorMemberInNode(ws, doc_id, parent_scope, env_id, eu_node, err_name, depth + 1);
+        if (try resolveErrorSetFromTokenRange(self, doc_id, cond_scope, sw_tokens.lparen + 1, sw_tokens.rparen, 0)) |eset| {
+            break :blk .{ .error_set = eset };
         }
         return null;
+    };
+
+    var ctx: SwitchContext = .{
+        .target = target,
+        .brace_span = .{ .start = starts[sw_tokens.lbrace], .end = @intCast(tree.source.len) },
+        .insert_offset = @intCast(tree.source.len),
+    };
+
+    var brace_depth: i32 = 0;
+    var paren_depth: i32 = 0;
+    var bracket_depth: i32 = 0;
+    var in_pattern = true;
+    var cursor_in_pattern = false;
+    var cursor_checked = false;
+    var rbrace_tok: ?Ast.TokenIndex = null;
+    var last_content_tok: ?Ast.TokenIndex = null;
+
+    var scan: Ast.TokenIndex = sw_tokens.lbrace + 1;
+    while (scan < tree.tokens.len) : (scan += 1) {
+        const tag = tree.tokenTag(scan);
+        if (tag == .eof) break;
+
+        if (!cursor_checked and byte_offset > starts[sw_tokens.lbrace] and starts[scan] >= byte_offset) {
+            cursor_in_pattern = in_pattern and brace_depth == 0 and paren_depth == 0 and bracket_depth == 0;
+            cursor_checked = true;
+        }
+
+        if (brace_depth == 0 and paren_depth == 0 and bracket_depth == 0) {
+            if (tag == .r_brace) {
+                rbrace_tok = scan;
+                break;
+            }
+            if (tag != .doc_comment and tag != .container_doc_comment) {
+                last_content_tok = scan;
+            }
+            if (in_pattern) {
+                if (tag == .keyword_else) {
+                    ctx.has_else = true;
+                } else if (tag == .period and scan + 1 < tree.tokens.len and tree.tokenTag(scan + 1) == .identifier) {
+                    ctx.recordCovered(Store.stripQuotedIdent(tree.tokenSlice(scan + 1)));
+                } else if (tag == .equal_angle_bracket_right) {
+                    in_pattern = false;
+                }
+            } else {
+                if (tag == .comma) {
+                    in_pattern = true;
+                }
+            }
+        }
+
+        switch (tag) {
+            .l_brace => brace_depth += 1,
+            .r_brace => if (brace_depth > 0) {
+                brace_depth -= 1;
+                // In Zig, a switch prong ending with a `{ ... }` block omits the trailing comma.
+                if (brace_depth == 0 and paren_depth == 0 and bracket_depth == 0 and !in_pattern) {
+                    const next_tag: std.zig.Token.Tag = if (scan + 1 < tree.tokens.len) tree.tokenTag(scan + 1) else .eof;
+                    const next_is_if_else = next_tag == .keyword_else and
+                        (scan + 2 >= tree.tokens.len or tree.tokenTag(scan + 2) != .equal_angle_bracket_right);
+                    if (next_tag != .period and
+                        next_tag != .keyword_catch and
+                        next_tag != .keyword_orelse and
+                        !next_is_if_else)
+                    {
+                        in_pattern = true;
+                    }
+                }
+            },
+            .l_paren => paren_depth += 1,
+            .r_paren => if (paren_depth > 0) {
+                paren_depth -= 1;
+            },
+            .l_bracket => bracket_depth += 1,
+            .r_bracket => if (bracket_depth > 0) {
+                bracket_depth -= 1;
+            },
+            else => {},
+        }
     }
-    if (decl.type_node.unwrap()) |tn| {
-        if (try findErrorMemberInNode(ws, doc_id, decl.scope, env_id, tn, err_name, depth + 1)) |s| return s;
+
+    if (!cursor_checked and byte_offset > starts[sw_tokens.lbrace]) {
+        cursor_in_pattern = in_pattern and brace_depth == 0 and paren_depth == 0 and bracket_depth == 0;
     }
-    if (decl.init_node.unwrap()) |init_n| {
-        return try findErrorMemberInNode(ws, doc_id, decl.scope, env_id, init_n, err_name, depth + 1);
+
+    if (rbrace_tok) |rb| {
+        ctx.brace_span.end = starts[rb] + @as(u32, @intCast(tree.tokenSlice(rb).len));
+        ctx.insert_offset = starts[rb];
+    } else if (last_content_tok) |lc| {
+        const lc_end = starts[lc] + @as(u32, @intCast(tree.tokenSlice(lc).len));
+        ctx.brace_span.end = lc_end;
+        ctx.insert_offset = lc_end;
+    } else {
+        ctx.insert_offset = starts[sw_tokens.lbrace] + 1;
     }
-    return null;
+
+    ctx.is_empty = (last_content_tok == null);
+    ctx.has_trailing_comma = if (last_content_tok) |lc|
+        (tree.tokenTag(lc) == .comma or tree.tokenTag(lc) == .r_brace)
+    else
+        true;
+    ctx.in_case_pattern = cursor_in_pattern;
+    return ctx;
+}
+
+test "error_sets: unified merged error set resolution and symbol lookup" {
+    const gpa = std.testing.allocator;
+    var store = Store.init(gpa, null);
+    defer store.deinit();
+
+    const src =
+        \\pub const IoErr = error{ BrokenPipe, TimedOut };
+        \\pub const ParseErr = error{ BadSyntax };
+        \\pub const Combined = IoErr || ParseErr;
+        \\pub fn work() Combined!void {
+        \\    return error.BadSyntax;
+        \\}
+    ;
+    const id = try store.openDocument("file:///tmp/es_unit.zig", 1, src);
+    const off: u32 = @intCast(std.mem.find(u8, src, "BadSyntax;").?);
+    const es = (try resolveErrorSetForReturn(&store, id, off)).?;
+    try std.testing.expect(es.contains("BrokenPipe"));
+    try std.testing.expect(es.contains("BadSyntax"));
+    const sym = (try resolveErrorDeclAt(&store, id, .root, off, "BadSyntax")).?;
+    const idx = try store.ensureIndex(id);
+    try std.testing.expectEqualStrings("BadSyntax", idx.decls[@backingInt(sym.decl_index)].name);
 }
