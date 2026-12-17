@@ -404,20 +404,35 @@ pub fn signatureHelp(
     const call_ctx = (try ws.resolveBuiltinCallSiteAt(doc_id, offset)) orelse return null;
     const bname = call_ctx.name;
     const info = std.zig.BuiltinFn.list.get(bname) orelse return null;
-    const label = if (info.param_count) |c|
-        try arena.print("{s}({d} params)", .{ bname, c })
-    else
-        try arena.print("{s}(...)", .{bname});
+    var p_infos: ?[]Transport.ParameterInformation = null;
+    var active_param: u32 = call_ctx.active_arg;
+    const label: []const u8 = if (info.param_count) |c| blk: {
+        var lbuf: std.ArrayList(u8) = .empty;
+        try lbuf.appendSlice(arena, bname);
+        try lbuf.append(arena, '(');
+        const plist = try arena.alloc(Transport.ParameterInformation, c);
+        for (0..c) |pi| {
+            if (pi > 0) try lbuf.appendSlice(arena, ", ");
+            const plabel = try arena.print("arg{d}", .{pi});
+            try lbuf.appendSlice(arena, plabel);
+            plist[pi] = .{ .label = plabel };
+        }
+        try lbuf.append(arena, ')');
+        p_infos = plist;
+        if (c == 0) active_param = 0 else if (active_param >= c) active_param = @intCast(c - 1);
+        break :blk lbuf.items;
+    } else try arena.print("{s}(...)", .{bname});
     const sigs = try arena.alloc(Transport.SignatureInformation, 1);
     sigs[0] = .{
         .label = label,
         .documentation = .{ .value = "Zig 0.17 compiler builtin" },
-        .activeParameter = call_ctx.active_arg,
+        .parameters = p_infos,
+        .activeParameter = active_param,
     };
     return .{
         .signatures = sigs,
         .activeSignature = 0,
-        .activeParameter = call_ctx.active_arg,
+        .activeParameter = active_param,
     };
 }
 
@@ -451,66 +466,70 @@ pub fn inlayHint(
     const start_byte = doc.line_index.positionToByteOffset(doc.source, range.start);
     const end_byte = doc.line_index.positionToByteOffset(doc.source, range.end);
 
-    // `#2174`: collect `// zig fmt: off` .. `// zig fmt: on` line spans to suppress hints inside them.
-    const fmt_off_spans = try collectFmtOffLineSpans(arena, doc, range.end.line);
+    // `#2174`: collect `// zig fmt: off` .. `// zig fmt: on` line spans to suppress hints inside them
+    // (ignoring `\\ // zig fmt: off` inside multiline string tokens).
+    const fmt_off_spans = try collectFmtOffLineSpans(arena, doc, tree, range.end.line);
 
     var out: std.ArrayList(Transport.InlayHint) = .empty;
 
-    // 1. Inferred local `const`/`var` types + capture types (`|v|`, `|item|`).
+    // 1. Inferred local `const`/`var` types + capture types (`|v|`, `|item|`) clipped to viewport scopes.
     if (opts.inlay_hints_show_variable_type_hints or opts.inlay_hints_show_capture_types) {
-        for (index.decls, 0..) |decl, di_usize| {
-            if (std.mem.eql(u8, decl.name, "_")) continue;
+        for (index.scopes) |sc| {
+            if (sc.kind != .function and sc.kind != .block and sc.kind != .test_decl) continue;
+            if (sc.end_byte < start_byte or sc.start_byte > end_byte) continue;
+            if (sc.decls_len == 0) continue;
 
-            const is_capture = decl.kind == .capture;
-            const is_local_var = (decl.kind == .constant or decl.kind == .variable);
-            if (!is_capture and !is_local_var) continue;
-            if (is_capture and !opts.inlay_hints_show_capture_types) continue;
-            if (is_local_var and !opts.inlay_hints_show_variable_type_hints) continue;
+            for (index.decls[sc.decls_start..][0..sc.decls_len], 0..) |decl, off| {
+                const di_usize: usize = sc.decls_start + off;
+                if (std.mem.eql(u8, decl.name, "_")) continue;
 
-            if (is_local_var) {
-                if (decl.type_node != .none or decl.init_node == .none) continue;
-                const scope_kind = index.scopes[@backingInt(decl.scope)].kind;
-                if (scope_kind != .function and scope_kind != .block and scope_kind != .test_decl) continue;
-                if (decl.init_node.unwrap()) |init_n| {
-                    if (isRedundantVarInitHint(tree, init_n)) continue;
+                const is_capture = decl.kind == .capture;
+                const is_local_var = (decl.kind == .constant or decl.kind == .variable);
+                if (!is_capture and !is_local_var) continue;
+                if (is_capture and !opts.inlay_hints_show_capture_types) continue;
+                if (is_local_var and !opts.inlay_hints_show_variable_type_hints) continue;
+
+                if (is_local_var) {
+                    if (decl.type_node != .none or decl.init_node == .none) continue;
+                    if (decl.init_node.unwrap()) |init_n| {
+                        if (isRedundantVarInitHint(tree, init_n)) continue;
+                    }
                 }
-            }
 
-            const name_start = tree.tokenStart(decl.name_token);
-            if (name_start < start_byte or name_start > end_byte) continue;
+                const name_start = tree.tokenStart(decl.name_token);
+                if (name_start < start_byte or name_start > end_byte) continue;
 
-            const name_range = doc.tokenRange(decl.name_token);
-            if (isLineInSpans(fmt_off_spans, name_range.end.line)) continue;
+                const name_range = doc.tokenRange(decl.name_token);
+                if (isLineInSpans(fmt_off_spans, name_range.end.line)) continue;
 
-            const decl_idx: Workspace.DeclIndex = @fromBackingInt(@as(u32, @intCast(di_usize)));
-            // Suppress misleading value-type hints on type/namespace aliases (`const MyT = Foo;`).
-            if (decl.kind == .constant and try ws.isDeclTypeOrNamespace(doc_id, decl_idx)) continue;
-            const resolved_ty = try ws.resolveDeclType(doc_id, decl_idx);
-            if (resolved_ty == .unknown or resolved_ty == .function) continue;
-            const raw_ty_str = resolved_ty.formatBrief(arena) orelse continue;
-            const clean_ty_str = try common.formatCleanTypeDisplay(arena, raw_ty_str);
-            const ty_str = try truncateInlayLabel(arena, clean_ty_str, 48);
+                const decl_idx: Workspace.DeclIndex = @fromBackingInt(@as(u32, @intCast(di_usize)));
+                // Suppress misleading value-type hints on type/namespace aliases (`const MyT = Foo;`).
+                if (decl.kind == .constant and try ws.isDeclTypeOrNamespace(doc_id, decl_idx)) continue;
+                const resolved_ty = try ws.resolveDeclType(doc_id, decl_idx);
+                if (resolved_ty == .unknown or resolved_ty == .function) continue;
+                const raw_ty_str = resolved_ty.formatBrief(arena) orelse continue;
+                const clean_ty_str = try common.formatCleanTypeDisplay(arena, raw_ty_str);
+                const ty_str = try truncateInlayLabel(arena, clean_ty_str, 48);
 
-            // LSP 3.17 clickable `InlayHintLabelPart.location` jumping straight to the type declaration
-            // using the already-resolved `resolved_ty` (zero duplicate type resolution!).
-            const type_loc = try resolveTypeLocationFromType(ws, resolved_ty);
-            const label: Transport.InlayHintLabel = if (type_loc) |loc| blk: {
-                const parts = try arena.alloc(Transport.InlayHintLabelPart, 2);
-                parts[0] = .{ .value = ": " };
-                parts[1] = .{
-                    .value = ty_str,
-                    .location = loc,
+                const type_loc = try resolveTypeLocationFromType(ws, resolved_ty);
+                const label: Transport.InlayHintLabel = if (type_loc) |loc| blk: {
+                    const parts = try arena.alloc(Transport.InlayHintLabelPart, 2);
+                    parts[0] = .{ .value = ": " };
+                    parts[1] = .{
+                        .value = ty_str,
+                        .location = loc,
+                    };
+                    break :blk .{ .parts = parts };
+                } else .{
+                    .string = try arena.print(": {s}", .{ty_str}),
                 };
-                break :blk .{ .parts = parts };
-            } else .{
-                .string = try arena.print(": {s}", .{ty_str}),
-            };
 
-            try out.append(arena, .{
-                .position = name_range.end,
-                .label = label,
-                .kind = .type,
-            });
+                try out.append(arena, .{
+                    .position = name_range.end,
+                    .label = label,
+                    .kind = .type,
+                });
+            }
         }
     }
 
@@ -580,7 +599,7 @@ const LineSpan = struct {
     end_line: u32,
 };
 
-fn collectFmtOffLineSpans(arena: Allocator, doc: *const Workspace.Document, max_line: u32) ![]const LineSpan {
+fn collectFmtOffLineSpans(arena: Allocator, doc: *const Workspace.Document, tree: *const Ast, max_line: u32) ![]const LineSpan {
     const line_count = doc.line_index.lineCount();
     const scan_limit: usize = @min(line_count, @as(usize, max_line) + 1);
     var spans: std.ArrayList(LineSpan) = .empty;
@@ -588,8 +607,13 @@ fn collectFmtOffLineSpans(arena: Allocator, doc: *const Workspace.Document, max_
 
     for (0..scan_limit) |li_usize| {
         const line: u32 = @intCast(li_usize);
-        const trimmed = std.mem.trim(u8, doc.lineSlice(line), " \t\r\n");
+        const raw_line = doc.lineSlice(line);
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
         if (std.mem.startsWith(u8, trimmed, "//")) {
+            const comment_off = doc.line_index.line_starts[line] + @as(u32, @intCast(raw_line.len - std.mem.trimStart(u8, raw_line, " \t").len));
+            if (Workspace.findTokenAtOffset(tree, comment_off)) |tok| {
+                if (tree.tokenTag(tok) == .multiline_string_literal_line) continue;
+            }
             const body = std.mem.trim(u8, trimmed[2..], " \t");
             if (std.mem.eql(u8, body, "zig fmt: off")) {
                 if (off_start == null) off_start = line;

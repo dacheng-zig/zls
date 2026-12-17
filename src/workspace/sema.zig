@@ -42,6 +42,7 @@ const PostfixOp = union(enum) {
         rparen: Ast.TokenIndex,
     },
     index,
+    slice,
     deref,
     unwrap,
 };
@@ -123,10 +124,10 @@ pub fn resolveExprTypeWithEnv(
     }
 
     const result = try resolveExprTypeUncached(self, doc_id, scope, expr_node, env_id, depth);
-    // P0.3: Never poison `expr_cache` with a depth-truncated `.unknown` computed at `depth > 0`.
+    // P0.3: Never poison `expr_cache` or `std_expr_cache` with a depth- or step-truncated `.unknown`.
     // R2: Never persist a `ResolvedType` carrying a revision-scoped `TypeEnvId` into `std_expr_cache`
     // (because `bumpRevision` clears `type_envs` and invalidates old `env_generation`).
-    if (result != .unknown or depth == 0) {
+    if (!self.resolve_exhausted and (result != .unknown or depth == 0)) {
         if (use_std_cache and !result.hasTypeEnv()) {
             if (self.std_expr_cache.count() < Store.max_expr_cache_entries) {
                 try self.std_expr_cache.put(self.gpa, cache_key, result);
@@ -152,7 +153,7 @@ fn resolveExprTypeUncached(
 
     switch (tag) {
         .identifier => {
-            const name = tree.tokenSlice(tree.nodeMainToken(expr_node));
+            const name = stripQuotedIdent(tree.tokenSlice(tree.nodeMainToken(expr_node)));
             if (env_id != .none) {
                 if (self.lookupTypeEnv(env_id, name)) |bval| {
                     switch (bval) {
@@ -207,7 +208,10 @@ fn resolveExprTypeUncached(
             switch (callee_ty) {
                 .function => |sym| {
                     var is_method_call = false;
-                    if (tree.nodeTag(call.ast.fn_expr) == .field_access and !(try isGenericTypeConstructor(self, sym))) {
+                    if (tree.nodeTag(call.ast.fn_expr) == .field_access and
+                        (try isFunctionDeclSymbol(self, sym)) and
+                        !(try isGenericTypeConstructor(self, sym)))
+                    {
                         const recv_node = tree.nodeData(call.ast.fn_expr).node_and_token[0];
                         is_method_call = !(try isNodeTypeOrNamespace(self, doc_id, scope, env_id, recv_node, depth + 1));
                     }
@@ -295,16 +299,17 @@ fn resolveExprTypeUncached(
                 }
                 return .unknown;
             }
+            if (std.mem.eql(u8, bname, "@fromBackingInt") and params.len >= 1) {
+                const main_tok = tree.nodeMainToken(expr_node);
+                if (try resolveExpectedTypeAtDot(self, doc_id, scope, main_tok, depth + 1)) |exp| {
+                    return exp;
+                }
+                return .unknown;
+            }
             if (std.mem.eql(u8, bname, "@splat") and params.len >= 1) {
                 const elem_ty = try resolveExprTypeWithEnv(self, doc_id, scope, params[0], env_id, depth + 1);
                 return switch (elem_ty) {
-                    .container => |c| .{ .pointer_to_container = .{
-                        .doc_id = c.doc_id,
-                        .scope = c.scope,
-                        .name = c.name,
-                        .is_slice = true,
-                        .env_id = c.env_id,
-                    } },
+                    .container => elem_ty.wrapSlice(false),
                     else => elem_ty,
                 };
             }
@@ -318,9 +323,8 @@ fn resolveExprTypeUncached(
                 return .{ .primitive = "type" };
             }
             if (std.mem.eql(u8, bname, "@constCast") and params.len >= 1) {
-                var ty = try resolveExprTypeWithEnv(self, doc_id, scope, params[0], env_id, depth + 1);
-                if (ty == .pointer_to_container) ty.pointer_to_container.is_const = false;
-                return ty;
+                const ty = try resolveExprTypeWithEnv(self, doc_id, scope, params[0], env_id, depth + 1);
+                return ty.setTopPtrConst(false);
             }
             if ((std.mem.eql(u8, bname, "@alignCast") or
                 std.mem.eql(u8, bname, "@volatileCast") or
@@ -340,27 +344,25 @@ fn resolveExprTypeUncached(
         .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range => {
             const pt = tree.fullPtrType(expr_node) orelse return .unknown;
             const child = try resolveExprTypeWithEnv(self, doc_id, scope, pt.ast.child_type, env_id, depth + 1);
-            const is_seq = pt.size != .one;
+            const ptr_kind: Store.PtrKind = switch (pt.size) {
+                .one => .single,
+                .slice => .slice,
+                .many => .many,
+                .c => .c,
+            };
+            const is_const = pt.const_token != null;
             return switch (child) {
-                .container => |c| .{ .pointer_to_container = .{
-                    .doc_id = c.doc_id,
-                    .scope = c.scope,
-                    .name = c.name,
-                    .is_slice = is_seq,
-                    .is_const = pt.const_token != null,
-                    .env_id = c.env_id,
-                } },
+                .container, .modified => child.wrapPtr(ptr_kind, is_const),
                 .primitive => |p| blk: {
                     if (env_id == .none) {
                         if (compactNodeSource(tree, expr_node)) |src| break :blk .{ .primitive = src };
                     }
-                    // When instantiated via `TypeEnv`, wrap concrete primitive slice/ptr cleanly.
-                    if (is_seq) {
-                        if (wrapPrimitiveSlice(p, pt.const_token != null)) |wrapped| break :blk .{ .primitive = wrapped };
-                    } else {
-                        if (wrapPrimitivePtr(p, pt.const_token != null)) |wrapped| break :blk .{ .primitive = wrapped };
+                    if (ptr_kind == .slice) {
+                        if (wrapPrimitiveSlice(p, is_const)) |wrapped| break :blk .{ .primitive = wrapped };
+                    } else if (ptr_kind == .single) {
+                        if (wrapPrimitivePtr(p, is_const)) |wrapped| break :blk .{ .primitive = wrapped };
                     }
-                    break :blk if (compactNodeSource(tree, expr_node)) |src| .{ .primitive = src } else .unknown;
+                    break :blk child.wrapPtr(ptr_kind, is_const);
                 },
                 else => .unknown,
             };
@@ -369,19 +371,18 @@ fn resolveExprTypeUncached(
         .array_type, .array_type_sentinel => {
             const at = tree.fullArrayType(expr_node) orelse return .unknown;
             const elem = try resolveExprTypeWithEnv(self, doc_id, scope, at.ast.elem_type, env_id, depth + 1);
+            var maybe_len: ?u32 = null;
+            var budget: u32 = 32;
+            const len_cv = try comptime_eval.eval(self, doc_id, scope, env_id, at.ast.elem_count, depth + 1, &budget);
+            if (len_cv == .int_val and len_cv.int_val >= 0 and len_cv.int_val <= std.math.maxInt(u32)) {
+                maybe_len = @intCast(len_cv.int_val);
+            }
             return switch (elem) {
-                .container => |c| .{ .pointer_to_container = .{
-                    .doc_id = c.doc_id,
-                    .scope = c.scope,
-                    .name = c.name,
-                    .is_slice = true,
-                    .is_const = false,
-                    .env_id = c.env_id,
-                } },
-                .primitive => if (compactNodeSource(tree, expr_node)) |src|
+                .container, .modified => elem.wrapArray(maybe_len),
+                .primitive => if (env_id == .none) (if (compactNodeSource(tree, expr_node)) |src|
                     .{ .primitive = src }
                 else
-                    .unknown,
+                    elem.wrapArray(maybe_len)) else elem.wrapArray(maybe_len),
                 else => .unknown,
             };
         },
@@ -389,16 +390,11 @@ fn resolveExprTypeUncached(
         .optional_type => {
             const child = try resolveExprTypeWithEnv(self, doc_id, scope, tree.nodeData(expr_node).node, env_id, depth + 1);
             return switch (child) {
-                .container => |c| .{ .optional_of_container = .{
-                    .doc_id = c.doc_id,
-                    .scope = c.scope,
-                    .name = c.name,
-                    .env_id = c.env_id,
-                } },
+                .container, .modified => child.wrapOptional(),
                 .primitive => if (env_id == .none) (if (compactNodeSource(tree, expr_node)) |src|
                     .{ .primitive = src }
                 else
-                    child) else child,
+                    child.wrapOptional()) else child.wrapOptional(),
                 else => child,
             };
         },
@@ -407,16 +403,11 @@ fn resolveExprTypeUncached(
             const rhs = tree.nodeData(expr_node).node_and_node[1];
             const child = try resolveExprTypeWithEnv(self, doc_id, scope, rhs, env_id, depth + 1);
             return switch (child) {
-                .container => |c| .{ .error_union_of_container = .{
-                    .doc_id = c.doc_id,
-                    .scope = c.scope,
-                    .name = c.name,
-                    .env_id = c.env_id,
-                } },
+                .container, .modified => child.wrapErrorUnion(),
                 .primitive => if (env_id == .none) (if (compactNodeSource(tree, expr_node)) |src|
                     .{ .primitive = src }
                 else
-                    child) else child,
+                    child.wrapErrorUnion()) else child.wrapErrorUnion(),
                 else => child,
             };
         },
@@ -427,13 +418,16 @@ fn resolveExprTypeUncached(
         },
 
         .unwrap_optional => {
-            const inner = try resolveExprTypeWithEnv(self, doc_id, scope, tree.nodeData(expr_node).node_and_token[0], env_id, depth + 1);
+            const inner_node = tree.nodeData(expr_node).node_and_token[0];
+            const inner = try resolveExprTypeWithEnv(self, doc_id, scope, inner_node, env_id, depth + 1);
+            if (comptime_eval.isTypeInfoFnReturnTypeNode(tree, inner_node)) return inner;
             return inner.unwrapOptional();
         },
 
         .@"orelse" => {
             const pair = tree.nodeData(expr_node).node_and_node;
             const lhs = try resolveExprTypeWithEnv(self, doc_id, scope, pair[0], env_id, depth + 1);
+            if (comptime_eval.isTypeInfoFnReturnTypeNode(tree, pair[0]) and lhs != .unknown) return lhs;
             const unwrapped = lhs.unwrapOptional();
             if (unwrapped != .unknown) return unwrapped;
             return try resolveExprTypeWithEnv(self, doc_id, scope, pair[1], env_id, depth + 1);
@@ -585,13 +579,7 @@ fn resolveExprTypeUncached(
             if (ai.ast.elements.len > 0) {
                 const first_ty = try resolveExprTypeWithEnv(self, doc_id, scope, ai.ast.elements[0], env_id, depth + 1);
                 return switch (first_ty) {
-                    .container => |c| .{ .pointer_to_container = .{
-                        .doc_id = c.doc_id,
-                        .scope = c.scope,
-                        .name = c.name,
-                        .is_slice = true,
-                        .env_id = c.env_id,
-                    } },
+                    .container, .primitive, .modified => first_ty.wrapArray(@intCast(ai.ast.elements.len)),
                     else => .unknown,
                 };
             }
@@ -606,7 +594,7 @@ fn resolveExprTypeUncached(
                     switch (et.kind) {
                         .enum_or_union, .container_decl => {
                             const tidx = try self.ensureIndex(et.doc_id);
-                            const name = tree.tokenSlice(main_tok);
+                            const name = stripQuotedIdent(tree.tokenSlice(main_tok));
                             if (lookupMemberForEnumTarget(tidx, et, name)) |mdecl| {
                                 const d = tidx.decls[@backingInt(mdecl)];
                                 if (d.kind == .function or d.kind == .constant or d.kind == .variable) {
@@ -687,7 +675,7 @@ fn resolveExprTypeUncached(
     }
 }
 
-/// Resolves `@typeInfo(...)`'s return type (`Type` defined in `std/lang.zig` in Zig 0.17).
+/// Resolves `@typeInfo(...)`'s return type (`std.lang.Type` in Zig 0.17).
 fn resolveStdBuiltinType(self: *Store) Allocator.Error!ResolvedType {
     const std_dir = self.std_dir orelse return .unknown;
     const path = try std.Io.Dir.path.join(self.gpa, &.{ std_dir, "lang.zig" });
@@ -700,10 +688,55 @@ fn resolveStdBuiltinType(self: *Store) Allocator.Error!ResolvedType {
         return .{ .container = .{
             .doc_id = doc_id,
             .scope = body_scope,
-            .name = "std.builtin.Type",
+            .name = "std.lang.Type",
         } };
     }
     return .unknown;
+}
+
+fn smallestUnsignedIntForEnumCount(count: usize) ResolvedType {
+    if (count == 0) return .{ .primitive = "noreturn" };
+    if (count == 1) return .{ .primitive = "u0" };
+    const bits: usize = @bitSizeOf(usize) - @clz(count - 1);
+    const names = [_][]const u8{
+        "u0", "u1",  "u2",  "u3",  "u4",  "u5",  "u6",  "u7",  "u8",
+        "u9", "u10", "u11", "u12", "u13", "u14", "u15", "u16",
+    };
+    if (bits < names.len) return .{ .primitive = names[bits] };
+    if (bits <= 32) return .{ .primitive = "u32" };
+    return .{ .primitive = "u64" };
+}
+
+fn declCallableProtoNode(tree: *const Ast, decl: Decl) ?Ast.Node.Index {
+    if (decl.kind == .function) {
+        return if (tree.nodeTag(decl.node) == .fn_decl)
+            tree.nodeData(decl.node).node_and_node[0]
+        else
+            decl.node;
+    }
+    var cur = decl.type_node.unwrap() orelse return null;
+    var steps: u8 = 0;
+    while (steps < 4) : (steps += 1) {
+        var pbuf: [1]Ast.Node.Index = undefined;
+        if (tree.fullFnProto(&pbuf, cur) != null) return cur;
+        if (tree.nodeTag(cur) == .optional_type) {
+            cur = tree.nodeData(cur).node;
+            continue;
+        }
+        if (tree.fullPtrType(cur)) |pt| {
+            if (pt.size == .one) {
+                cur = pt.ast.child_type;
+                continue;
+            }
+        }
+        break;
+    }
+    return null;
+}
+
+fn isFunctionDeclSymbol(self: *Store, sym: SymbolRef) Allocator.Error!bool {
+    const idx = try self.ensureIndex(sym.doc_id);
+    return idx.decls[@backingInt(sym.decl_index)].kind == .function;
 }
 
 pub fn resolveContainerBackingInt(self: *Store, ct: ContainerTarget, depth: u8) Allocator.Error!ResolvedType {
@@ -717,9 +750,35 @@ pub fn resolveContainerBackingInt(self: *Store, ct: ContainerTarget, depth: u8) 
     if (cd.ast.arg.unwrap()) |arg_node| {
         const parent_scope = sc.parent.unwrap() orelse .root;
         const ty = try resolveExprTypeWithEnv(self, ct.doc_id, parent_scope, arg_node, ct.env_id, depth + 1);
-        if (ty != .unknown) return ty;
+        if (ty != .unknown) {
+            if (sc.kind == .container_union) {
+                if (ty.containerTarget()) |tag_ct| {
+                    return try resolveContainerBackingInt(self, tag_ct, depth + 1);
+                }
+            }
+            return ty;
+        }
     }
-    return if (sc.kind == .container_enum) .{ .primitive = "usize" } else .unknown;
+    if (sc.kind == .container_enum or sc.kind == .container_union) {
+        var count: usize = 0;
+        for (index.scopeDecls(ct.scope)) |d| {
+            if (d.kind == .enum_field or (sc.kind == .container_union and d.kind == .container_field)) {
+                count += 1;
+            }
+        }
+        if (sc.kind == .container_enum) return smallestUnsignedIntForEnumCount(count);
+        const ctag = tree.nodeTag(cnode);
+        const is_auto_tagged = switch (ctag) {
+            .tagged_union,
+            .tagged_union_trailing,
+            .tagged_union_two,
+            .tagged_union_two_trailing,
+            => true,
+            else => false,
+        };
+        if (is_auto_tagged) return smallestUnsignedIntForEnumCount(count);
+    }
+    return .unknown;
 }
 
 fn isNodeTypeOrNamespace(
@@ -738,7 +797,7 @@ fn isNodeTypeOrNamespace(
     const index = try self.ensureIndex(doc_id);
     switch (tree.nodeTag(node)) {
         .identifier => {
-            const name = tree.tokenSlice(tree.nodeMainToken(node));
+            const name = stripQuotedIdent(tree.tokenSlice(tree.nodeMainToken(node)));
             if (env_id != .none) {
                 if (self.lookupTypeEnv(env_id, name)) |bv| {
                     if (bv == .type_val) return true;
@@ -873,6 +932,10 @@ pub fn resolveDeclTypeWithEnv(
     }
 
     if (decl.type_node.unwrap()) |ty_node| {
+        const check_tree = try self.ensureAst(doc_id);
+        if (declCallableProtoNode(check_tree, decl) != null) {
+            return .{ .function = .{ .doc_id = doc_id, .decl_index = decl_idx, .env_id = env_id } };
+        }
         const ty = try resolveExprTypeWithEnv(self, doc_id, decl.scope, ty_node, env_id, depth + 1);
         // For `const RowT: type = <type_expr>;`, evaluate the initializer so `RowT` resolves to the
         // concrete type (`User`) rather than stopping at `.primitive = "type"`.
@@ -888,10 +951,66 @@ pub fn resolveDeclTypeWithEnv(
     }
 
     if (decl.init_node.unwrap()) |init_node| {
+        const tree = try self.ensureAst(doc_id);
+        if (tree.nodeTag(init_node) == .assign_destructure) {
+            return try resolveDestructuredVarType(self, doc_id, decl, init_node, env_id, depth + 1);
+        }
         return try resolveExprTypeWithEnv(self, doc_id, decl.scope, init_node, env_id, depth + 1);
     }
 
     return .unknown;
+}
+
+fn resolveDestructuredVarType(
+    self: *Store,
+    doc_id: DocId,
+    decl: Decl,
+    ad_node: Ast.Node.Index,
+    env_id: TypeEnvId,
+    depth: u8,
+) Allocator.Error!ResolvedType {
+    if (depth >= max_resolve_depth) return .unknown;
+    const tree = try self.ensureAst(doc_id);
+    const ad = tree.assignDestructure(ad_node);
+    var var_idx: ?usize = null;
+    for (ad.ast.variables, 0..) |vn, idx| {
+        if (vn == decl.node) {
+            var_idx = idx;
+            break;
+        }
+    }
+    const k = var_idx orelse return .unknown;
+    const val_node = ad.ast.value_expr;
+
+    // 1. Direct tuple/array literal RHS `.{ expr0, expr1 }`: resolve `k`-th element directly.
+    var abuf: [2]Ast.Node.Index = undefined;
+    if (tree.fullArrayInit(&abuf, val_node)) |ai| {
+        if (k < ai.ast.elements.len) {
+            return try resolveExprTypeWithEnv(self, doc_id, decl.scope, ai.ast.elements[k], env_id, depth + 1);
+        }
+    }
+    var sbuf: [2]Ast.Node.Index = undefined;
+    if (tree.fullStructInit(&sbuf, val_node)) |si| {
+        if (k < si.ast.fields.len) {
+            return try resolveExprTypeWithEnv(self, doc_id, decl.scope, si.ast.fields[k], env_id, depth + 1);
+        }
+    }
+
+    // 2. Typed tuple container or homogeneous array/slice RHS.
+    const rhs_ty = try resolveExprTypeWithEnv(self, doc_id, decl.scope, val_node, env_id, depth + 1);
+    if (rhs_ty.containerTarget()) |ct| {
+        const tidx = try self.ensureIndex(ct.doc_id);
+        var field_i: usize = 0;
+        for (tidx.scopeDecls(ct.scope), 0..) |d, off| {
+            if (d.kind != .container_field) continue;
+            if (field_i == k) {
+                const didx: DeclIndex = @fromBackingInt(tidx.scopes[@backingInt(ct.scope)].decls_start + @as(u32, @intCast(off)));
+                return try resolveDeclTypeWithEnv(self, ct.doc_id, didx, ct.env_id, depth + 1);
+            }
+            field_i += 1;
+        }
+    }
+    return rhs_ty.elemType();
 }
 
 /// Infers an `anytype` parameter's concrete type from call sites in the defining file
@@ -1100,10 +1219,7 @@ fn resolveCaptureType(
             }
             const inp_ty = try resolveExprTypeWithEnv(self, doc_id, parent_scope, inp_node, env_id, depth + 1);
             const elem_ty = inp_ty.elemType();
-            const is_const = switch (inp_ty) {
-                .pointer_to_container => |p| p.is_const,
-                else => false,
-            };
+            const is_const = inp_ty.isTopConstPtr();
             return if (decl.capture_kind == .for_elem_ptr) elem_ty.pointerTo(is_const) else elem_ty;
         },
         .switch_payload, .switch_payload_ptr => {
@@ -1370,7 +1486,14 @@ pub fn resolveFnCallReturnTypeWithEnv(
     const tree = try self.ensureAst(doc_id);
     const index = try self.ensureIndex(doc_id);
     const decl = index.decls[@backingInt(fn_decl_idx)];
-    const ret_node = decl.type_node.unwrap() orelse return .unknown;
+    const ret_node: Ast.Node.Index = if (decl.kind == .function)
+        (decl.type_node.unwrap() orelse return .unknown)
+    else blk: {
+        const pnode = declCallableProtoNode(tree, decl) orelse return .unknown;
+        var pbuf: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&pbuf, pnode) orelse return .unknown;
+        break :blk proto.ast.return_type.unwrap() orelse return .unknown;
+    };
     const eval_scope = decl.body_scope.unwrap() orelse decl.scope;
 
     // Generic type constructor: `fn Foo(...) type { ... return ...; }`
@@ -1509,16 +1632,8 @@ pub fn lookupMemberForEnumTarget(index: *const DocumentIndex, target: ExpectedEn
 /// Maps an already-resolved `ResolvedType` directly to its declaring `CursorTarget`
 /// (reused by `resolveTypeDefinitionAt` and clickable inlay hints without double resolution).
 pub fn resolveTypeTarget(self: *Store, ty: ResolvedType) Allocator.Error!?CursorTarget {
-    const maybe_ct: ?ContainerTarget = switch (ty) {
-        .container => |c| .{ .doc_id = c.doc_id, .scope = c.scope },
-        .pointer_to_container => |p| .{ .doc_id = p.doc_id, .scope = p.scope },
-        .optional_of_container => |c| .{ .doc_id = c.doc_id, .scope = c.scope },
-        .error_union_of_container => |c| .{ .doc_id = c.doc_id, .scope = c.scope },
-        .field_enum_of => |c| .{ .doc_id = c.doc_id, .scope = c.scope },
-        .decl_enum_of => |c| .{ .doc_id = c.doc_id, .scope = c.scope },
-        else => null,
-    };
-    const ct = maybe_ct orelse return null;
+    const base_c = ty.baseContainer() orelse return null;
+    const ct: ContainerTarget = .{ .doc_id = base_c.doc_id, .scope = base_c.scope };
     if (ct.scope == .root) return .{ .file_root = ct.doc_id };
 
     const c_idx = try self.ensureIndex(ct.doc_id);
@@ -1883,7 +1998,13 @@ fn locateLeadingDotToken(tree: *const Ast, byte_offset: u32) ?Ast.TokenIndex {
     if (dot_tok == 0) return null;
     const prev_tag = tree.tokenTag(dot_tok - 1);
     switch (prev_tag) {
-        .identifier, .r_bracket, .r_brace, .question_mark, .asterisk, .period_asterisk => return null,
+        .identifier => {
+            // Allow `break :label .tag`; reject member access `obj.field`.
+            if (!(dot_tok >= 3 and tree.tokenTag(dot_tok - 2) == .colon and tree.tokenTag(dot_tok - 3) == .keyword_break)) {
+                return null;
+            }
+        },
+        .r_bracket, .r_brace, .question_mark, .asterisk, .period_asterisk => return null,
         .r_paren => {
             // Only allow `)` before `.tag` if it closes `if (...)` / `while (...)` rather than a call `f().x`.
             const lp = findMatchingLParen(tree, dot_tok - 1) orelse return null;
@@ -2000,6 +2121,57 @@ fn resolveExpectedTypeAtDot(
         .keyword_try => {
             // `const x: T = try .init(...)` -> inherit expected type from before `try`.
             return try resolveExpectedTypeAtDot(self, doc_id, scope, prev, depth + 1);
+        },
+
+        .keyword_orelse => {
+            // `const u: User = opt orelse .{ .id = 1 }` or `opt_mode orelse .fast`
+            const lhs = try resolveExprTypeBeforeToken(self, doc_id, scope, prev, depth + 1);
+            const unwrapped = lhs.ty.unwrapOptional();
+            if (unwrapped != .unknown) return unwrapped;
+            return null;
+        },
+
+        .keyword_catch => {
+            const lhs = try resolveExprTypeBeforeToken(self, doc_id, scope, prev, depth + 1);
+            const unwrapped = lhs.ty.unwrapErrorUnion();
+            if (unwrapped != .unknown) return unwrapped;
+            return null;
+        },
+
+        .pipe => {
+            // `expr catch |err| .fallback`
+            var scan = prev;
+            while (scan > 0) {
+                scan -= 1;
+                const st = tree.tokenTag(scan);
+                if (st == .pipe) {
+                    if (scan > 0 and tree.tokenTag(scan - 1) == .keyword_catch) {
+                        const lhs = try resolveExprTypeBeforeToken(self, doc_id, scope, scan - 1, depth + 1);
+                        const unwrapped = lhs.ty.unwrapErrorUnion();
+                        if (unwrapped != .unknown) return unwrapped;
+                    }
+                    break;
+                }
+                if (st != .identifier and st != .asterisk) break;
+            }
+            return null;
+        },
+
+        .identifier => {
+            // `break :blk .tag` -> inherit expected type from before `blk: { ... }`.
+            if (prev >= 2 and tree.tokenTag(prev - 1) == .colon and tree.tokenTag(prev - 2) == .keyword_break) {
+                const label = stripQuotedIdent(tree.tokenSlice(prev));
+                var scan = prev - 2;
+                while (scan > 0) {
+                    scan -= 1;
+                    if (tree.tokenTag(scan) == .colon and scan > 0 and tree.tokenTag(scan - 1) == .identifier) {
+                        if (std.mem.eql(u8, stripQuotedIdent(tree.tokenSlice(scan - 1)), label)) {
+                            return try resolveExpectedTypeAtDot(self, doc_id, scope, scan - 1, depth + 1);
+                        }
+                    }
+                }
+            }
+            return null;
         },
 
         .ampersand => {
@@ -2277,12 +2449,7 @@ fn resolveFnParamType(self: *Store, sym: SymbolRef, param_index: u32, depth: u8)
     const tree = try self.ensureAst(sym.doc_id);
     const index = try self.ensureIndex(sym.doc_id);
     const decl = index.decls[@backingInt(sym.decl_index)];
-    if (decl.kind != .function) return null;
-
-    const proto_node = if (tree.nodeTag(decl.node) == .fn_decl)
-        tree.nodeData(decl.node).node_and_node[0]
-    else
-        decl.node;
+    const proto_node = declCallableProtoNode(tree, decl) orelse return null;
 
     var pbuf: [1]Ast.Node.Index = undefined;
     const proto = tree.fullFnProto(&pbuf, proto_node) orelse return null;
@@ -2364,9 +2531,13 @@ fn resolveTypeTokensWithEnv(
         cur += 1;
     }
 
-    // Handle leading pointer / slice / array prefixes (`*const T`, `[]const T`, `[N]T`).
+    // Handle leading pointer / slice / array prefixes (`*const T`, `[]const T`, `[*]T`, `[*c]T`, `[N]T`).
+    var prefix_kind: ?Store.PtrKind = null;
+    var prefix_array_len: ?u32 = null;
+    var is_array_prefix = false;
     if (cur < end_tok and tree.tokenTag(cur) == .asterisk) {
         is_ptr = true;
+        prefix_kind = .single;
         cur += 1;
         while (cur < end_tok and (tree.tokenTag(cur) == .keyword_const or tree.tokenTag(cur) == .keyword_volatile or tree.tokenTag(cur) == .keyword_allowzero)) {
             if (tree.tokenTag(cur) == .keyword_const) is_const_ptr = true;
@@ -2374,6 +2545,7 @@ fn resolveTypeTokensWithEnv(
         }
     } else if (cur < end_tok and tree.tokenTag(cur) == .l_bracket) {
         is_slice = true;
+        const lb_tok = cur;
         var bdepth: i32 = 0;
         while (cur < end_tok) : (cur += 1) {
             if (tree.tokenTag(cur) == .l_bracket) bdepth += 1 else if (tree.tokenTag(cur) == .r_bracket) {
@@ -2382,6 +2554,23 @@ fn resolveTypeTokensWithEnv(
                     cur += 1;
                     break;
                 }
+            }
+        }
+        const rb_tok = cur - 1;
+        if (lb_tok + 1 == rb_tok or (lb_tok + 1 < rb_tok and tree.tokenTag(lb_tok + 1) == .colon)) {
+            prefix_kind = .slice;
+        } else if (lb_tok + 1 < rb_tok and tree.tokenTag(lb_tok + 1) == .asterisk) {
+            if (lb_tok + 2 < rb_tok and tree.tokenTag(lb_tok + 2) == .identifier and
+                std.mem.eql(u8, tree.tokenSlice(lb_tok + 2), "c"))
+            {
+                prefix_kind = .c;
+            } else {
+                prefix_kind = .many;
+            }
+        } else {
+            is_array_prefix = true;
+            if (lb_tok + 1 < rb_tok and tree.tokenTag(lb_tok + 1) == .number_literal) {
+                prefix_array_len = std.fmt.parseInt(u32, tree.tokenSlice(lb_tok + 1), 0) catch null;
             }
         }
         while (cur < end_tok and (tree.tokenTag(cur) == .keyword_const or tree.tokenTag(cur) == .keyword_volatile or tree.tokenTag(cur) == .keyword_allowzero)) {
@@ -2395,7 +2584,7 @@ fn resolveTypeTokensWithEnv(
     var ty: ResolvedType = .unknown;
     const first_tag = tree.tokenTag(cur);
     if (first_tag == .identifier) {
-        const name = tree.tokenSlice(cur);
+        const name = stripQuotedIdent(tree.tokenSlice(cur));
         if (env_id != .none) {
             if (self.lookupTypeEnv(env_id, name)) |bval| {
                 if (bval == .type_val) ty = bval.type_val;
@@ -2479,7 +2668,7 @@ fn resolveTypeTokensWithEnv(
         } else if (tag == .period and cur + 1 < end_tok and tree.tokenTag(cur + 1) == .identifier) {
             const target = ty.containerTarget() orelse return .unknown;
             const tidx = try self.ensureIndex(target.doc_id);
-            const member_name = tree.tokenSlice(cur + 1);
+            const member_name = stripQuotedIdent(tree.tokenSlice(cur + 1));
             const mdecl = lookupMember(tidx, target.scope, member_name) orelse return .unknown;
             ty = try resolveDeclTypeWithEnv(self, target.doc_id, mdecl, target.env_id, depth + 1);
             cur += 2;
@@ -2490,26 +2679,29 @@ fn resolveTypeTokensWithEnv(
 
     if (is_slice or is_ptr) {
         switch (ty) {
-            .container => |c| {
-                ty = .{ .pointer_to_container = .{
-                    .doc_id = c.doc_id,
-                    .scope = c.scope,
-                    .name = c.name,
-                    .is_slice = is_slice,
-                    .is_const = is_const_ptr,
-                    .env_id = c.env_id,
-                } };
+            .container, .modified => {
+                if (is_array_prefix) {
+                    ty = ty.wrapArray(prefix_array_len);
+                } else if (prefix_kind) |pk| {
+                    ty = ty.wrapPtr(pk, is_const_ptr);
+                }
             },
             .primitive => {
-                // Preserve exact source slice when available (e.g. `[]const u8`).
-                const start_byte = tree.tokenStart(start_tok);
-                const last_tok = end_tok - 1;
-                const end_byte = tree.tokenStart(last_tok) + @as(u32, @intCast(tree.tokenSlice(last_tok).len));
-                if (end_byte > start_byte and end_byte <= tree.source.len and end_byte - start_byte <= 64) {
-                    const raw = std.mem.trim(u8, tree.source[start_byte..end_byte], " \t\r\n");
-                    if (std.mem.findScalar(u8, raw, '\n') == null) {
-                        ty = .{ .primitive = raw };
+                if (env_id == .none and !is_opt and !is_eu) {
+                    const start_byte = tree.tokenStart(start_tok);
+                    const last_tok = end_tok - 1;
+                    const end_byte = tree.tokenStart(last_tok) + @as(u32, @intCast(tree.tokenSlice(last_tok).len));
+                    if (end_byte > start_byte and end_byte <= tree.source.len and end_byte - start_byte <= 64) {
+                        const raw = std.mem.trim(u8, tree.source[start_byte..end_byte], " \t\r\n");
+                        if (std.mem.findScalar(u8, raw, '\n') == null) {
+                            return .{ .primitive = raw };
+                        }
                     }
+                }
+                if (is_array_prefix) {
+                    ty = ty.wrapArray(prefix_array_len);
+                } else if (prefix_kind) |pk| {
+                    ty = ty.wrapPtr(pk, is_const_ptr);
                 }
             },
             else => {},
@@ -2517,15 +2709,10 @@ fn resolveTypeTokensWithEnv(
     }
 
     if (is_opt) {
-        if (ty == .container) {
-            const c = ty.container;
-            ty = .{ .optional_of_container = .{ .doc_id = c.doc_id, .scope = c.scope, .name = c.name, .env_id = c.env_id } };
-        }
-    } else if (is_eu) {
-        if (ty == .container) {
-            const c = ty.container;
-            ty = .{ .error_union_of_container = .{ .doc_id = c.doc_id, .scope = c.scope, .name = c.name, .env_id = c.env_id } };
-        }
+        ty = ty.wrapOptional();
+    }
+    if (is_eu) {
+        ty = ty.wrapErrorUnion();
     }
     return ty;
 }
@@ -2692,8 +2879,8 @@ fn resolveExprTypeBeforeTokenWithEnv(
                     std.mem.eql(u8, bname, "@ptrCast"))
                 {
                     var inner = try resolveExprTypeBeforeTokenWithEnv(self, doc_id, scope, env_id, prev, depth + 1);
-                    if (std.mem.eql(u8, bname, "@constCast") and inner.ty == .pointer_to_container) {
-                        inner.ty.pointer_to_container.is_const = false;
+                    if (std.mem.eql(u8, bname, "@constCast")) {
+                        inner.ty = inner.ty.setTopPtrConst(false);
                     }
                     builtin_base = inner;
                     break;
@@ -2720,7 +2907,7 @@ fn resolveExprTypeBeforeTokenWithEnv(
         } else if (ptag == .r_bracket) {
             const lb = findMatchingLBracket(tree, prev) orelse break;
             if (pending_len < pending_ops.len) {
-                pending_ops[pending_len] = .index;
+                pending_ops[pending_len] = if (bracketRangeHasSliceEllipsis(tree, lb, prev)) .slice else .index;
                 pending_len += 1;
             }
             cur_tok = lb;
@@ -2783,10 +2970,31 @@ fn resolveExprTypeBeforeTokenWithEnv(
         const md = tidx.decls[@backingInt(m_decl)];
         const m_ty = try resolveDeclTypeWithEnv(self, target.doc_id, m_decl, target.env_id, depth + 1);
         const m_is_ns = try isDeclTypeOrNamespace(self, target.doc_id, md, depth + 1);
-        cur_res = try applyPostfixOps(self, doc_id, scope, env_id, .{ .ty = m_ty, .is_namespace_or_type = m_is_ns }, prev_is_value_recv, seg.ops[0..seg.ops_len], depth + 1);
+        const is_actual_method = prev_is_value_recv and md.kind == .function;
+        cur_res = try applyPostfixOps(self, doc_id, scope, env_id, .{ .ty = m_ty, .is_namespace_or_type = m_is_ns }, is_actual_method, seg.ops[0..seg.ops_len], depth + 1);
     }
 
     return cur_res;
+}
+
+fn bracketRangeHasSliceEllipsis(tree: *const Ast, lb_tok: Ast.TokenIndex, rb_tok: Ast.TokenIndex) bool {
+    var pdepth: i32 = 0;
+    var bdepth: i32 = 0;
+    var cdepth: i32 = 0;
+    var cur = lb_tok + 1;
+    while (cur < rb_tok) : (cur += 1) {
+        switch (tree.tokenTag(cur)) {
+            .l_paren => pdepth += 1,
+            .r_paren => pdepth -= 1,
+            .l_bracket => bdepth += 1,
+            .r_bracket => bdepth -= 1,
+            .l_brace => cdepth += 1,
+            .r_brace => cdepth -= 1,
+            .ellipsis2 => if (pdepth == 0 and bdepth == 0 and cdepth == 0) return true,
+            else => {},
+        }
+    }
+    return false;
 }
 
 fn applyPostfixOps(
@@ -2867,6 +3075,10 @@ fn applyPostfixOps(
             },
             .index => {
                 res.ty = res.ty.elemType();
+                res.is_namespace_or_type = false;
+            },
+            .slice => {
+                res.ty = res.ty.sliceType();
                 res.is_namespace_or_type = false;
             },
             .deref => {
@@ -3073,20 +3285,16 @@ pub fn getFnSignatureInfo(
     const tree = try self.ensureAst(sym.doc_id);
     const index = try self.ensureIndex(sym.doc_id);
     const decl = index.decls[@backingInt(sym.decl_index)];
-    if (decl.kind != .function) return null;
-
-    const proto_node = if (tree.nodeTag(decl.node) == .fn_decl)
-        tree.nodeData(decl.node).node_and_node[0]
-    else
-        decl.node;
+    const proto_node = declCallableProtoNode(tree, decl) orelse return null;
 
     var pbuf: [1]Ast.Node.Index = undefined;
     const proto = tree.fullFnProto(&pbuf, proto_node) orelse return null;
 
     var params: std.ArrayList(ParamInfo) = .empty;
+    const eval_scope = decl.body_scope.unwrap() orelse decl.scope;
     var it = proto.iterate(tree);
     while (it.next()) |p| {
-        const pname: ?[]const u8 = if (p.name_token) |nt| try arena.dupe(u8, tree.tokenSlice(nt)) else null;
+        const pname: ?[]const u8 = if (p.name_token) |nt| try arena.dupe(u8, stripQuotedIdent(tree.tokenSlice(nt))) else null;
         const is_comptime = if (p.comptime_noalias) |t| tree.tokenTag(t) == .keyword_comptime else false;
         const is_anytype = if (p.anytype_ellipsis3) |t| tree.tokenTag(t) == .keyword_anytype else false;
         const raw_ty: []const u8 = if (p.type_expr) |te|
@@ -3095,9 +3303,20 @@ pub fn getFnSignatureInfo(
             tree.tokenSlice(ae)
         else
             "";
+        var formatted_ty: []const u8 = try collapseWhitespace(arena, raw_ty);
+        if (sym.env_id != .none and !is_comptime) {
+            if (p.type_expr) |te| {
+                if (typeExprReferencesBoundParam(self, tree, te, sym.env_id)) {
+                    const resolved_param_ty = try resolveExprTypeWithEnv(self, sym.doc_id, eval_scope, te, sym.env_id, 1);
+                    if (resolved_param_ty.formatBrief(arena)) |instantiated| {
+                        formatted_ty = instantiated;
+                    }
+                }
+            }
+        }
         try params.append(arena, .{
             .name = pname,
-            .type_text = try collapseWhitespace(arena, raw_ty),
+            .type_text = formatted_ty,
             .is_comptime = is_comptime,
             .is_anytype = is_anytype,
         });
@@ -3113,6 +3332,19 @@ pub fn getFnSignatureInfo(
         .params = params.items,
         .is_method_call = is_method_call and params.items.len > 0,
     };
+}
+
+fn typeExprReferencesBoundParam(self: *const Store, tree: *const Ast, type_node: Ast.Node.Index, env_id: TypeEnvId) bool {
+    const first = tree.firstToken(type_node);
+    const last = tree.lastToken(type_node);
+    var tok = first;
+    while (tok <= last and tok < tree.tokens.len) : (tok += 1) {
+        if (tree.tokenTag(tok) == .identifier) {
+            const ident = stripQuotedIdent(tree.tokenSlice(tok));
+            if (self.lookupTypeEnv(env_id, ident) != null) return true;
+        }
+    }
+    return false;
 }
 
 fn collapseWhitespace(arena: Allocator, raw: []const u8) ![]u8 {
@@ -3152,7 +3384,7 @@ pub fn resolveCalleeBeforeLParen(
                 const dot_off = tree.tokenStart(lparen_tok - 2);
                 if (try resolveExpectedEnumTargetDepth(self, doc_id, dot_off, depth + 1)) |et| {
                     const tidx = try self.ensureIndex(et.doc_id);
-                    const fname = tree.tokenSlice(lparen_tok - 1);
+                    const fname = stripQuotedIdent(tree.tokenSlice(lparen_tok - 1));
                     if (lookupMemberForEnumTarget(tidx, et, fname)) |mdecl| {
                         const mty = try resolveDeclTypeWithEnv(self, et.doc_id, mdecl, et.env_id, depth + 1);
                         if (mty == .function) {
@@ -3168,11 +3400,19 @@ pub fn resolveCalleeBeforeLParen(
         },
     };
 
-    // Determine whether this is a method call `value.method(...)` vs namespace/free call.
+    // Determine whether this is a method call `value.method(...)` vs function-pointer field or namespace call.
     var is_method = false;
     if (lparen_tok >= 2 and tree.tokenTag(lparen_tok - 1) == .identifier and tree.tokenTag(lparen_tok - 2) == .period) {
         const recv_res = try resolveExprTypeBeforeToken(self, doc_id, scope, lparen_tok - 2, depth + 1);
-        is_method = !recv_res.is_namespace_or_type and recv_res.ty != .unknown;
+        if (!recv_res.is_namespace_or_type and recv_res.ty != .unknown) {
+            const member_name = stripQuotedIdent(tree.tokenSlice(lparen_tok - 1));
+            if (recv_res.ty.containerTarget()) |recv_ct| {
+                const ridx = try self.ensureIndex(recv_ct.doc_id);
+                if (lookupMember(ridx, recv_ct.scope, member_name)) |m_idx| {
+                    is_method = ridx.decls[@backingInt(m_idx)].kind == .function;
+                }
+            }
+        }
     }
 
     return .{
@@ -3347,7 +3587,7 @@ const comptime_eval = struct {
 
         switch (tag) {
             .identifier => {
-                const name = tree.tokenSlice(tree.nodeMainToken(node));
+                const name = Store.stripQuotedIdent(tree.tokenSlice(tree.nodeMainToken(node)));
                 if (env_id != .none) {
                     if (ws.lookupTypeEnv(env_id, name)) |bval| {
                         return switch (bval) {
@@ -3388,6 +3628,39 @@ const comptime_eval = struct {
                 .node = node,
                 .env_id = env_id,
             } },
+
+            .field_access => {
+                const pair = tree.nodeData(node).node_and_token;
+                const raw_field = tree.tokenSlice(pair[1]);
+                if (try resolveTypeInfoFieldAccess(ws, doc_id, scope, env_id, pair[0], raw_field, depth + 1)) |ti_ty| {
+                    return .{ .type_val = ti_ty };
+                }
+                const fname = Store.stripQuotedIdent(raw_field);
+                if (try resolveStructLitRef(ws, doc_id, scope, env_id, pair[0], depth + 1)) |sl| {
+                    if (try lookupStructLitField(ws, sl, fname)) |val_node| {
+                        return try eval(ws, sl.doc_id, sl.scope, sl.env_id, val_node, depth + 1, budget);
+                    }
+                }
+                const lhs_ty = try sema.resolveExprTypeWithEnv(ws, doc_id, scope, pair[0], env_id, depth + 1);
+                if (lhs_ty.containerTarget()) |ct| {
+                    const tidx = try ws.ensureIndex(ct.doc_id);
+                    if (Store.lookupMember(tidx, ct.scope, fname)) |mdecl| {
+                        const md = tidx.decls[@backingInt(mdecl)];
+                        if (md.kind == .container_field or md.kind == .variable) return .unknown;
+                        if (md.kind == .constant or md.kind == .enum_field) {
+                            if (md.init_node.unwrap()) |init_n| {
+                                const cv = try eval(ws, ct.doc_id, md.scope, ct.env_id, init_n, depth + 1, budget);
+                                if (cv != .unknown) return cv;
+                            }
+                        }
+                        if (try sema.isDeclTypeOrNamespace(ws, ct.doc_id, md, depth + 1)) {
+                            const mty = try sema.resolveDeclTypeWithEnv(ws, ct.doc_id, mdecl, ct.env_id, depth + 1);
+                            if (mty != .unknown) return .{ .type_val = mty };
+                        }
+                    }
+                }
+                return .unknown;
+            },
 
             .number_literal => {
                 const raw = tree.tokenSlice(tree.nodeMainToken(node));
@@ -3704,7 +3977,7 @@ const comptime_eval = struct {
                 return try resolveStructLitRef(ws, doc_id, scope, env_id, params[0], depth + 1);
             },
             .identifier => {
-                const name = tree.tokenSlice(tree.nodeMainToken(node));
+                const name = Store.stripQuotedIdent(tree.tokenSlice(tree.nodeMainToken(node)));
                 if (env_id != .none) {
                     if (ws.lookupTypeEnv(env_id, name)) |bval| {
                         if (bval == .struct_lit) return bval.struct_lit;
@@ -3757,15 +4030,18 @@ const comptime_eval = struct {
         return if (params.len == 1) params[0] else null;
     }
 
-    /// Classifies a `ResolvedType` into its Zig `std.builtin.Type` active tag name.
+    /// Classifies a `ResolvedType` into its Zig `std.lang.Type` active tag name.
     pub fn classifyTypeInfoTag(ws: *Store, ty: ResolvedType) Allocator.Error!?[]const u8 {
         return switch (ty) {
             .unknown => null,
             .function => "fn",
             .field_enum_of, .decl_enum_of => "enum",
-            .error_union_of_container => "error_union",
-            .optional_of_container => "optional",
-            .pointer_to_container => "pointer",
+            .modified => |m| if (m.mods_len == 0) null else switch (m.top()) {
+                .error_union => "error_union",
+                .optional => "optional",
+                .ptr => "pointer",
+                .array => "array",
+            },
             .container => |c| blk: {
                 const tidx = try ws.ensureIndex(c.doc_id);
                 const sc = tidx.scopes[@backingInt(c.scope)];
@@ -3865,12 +4141,7 @@ const comptime_eval = struct {
         if (!is_inferred_eu) return ret_ty;
 
         return switch (ret_ty) {
-            .container => |c| .{ .error_union_of_container = .{
-                .doc_id = c.doc_id,
-                .scope = c.scope,
-                .name = c.name,
-                .env_id = c.env_id,
-            } },
+            .container, .modified => ret_ty.wrapErrorUnion(),
             .primitive => |p| blk: {
                 if (std.mem.findScalar(u8, p, '!') != null) break :blk ret_ty;
                 // Slice exact `!RetType` directly out of `ftree.source` (zero allocation!).
@@ -3958,7 +4229,7 @@ const comptime_eval = struct {
             }
             const ty = try sema.resolveExprTypeWithEnv(ws, doc_id, scope, target_expr, env_id, depth + 1);
             const un = ty.unwrapOptional();
-            return if (!un.eql(ty) or ty == .optional_of_container) un else null;
+            return if (!un.eql(ty)) un else null;
         }
         if (std.mem.eql(u8, variant, "error_union") and std.mem.eql(u8, prop, "payload")) {
             if (ttag == .error_union) {
@@ -3967,7 +4238,7 @@ const comptime_eval = struct {
             }
             const ty = try sema.resolveExprTypeWithEnv(ws, doc_id, scope, target_expr, env_id, depth + 1);
             const un = ty.unwrapErrorUnion();
-            return if (!un.eql(ty) or ty == .error_union_of_container) un else null;
+            return if (!un.eql(ty)) un else null;
         }
         if (std.mem.eql(u8, variant, "enum") and std.mem.eql(u8, prop, "tag_type")) {
             const ty = try sema.resolveExprTypeWithEnv(ws, doc_id, scope, target_expr, env_id, depth + 1);
@@ -4016,7 +4287,7 @@ const comptime_eval = struct {
         const tree = try ws.ensureAst(doc_id);
         const index = try ws.ensureIndex(doc_id);
         if (tree.nodeTag(lhs_node) != .identifier) return null;
-        const name = tree.tokenSlice(tree.nodeMainToken(lhs_node));
+        const name = Store.stripQuotedIdent(tree.tokenSlice(tree.nodeMainToken(lhs_node)));
         const didx = Store.lookupInScopeChain(index, scope, name) orelse return null;
         const decl = index.decls[@backingInt(didx)];
         if (decl.kind != .capture) return null;
@@ -4035,7 +4306,7 @@ const comptime_eval = struct {
         }
         if (std.mem.eql(u8, prop, "child")) {
             const un_opt = target_ty.unwrapOptional();
-            if (!un_opt.eql(target_ty) or target_ty == .optional_of_container) return un_opt;
+            if (!un_opt.eql(target_ty)) return un_opt;
             const dr = target_ty.deref();
             if (dr != .unknown) return dr;
             const el = target_ty.elemType();
@@ -4135,11 +4406,7 @@ const comptime_eval = struct {
     ) Allocator.Error!ResolvedType {
         if (std.mem.eql(u8, callee_name, "FieldEnum")) {
             if (arg_ty.containerTarget()) |ct| {
-                const cname = switch (arg_ty) {
-                    .container => |c| c.name,
-                    .pointer_to_container => |p| p.name,
-                    else => null,
-                } orelse ws.containerName(ct.doc_id, ct.scope);
+                const cname = (if (arg_ty.baseContainer()) |bc| bc.name else null) orelse ws.containerName(ct.doc_id, ct.scope);
                 return .{ .field_enum_of = .{
                     .doc_id = ct.doc_id,
                     .scope = ct.scope,
@@ -4152,11 +4419,7 @@ const comptime_eval = struct {
 
         if (std.mem.eql(u8, callee_name, "DeclEnum")) {
             if (arg_ty.containerTarget()) |ct| {
-                const cname = switch (arg_ty) {
-                    .container => |c| c.name,
-                    .pointer_to_container => |p| p.name,
-                    else => null,
-                } orelse ws.containerName(ct.doc_id, ct.scope);
+                const cname = (if (arg_ty.baseContainer()) |bc| bc.name else null) orelse ws.containerName(ct.doc_id, ct.scope);
                 return .{ .decl_enum_of = .{
                     .doc_id = ct.doc_id,
                     .scope = ct.scope,
@@ -4168,21 +4431,13 @@ const comptime_eval = struct {
         }
 
         if (std.mem.eql(u8, callee_name, "Child") or std.mem.eql(u8, callee_name, "Elem")) {
-            return switch (arg_ty) {
-                .pointer_to_container => |p| if (p.is_slice) arg_ty.elemType() else arg_ty.deref(),
-                .optional_of_container => arg_ty.unwrapOptional(),
-                .error_union_of_container => arg_ty.unwrapErrorUnion(),
-                .primitive => blk: {
-                    const el = arg_ty.elemType();
-                    if (el != .unknown) break :blk el;
-                    const dr = arg_ty.deref();
-                    if (dr != .unknown) break :blk dr;
-                    const un = arg_ty.unwrapPayload();
-                    if (!un.eql(arg_ty)) break :blk un;
-                    break :blk .unknown;
-                },
-                else => .unknown,
-            };
+            const el = arg_ty.elemType();
+            if (el != .unknown) return el;
+            const dr = arg_ty.deref();
+            if (dr != .unknown) return dr;
+            const un = arg_ty.unwrapPayload();
+            if (!un.eql(arg_ty)) return un;
+            return .unknown;
         }
 
         if (std.mem.eql(u8, callee_name, "BackingInt")) {
@@ -4287,32 +4542,8 @@ const comptime_eval = struct {
         const field_decl = Store.lookupMember(elem_idx, elem_ct.scope, field_name) orelse return null;
         const fty = try sema.resolveDeclTypeWithEnv(ws, elem_ct.doc_id, field_decl, elem_ct.env_id, depth + 1);
         return switch (fty) {
-            .container => |c| .{ .pointer_to_container = .{
-                .doc_id = c.doc_id,
-                .scope = c.scope,
-                .name = c.name,
-                .is_slice = true,
-                .is_const = false,
-                .env_id = c.env_id,
-            } },
-            .primitive => |p| if (Store.wrapPrimitiveSlice(p, false)) |s| .{ .primitive = s } else null,
-            .pointer_to_container => |p| .{ .pointer_to_container = .{
-                .doc_id = p.doc_id,
-                .scope = p.scope,
-                .name = p.name,
-                .is_slice = true,
-                .is_const = p.is_const,
-                .env_id = p.env_id,
-            } },
-            .optional_of_container => |c| .{ .pointer_to_container = .{
-                .doc_id = c.doc_id,
-                .scope = c.scope,
-                .name = c.name,
-                .is_slice = true,
-                .is_const = false,
-                .elem_optional = true,
-                .env_id = c.env_id,
-            } },
+            .container, .modified => fty.wrapSlice(false),
+            .primitive => |p| if (Store.wrapPrimitiveSlice(p, false)) |s| .{ .primitive = s } else fty.wrapSlice(false),
             else => null,
         };
     }

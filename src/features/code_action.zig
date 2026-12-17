@@ -621,32 +621,8 @@ fn actionKindAllowed(only_kinds: []const []const u8, target: []const u8) bool {
     return requestsActionKind(only_kinds, target);
 }
 
-/// Finds the line immediately after the file's top-level import/alias block (for inserting new imports/aliases).
 fn findTopImportInsertPos(doc: *const Workspace.Document, tree: *const Ast) Transport.Position {
-    var last_import_line: ?u32 = null;
-    for (tree.rootDecls()) |decl_node| {
-        if (extractTopLevelImportDecl(doc, tree, decl_node)) |item| {
-            last_import_line = item.end_line;
-        } else if (last_import_line != null) {
-            break;
-        }
-    }
-    if (last_import_line) |ll| {
-        if (ll + 1 < doc.line_index.lineCount()) {
-            return .{ .line = ll + 1, .character = 0 };
-        }
-        return doc.line_index.byteOffsetToPosition(doc.source, @intCast(doc.source.len));
-    }
-    // Skip leading `//!` module doc comments so inserted imports stay valid Zig.
-    var line: u32 = 0;
-    const lc = doc.line_index.lineCount();
-    while (line < lc) : (line += 1) {
-        const s = doc.line_index.line_starts[line];
-        const e: u32 = if (line + 1 < lc) doc.line_index.line_starts[line + 1] else @intCast(doc.source.len);
-        const trimmed = std.mem.trimStart(u8, doc.source[s..e], " \t");
-        if (!std.mem.startsWith(u8, trimmed, "//!")) break;
-    }
-    return .{ .line = line, .character = 0 };
+    return common.findTopImportInsertPos(doc, tree);
 }
 
 /// `#3294`: Unnest qualified identifier (`std.mem.Allocator` -> `const Allocator = std.mem.Allocator;`).
@@ -1143,7 +1119,7 @@ fn extractTopLevelImportDecl(
     }
     const vd = tree.fullVarDecl(node) orelse return null;
     const init_n = vd.ast.init_node.unwrap() orelse return null;
-    const imp = Workspace.extractImportSpecifier(tree, init_n) orelse return null;
+    const imp = common.extractImportSpecifierUnwrapped(tree, init_n) orelse return null;
 
     const first_tok = tree.firstToken(node);
     const last_tok = tree.lastToken(node);
@@ -1333,8 +1309,9 @@ fn isConstValueReceiver(
         if (Workspace.lookupInScopeChain(index, scope, name)) |didx| {
             const decl = index.decls[@backingInt(didx)];
             const ty = try ws.resolveDeclType(doc_id, didx);
+            if (ty.isTopConstPtr()) return true;
             return switch (ty) {
-                .pointer_to_container => |p| p.is_const,
+                .modified => |m| if (m.mods_len > 0 and m.top() == .ptr) false else decl.kind != .variable,
                 else => decl.kind != .variable,
             };
         }

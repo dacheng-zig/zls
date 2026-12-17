@@ -55,6 +55,7 @@ pub fn build(b: *std.Build) void {
     const check_step = b.step("check", "Type-check without emitting binaries");
     check_step.dependOn(&exe.step);
     check_step.dependOn(&lib_tests.step);
+    check_step.dependOn(&exe_tests.step);
 
     const fmt_step = b.step("fmt", "Format Zig source files");
     const fmt = b.addFmt(.{

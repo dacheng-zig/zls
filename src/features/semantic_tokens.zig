@@ -100,7 +100,8 @@ fn encodeSemanticTokenSlice(
     if (first_tok >= end_tok) return .{ .data = &.{} };
 
     var data: std.ArrayList(u32) = .empty;
-    try data.ensureTotalCapacity(arena, @min(end_tok - first_tok, 512) * 5);
+    const init_tokens: usize = @min(end_tok - first_tok, 512);
+    try data.ensureTotalCapacity(arena, init_tokens * 5);
     var decl_cache: DeclClassCache = .empty;
     var recv_cache: RecvClassCache = .empty;
     var prev_line: u32 = 0;

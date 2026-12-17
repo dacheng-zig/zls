@@ -89,13 +89,20 @@ global_cache_dir: ?[]u8 = null,
 lifecycle: Lifecycle = .uninitialized,
 client_snippet_support: bool = false,
 client_pull_diagnostics: bool = false,
+client_diag_refresh_support: bool = false,
+client_work_done_progress: bool = false,
 bsp_gen: u64 = 0,
 config_epoch: u64 = 1,
 next_server_req_id: i64 = 1,
+next_progress_token: u64 = 1,
 
 workspace_folders: std.ArrayList([]u8) = .empty,
 warmed_roots: std.StringHashMapUnmanaged(void) = .empty,
 root_epochs: std.StringHashMapUnmanaged(u64) = .empty,
+root_save_seqs: std.StringHashMapUnmanaged(u64) = .empty,
+saved_doc_hashes: std.AutoHashMapUnmanaged(Workspace.DocId, u64) = .empty,
+published_closed_uris: std.StringHashMapUnmanaged(void) = .empty,
+active_root_progress: std.StringHashMapUnmanaged(u64) = .empty,
 
 sync_pool: BspSessionPool = .{},
 compiler_diags_by_root: std.ArrayList(RootCompilerDiags) = .empty,
@@ -176,6 +183,16 @@ pub fn deinit(self: *Server) void {
     var re_it = self.root_epochs.keyIterator();
     while (re_it.next()) |k| self.gpa.free(k.*);
     self.root_epochs.deinit(self.gpa);
+    var rs_it = self.root_save_seqs.keyIterator();
+    while (rs_it.next()) |k| self.gpa.free(k.*);
+    self.root_save_seqs.deinit(self.gpa);
+    self.saved_doc_hashes.deinit(self.gpa);
+    var pcu_it = self.published_closed_uris.keyIterator();
+    while (pcu_it.next()) |k| self.gpa.free(k.*);
+    self.published_closed_uris.deinit(self.gpa);
+    var arp_it = self.active_root_progress.keyIterator();
+    while (arp_it.next()) |k| self.gpa.free(k.*);
+    self.active_root_progress.deinit(self.gpa);
     self.config.deinit(self.gpa);
     if (self.zig_exe) |p| self.gpa.free(p);
     if (self.lib_dir) |p| self.gpa.free(p);
@@ -219,6 +236,132 @@ fn bumpRootEpoch(self: *Server, root_dir: []const u8) u64 {
         return 1;
     };
     return 1;
+}
+
+fn currentRootSaveSeq(self: *const Server, root_dir: []const u8) u64 {
+    return self.root_save_seqs.get(root_dir) orelse 0;
+}
+
+fn bumpRootSaveSeq(self: *Server, root_dir: []const u8) u64 {
+    if (self.root_save_seqs.getPtr(root_dir)) |ptr| {
+        ptr.* += 1;
+        return ptr.*;
+    }
+    const dup = self.gpa.dupe(u8, root_dir) catch return 1;
+    self.root_save_seqs.put(self.gpa, dup, 1) catch {
+        self.gpa.free(dup);
+        return 1;
+    };
+    return 1;
+}
+
+fn beginWorkDoneProgress(self: *Server, title: []const u8, message: ?[]const u8) ?u64 {
+    if (!self.client_work_done_progress) return null;
+    const tok = self.next_progress_token;
+    self.next_progress_token += 1;
+    const req_id = self.next_server_req_id;
+    self.next_server_req_id += 1;
+    self.transport.writeRequest(.{ .integer = req_id }, "window/workDoneProgress/create", .{
+        .token = tok,
+    }) catch return null;
+    self.transport.writeNotification("$/progress", .{
+        .token = tok,
+        .value = .{
+            .kind = "begin",
+            .title = title,
+            .message = message,
+        },
+    }) catch {};
+    return tok;
+}
+
+fn endWorkDoneProgress(self: *Server, token: ?u64, message: ?[]const u8) void {
+    const tok = token orelse return;
+    self.transport.writeNotification("$/progress", .{
+        .token = tok,
+        .value = .{
+            .kind = "end",
+            .message = message,
+        },
+    }) catch {};
+}
+
+fn startRootProgress(self: *Server, root_dir: []const u8, run_check: bool) void {
+    if (!self.client_work_done_progress) return;
+    if (self.active_root_progress.contains(root_dir)) return;
+    const title = if (run_check) "zig build check" else "zig build configure";
+    const tok = self.beginWorkDoneProgress(title, std.Io.Dir.path.basename(root_dir)) orelse return;
+    const dup = self.gpa.dupe(u8, root_dir) catch {
+        self.endWorkDoneProgress(tok, null);
+        return;
+    };
+    self.active_root_progress.put(self.gpa, dup, tok) catch {
+        self.gpa.free(dup);
+        self.endWorkDoneProgress(tok, null);
+    };
+}
+
+fn finishRootProgress(self: *Server, root_dir: []const u8) void {
+    if (self.active_root_progress.fetchRemove(root_dir)) |kv| {
+        self.gpa.free(kv.key);
+        self.endWorkDoneProgress(kv.value, null);
+    }
+}
+
+fn finishAllRootProgress(self: *Server) void {
+    var it = self.active_root_progress.iterator();
+    while (it.next()) |entry| {
+        self.endWorkDoneProgress(entry.value_ptr.*, null);
+        self.gpa.free(entry.key_ptr.*);
+    }
+    self.active_root_progress.clearRetainingCapacity();
+}
+
+fn emitBuildFailureNotice(
+    self: *Server,
+    arena: Allocator,
+    diags: []const BuildHost.CompilerDiagnostic,
+    stderr_msg: ?[]const u8,
+) void {
+    for (diags) |cd| {
+        if (cd.file_path.len == 0 and cd.message.len > 0) {
+            const text = arena.print("zig build: {s}", .{cd.message}) catch return;
+            self.transport.writeNotification("window/showMessage", .{
+                .type = @as(u8, 1),
+                .message = text,
+            }) catch {};
+            return;
+        }
+    }
+    if (diags.len == 0) {
+        if (stderr_msg) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len > 0) {
+                const first_line_end = std.mem.findScalar(u8, trimmed, '\n') orelse @min(trimmed.len, 240);
+                const snippet = trimmed[0..@min(first_line_end, 240)];
+                const text = arena.print("zig build failed: {s}", .{snippet}) catch return;
+                self.transport.writeNotification("window/showMessage", .{
+                    .type = @as(u8, 1),
+                    .message = text,
+                }) catch {};
+            }
+        }
+    }
+}
+
+fn isDocDirtySinceSave(self: *const Server, doc: *const Workspace.Document) bool {
+    if (!doc.is_open) return false;
+    const saved_hash = self.saved_doc_hashes.get(doc.id) orelse return false;
+    return doc.content_hash != saved_hash;
+}
+
+fn compilerDiagsMentionPath(self: *const Server, abs_path: []const u8) bool {
+    for (self.compiler_diags_by_root.items) |entry| {
+        for (entry.diags) |cd| {
+            if (std.mem.eql(u8, cd.file_path, abs_path)) return true;
+        }
+    }
+    return false;
 }
 
 fn featureOptions(self: *const Server) Features.FeatureOptions {
@@ -362,42 +505,49 @@ pub fn run(self: *Server) !void {
 const ReaderThreadCtx = struct {
     in: *Io.Reader,
     gpa: Allocator,
-    worker: *BspWorker,
+    inbox: *EventInbox,
 };
 
 fn stdinReaderThreadMain(ctx: ReaderThreadCtx) void {
-    while (true) {
+    defer ctx.inbox.release();
+    while (!ctx.inbox.isClosed()) {
         const maybe_raw = Transport.readMessageAlloc(ctx.in, ctx.gpa) catch |err| {
-            ctx.worker.pushEvent(.{ .lsp_read_err = err });
+            ctx.inbox.pushEvent(.{ .lsp_read_err = err });
             return;
         };
         if (maybe_raw) |raw| {
-            ctx.worker.pushEvent(.{ .lsp_frame = raw });
+            ctx.inbox.pushLspFrame(raw);
         } else {
-            ctx.worker.pushEvent(.lsp_eof);
+            ctx.inbox.pushEvent(.lsp_eof);
             return;
         }
     }
 }
 
 fn runEventDriven(self: *Server, w: *BspWorker, req_arena_state: *std.heap.ArenaAllocator) !void {
-    w.resetReaderState();
-    var reader_thread = try std.Thread.spawn(.{}, stdinReaderThreadMain, .{ReaderThreadCtx{
+    const inbox = w.inbox;
+    inbox.reopenForRun();
+    inbox.retain();
+    var reader_thread = std.Thread.spawn(.{}, stdinReaderThreadMain, .{ReaderThreadCtx{
         .in = self.transport.in,
         .gpa = self.gpa,
-        .worker = w,
-    }});
+        .inbox = inbox,
+    }}) catch |err| {
+        inbox.release();
+        return err;
+    };
     var reader_eof = false;
     defer {
-        if (reader_eof or w.waitForReaderEof(50)) {
+        if (reader_eof or inbox.waitForReaderEof(50)) {
             reader_thread.join();
         } else {
+            inbox.close();
             reader_thread.detach();
         }
     }
 
     while (self.lifecycle != .exited_clean and self.lifecycle != .exited_abrupt) {
-        const ev = w.popEvent();
+        const ev = inbox.popEvent();
         const arena = req_arena_state.allocator();
         defer _ = req_arena_state.reset(.{ .retain_with_limit = 4 * 1024 * 1024 });
 
@@ -405,6 +555,11 @@ fn runEventDriven(self: *Server, w: *BspWorker, req_arena_state: *std.heap.Arena
             .lsp_frame => |raw| {
                 defer self.gpa.free(raw);
                 try self.processRawMessage(arena, raw);
+            },
+            .lsp_cancelled => |cid_val| {
+                var cid = cid_val;
+                defer cid.deinit(self.gpa);
+                self.transport.writeError(cid.asRequestId(), .request_cancelled, "Request cancelled") catch {};
             },
             .bsp_result => |res_val| {
                 var res = res_val;
@@ -461,11 +616,22 @@ fn applyWorkerResult(self: *Server, arena: Allocator, res: *WorkerResult) !void 
             _ = self.workspace.setModuleSource("builtin", "/<zls-virtual>/builtin.zig", b.source) catch {};
         },
         .build_snapshot => |*snap| {
-            if (snap.config_epoch != self.config_epoch) return;
-            if (self.currentRootEpoch(snap.root_dir) != snap.root_epoch) return;
+            if (snap.config_epoch != self.config_epoch) {
+                self.finishRootProgress(snap.root_dir);
+                return;
+            }
+            if (self.currentRootEpoch(snap.root_dir) != snap.root_epoch) {
+                self.finishRootProgress(snap.root_dir);
+                return;
+            }
 
             self.applyBuildGraphForRoot(arena, snap.root_dir, snap.in_memory, snap.modules, snap.scoped_imports);
-            if (snap.has_diagnostics and self.config.enable_bsp_on_save) {
+            const is_latest_save = snap.save_seq == self.currentRootSaveSeq(snap.root_dir);
+            if (is_latest_save) {
+                self.finishRootProgress(snap.root_dir);
+            }
+            if (snap.has_diagnostics and self.config.enable_bsp_on_save and is_latest_save) {
+                self.emitBuildFailureNotice(arena, snap.diagnostics, snap.stderr_message);
                 self.replaceCompilerDiagsForRoot(snap.root_dir, snap.diagnostics);
                 snap.diagnostics = &.{};
                 try self.notifyDiagnosticsUpdated(arena);
@@ -515,6 +681,7 @@ fn dispatch(self: *Server, arena: Allocator, obj: std.json.ObjectMap, req_id: ?T
         }
         self.lifecycle = .shutting_down;
         // Proactively release persistent BSP child processes during shutdown.
+        self.finishAllRootProgress();
         self.config_epoch += 1;
         if (self.worker) |w| {
             w.enqueueResetAll(self.config_epoch);
@@ -582,6 +749,9 @@ fn dispatch(self: *Server, arena: Allocator, obj: std.json.ObjectMap, req_id: ?T
     }
     if (std.mem.eql(u8, method, "textDocument/didClose")) {
         if (extractUriFromTextDocParam(params)) |uri| {
+            if (self.workspace.findByUri(uri)) |doc_id| {
+                _ = self.saved_doc_hashes.remove(doc_id);
+            }
             self.workspace.closeDocument(uri);
             if (!self.client_pull_diagnostics) {
                 try self.transport.writeNotification("textDocument/publishDiagnostics", Transport.PublishDiagnosticsParams{
@@ -590,6 +760,10 @@ fn dispatch(self: *Server, arena: Allocator, obj: std.json.ObjectMap, req_id: ?T
                 });
             }
         }
+        return;
+    }
+    if (std.mem.eql(u8, method, "workspace/didChangeWorkspaceFolders")) {
+        try self.handleDidChangeWorkspaceFolders(arena, params);
         return;
     }
     if (std.mem.eql(u8, method, "workspace/didChangeConfiguration")) {
@@ -995,7 +1169,16 @@ fn dispatch(self: *Server, arena: Allocator, obj: std.json.ObjectMap, req_id: ?T
             }
             break :blk Transport.uriToPath(arena, uri) catch null;
         };
-        try self.handleExecuteCommand(arena, id, cmd, target_path);
+        const test_filter: ?[]const u8 = blk: {
+            const p = params orelse break :blk null;
+            if (p != .object) break :blk null;
+            const args_v = p.object.get("arguments") orelse break :blk null;
+            if (args_v != .array or args_v.array.items.len < 2) break :blk null;
+            if (args_v.array.items[1] != .string) break :blk null;
+            const f = args_v.array.items[1].string;
+            break :blk if (f.len > 0) f else null;
+        };
+        try self.handleExecuteCommand(arena, id, cmd, target_path, test_filter);
         return;
     }
 
@@ -1041,9 +1224,11 @@ fn handleInitialize(self: *Server, arena: Allocator, req_id: ?Transport.RequestI
                     }
                 }
             }
-            // Negotiate client `snippetSupport` and pull-diagnostics capabilities.
+            // Negotiate client `snippetSupport`, pull-diagnostics, refreshSupport, and workDoneProgress.
             self.client_snippet_support = parseClientSnippetSupport(p.object);
             self.client_pull_diagnostics = parseClientPullDiagnostics(p.object);
+            self.client_diag_refresh_support = parseClientDiagRefreshSupport(p.object);
+            self.client_work_done_progress = parseClientWorkDoneProgress(p.object);
             // Apply optional `initializationOptions` into lean `Server.Config`.
             if (p.object.get("initializationOptions")) |init_opts| {
                 const cfg_chg = try self.applyConfigJson(init_opts);
@@ -1117,6 +1302,12 @@ fn handleInitialize(self: *Server, arena: Allocator, req_id: ?Transport.RequestI
                 .full = true,
                 .range = true,
             },
+            .workspace = .{
+                .workspaceFolders = .{
+                    .supported = true,
+                    .changeNotifications = true,
+                },
+            },
         },
         .serverInfo = .{
             .name = "zls",
@@ -1145,6 +1336,124 @@ fn parseClientPullDiagnostics(params_obj: std.json.ObjectMap) bool {
     if (td != .object) return false;
     const diag = td.object.get("diagnostic") orelse return false;
     return diag == .object;
+}
+
+fn parseClientDiagRefreshSupport(params_obj: std.json.ObjectMap) bool {
+    const caps = params_obj.get("capabilities") orelse return false;
+    if (caps != .object) return false;
+    const ws_caps = caps.object.get("workspace") orelse return false;
+    if (ws_caps != .object) return false;
+    const diag = ws_caps.object.get("diagnostics") orelse return false;
+    if (diag != .object) return false;
+    const rs = diag.object.get("refreshSupport") orelse return false;
+    return rs == .bool and rs.bool;
+}
+
+fn parseClientWorkDoneProgress(params_obj: std.json.ObjectMap) bool {
+    const caps = params_obj.get("capabilities") orelse return false;
+    if (caps != .object) return false;
+    const win = caps.object.get("window") orelse return false;
+    if (win != .object) return false;
+    const wdp = win.object.get("workDoneProgress") orelse return false;
+    return wdp == .bool and wdp.bool;
+}
+
+fn handleDidChangeWorkspaceFolders(self: *Server, arena: Allocator, params: ?std.json.Value) !void {
+    const p = params orelse return;
+    if (p != .object) return;
+    const ev = p.object.get("event") orelse return;
+    if (ev != .object) return;
+
+    var any_removed = false;
+    if (ev.object.get("removed")) |rem_v| {
+        if (rem_v == .array) {
+            for (rem_v.array.items) |folder| {
+                if (folder != .object) continue;
+                const u = folder.object.get("uri") orelse continue;
+                if (u != .string or u.string.len == 0) continue;
+                const path = Transport.uriToPath(arena, u.string) catch continue;
+                const norm = std.Io.Dir.path.resolve(arena, &.{path}) catch path;
+
+                var fi: usize = 0;
+                while (fi < self.workspace_folders.items.len) {
+                    if (std.mem.eql(u8, self.workspace_folders.items[fi], norm)) {
+                        const old = self.workspace_folders.orderedRemove(fi);
+                        self.gpa.free(old);
+                        any_removed = true;
+                    } else {
+                        fi += 1;
+                    }
+                }
+
+                // Tear down any BSP roots, module graphs, and diagnostics inside the removed folder.
+                var roots_to_purge: std.ArrayList([]const u8) = .empty;
+                for (self.compiler_diags_by_root.items) |entry| {
+                    if (Workspace.isPathUnderDir(entry.root_dir, norm)) {
+                        try roots_to_purge.append(arena, try arena.dupe(u8, entry.root_dir));
+                    }
+                }
+                var warm_it = self.warmed_roots.keyIterator();
+                while (warm_it.next()) |k| {
+                    if (Workspace.isPathUnderDir(k.*, norm)) {
+                        try roots_to_purge.append(arena, try arena.dupe(u8, k.*));
+                    }
+                }
+                if (self.worker == null) {
+                    for (self.sync_pool.sessions.items) |slot| {
+                        if (Workspace.isPathUnderDir(slot.root_dir, norm)) {
+                            try roots_to_purge.append(arena, try arena.dupe(u8, slot.root_dir));
+                        }
+                    }
+                }
+                try roots_to_purge.append(arena, norm);
+
+                for (roots_to_purge.items) |del_root| {
+                    self.finishRootProgress(del_root);
+                    const next_epoch = self.bumpRootEpoch(del_root);
+                    self.removeWarmedRoot(del_root);
+                    if (self.worker) |w| {
+                        w.enqueueRemoveRoot(del_root, next_epoch);
+                    } else if (self.sync_pool.findSlot(del_root)) |idx| {
+                        self.sync_pool.removeSlot(self.gpa, idx);
+                    }
+                    self.removeCompilerDiagsForRoot(del_root);
+                    _ = self.workspace.removeBuildRootModuleGraph(del_root) catch {};
+                }
+
+                if (self.workspace.rootPath()) |cur_root| {
+                    const norm_cur = std.Io.Dir.path.resolve(arena, &.{cur_root}) catch cur_root;
+                    if (std.mem.eql(u8, norm_cur, norm)) {
+                        if (self.workspace_folders.items.len > 0) {
+                            try self.workspace.setRootPath(self.workspace_folders.items[0]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (ev.object.get("added")) |add_v| {
+        if (add_v == .array) {
+            for (add_v.array.items) |folder| {
+                if (folder != .object) continue;
+                const u = folder.object.get("uri") orelse continue;
+                if (u != .string or u.string.len == 0) continue;
+                const path = Transport.uriToPath(arena, u.string) catch continue;
+                try self.addWorkspaceFolder(path);
+                if (self.workspace.rootPath() == null) {
+                    try self.workspace.setRootPath(path);
+                }
+                if (self.io != null) {
+                    _ = self.workspace.indexWorkspaceDir(path, 256) catch {};
+                    self.refreshBuildGraph(arena, false, path);
+                }
+            }
+        }
+    }
+
+    if (any_removed) {
+        try self.notifyDiagnosticsUpdated(arena);
+    }
 }
 
 fn addWorkspaceFolder(self: *Server, raw_path: []const u8) !void {
@@ -1275,6 +1584,7 @@ fn handleDidChangeWatchedFiles(self: *Server, arena: Allocator, params: ?std.jso
     for (manifest_actions.items) |act| {
         switch (act) {
             .delete_root => |del_root| {
+                self.finishRootProgress(del_root);
                 const next_epoch = self.bumpRootEpoch(del_root);
                 self.removeWarmedRoot(del_root);
                 if (self.worker) |w| {
@@ -1286,6 +1596,12 @@ fn handleDidChangeWatchedFiles(self: *Server, arena: Allocator, params: ?std.jso
                 _ = self.workspace.removeBuildRootModuleGraph(del_root) catch {};
             },
             .refresh => |mp| {
+                if (self.io) |io| {
+                    if (self.resolveBuildRoot(io, mp)) |br| {
+                        defer self.gpa.free(br);
+                        _ = self.bumpRootSaveSeq(br);
+                    }
+                }
                 self.refreshBuildGraph(arena, false, mp);
             },
         }
@@ -1312,6 +1628,7 @@ fn handleDidChangeConfiguration(self: *Server, arena: Allocator, params: ?std.js
     }
     var republished = false;
     if (chg.bsp_disabled) {
+        self.finishAllRootProgress();
         self.config_epoch += 1;
         if (self.worker) |w| w.purgeStaleResults(self.config_epoch);
         if (self.compiler_diags_by_root.items.len > 0) {
@@ -1321,6 +1638,7 @@ fn handleDidChangeConfiguration(self: *Server, arena: Allocator, params: ?std.js
         }
     }
     if (chg.bsp_changed) {
+        self.finishAllRootProgress();
         self.config_epoch += 1;
         self.clearWarmedRoots();
         if (self.worker) |w| {
@@ -1575,7 +1893,10 @@ fn handleDocumentDiagnostic(
         }
     }
 
-    const compiler_diags = try self.allCompilerDiagsSlice(arena);
+    const compiler_diags: []const BuildHost.CompilerDiagnostic = if (self.isDocDirtySinceSave(doc))
+        &.{}
+    else
+        try self.allCompilerDiagsSlice(arena);
     const diags = try Features.diagnostics(arena, &self.workspace, doc_id, compiler_diags);
     try self.transport.writeResponse(id, Transport.DocumentDiagnosticReport{
         .full = .{
@@ -1597,7 +1918,22 @@ fn handleDidOpen(self: *Server, arena: Allocator, params: ?std.json.Value) !void
 
     const version: ?i64 = if (td.object.get("version")) |v| (if (v == .integer) v.integer else null) else null;
     const doc_id = try self.workspace.openDocument(uri_v.string, version, text_v.string);
-    self.ensureBuildGraphForPath(arena, self.workspace.getDoc(doc_id).path);
+    const doc = self.workspace.getDoc(doc_id);
+    if (self.published_closed_uris.fetchRemove(doc.uri)) |kv| {
+        self.gpa.free(kv.key);
+    }
+    const saved_hash: u64 = blk: {
+        if (self.io) |io| {
+            if (self.compilerDiagsMentionPath(doc.path)) {
+                if (Io.Dir.cwd().readFileAlloc(io, doc.path, arena, .limited(Workspace.max_document_bytes))) |disk_bytes| {
+                    break :blk std.hash.Wyhash.hash(0, disk_bytes);
+                } else |_| {}
+            }
+        }
+        break :blk doc.content_hash;
+    };
+    self.saved_doc_hashes.put(self.gpa, doc_id, saved_hash) catch {};
+    self.ensureBuildGraphForPath(arena, doc.path);
     try self.publishDiagnosticsFor(arena, doc_id);
 }
 
@@ -1637,15 +1973,24 @@ fn handleDidChange(self: *Server, arena: Allocator, params: ?std.json.Value) !vo
 
 fn handleDidSave(self: *Server, arena: Allocator, params: ?std.json.Value) !void {
     const saved_uri = extractUriFromTextDocParam(params);
+    var saved_doc_id: ?Workspace.DocId = null;
     const saved_path: ?[]const u8 = if (saved_uri) |uri|
-        (if (self.workspace.findByUri(uri)) |doc_id|
-            self.workspace.getDoc(doc_id).path
-        else
-            Transport.uriToPath(arena, uri) catch null)
+        (if (self.workspace.findByUri(uri)) |doc_id| blk: {
+            saved_doc_id = doc_id;
+            const doc = self.workspace.getDoc(doc_id);
+            self.saved_doc_hashes.put(self.gpa, doc_id, doc.content_hash) catch {};
+            break :blk doc.path;
+        } else Transport.uriToPath(arena, uri) catch null)
     else
         null;
 
     if (self.config.enable_bsp_on_save) {
+        if (self.io) |io| {
+            if (self.resolveBuildRoot(io, saved_path)) |br| {
+                defer self.gpa.free(br);
+                _ = self.bumpRootSaveSeq(br);
+            }
+        }
         self.refreshBuildGraph(arena, true, saved_path);
         // In `.async_worker` mode, the event loop pushes diagnostics immediately on completion.
         if (self.worker == null) {
@@ -1653,10 +1998,8 @@ fn handleDidSave(self: *Server, arena: Allocator, params: ?std.json.Value) !void
         }
         return;
     }
-    if (saved_uri) |uri| {
-        if (self.workspace.findByUri(uri)) |doc_id| {
-            try self.publishDiagnosticsFor(arena, doc_id);
-        }
+    if (saved_doc_id) |doc_id| {
+        try self.publishDiagnosticsFor(arena, doc_id);
     }
 }
 
@@ -1664,17 +2007,45 @@ fn buildArgsView(args: []const []u8) []const []const u8 {
     return @ptrCast(args);
 }
 
+/// Finds the longest matching workspace folder containing `norm_target` (or falls back to `rootPath`).
+fn matchingWorkspaceFolder(self: *const Server, norm_target: []const u8) ?[]const u8 {
+    var best: ?[]const u8 = null;
+    for (self.workspace_folders.items) |folder| {
+        if (Workspace.isPathUnderDir(norm_target, folder)) {
+            if (best == null or folder.len > best.?.len) {
+                best = folder;
+            }
+        }
+    }
+    return best orelse self.workspace.rootPath();
+}
+
 /// Resolves the normalized nearest enclosing directory containing `build.zig`.
 /// Returns `null` when no `build.zig` exists (standalone files / non-project dirs stay in AST+ZIR mode).
 fn resolveBuildRoot(self: *const Server, io: Io, target_path: ?[]const u8) ?[]u8 {
     if (target_path) |tp| {
-        if (BuildHost.findNearestBuildRoot(self.gpa, io, tp, self.workspace.rootPath())) |found| {
+        const norm_tp = if (std.Io.Dir.path.isAbsolute(tp))
+            std.Io.Dir.path.resolve(self.gpa, &.{tp}) catch null
+        else
+            null;
+        defer if (norm_tp) |p| self.gpa.free(p);
+        const stop_dir = self.matchingWorkspaceFolder(norm_tp orelse tp);
+        if (BuildHost.findNearestBuildRoot(self.gpa, io, tp, stop_dir)) |found| {
             if (found) |dir| return dir;
         } else |_| {}
+        if (stop_dir != null) return null;
     }
-    const root = self.workspace.rootPath() orelse return null;
-    if (!BuildHost.hasBuildZig(self.gpa, io, root)) return null;
-    return std.Io.Dir.path.resolve(self.gpa, &.{root}) catch null;
+    if (self.workspace.rootPath()) |root| {
+        if (BuildHost.hasBuildZig(self.gpa, io, root)) {
+            return std.Io.Dir.path.resolve(self.gpa, &.{root}) catch null;
+        }
+    }
+    for (self.workspace_folders.items) |folder| {
+        if (BuildHost.hasBuildZig(self.gpa, io, folder)) {
+            return std.Io.Dir.path.resolve(self.gpa, &.{folder}) catch null;
+        }
+    }
+    return null;
 }
 
 /// On `textDocument/didOpen`, warms a monorepo subproject's BSP module graph once when
@@ -1702,11 +2073,11 @@ fn refreshBuildGraph(self: *Server, arena: Allocator, run_check: bool, saved_pat
         break :blk std.mem.eql(u8, base, "build.zig") or std.mem.eql(u8, base, "build.zig.zon");
     } else false;
 
-    self.markWarmedRoot(build_root);
     const root_epoch = self.currentRootEpoch(build_root);
+    const save_seq = self.currentRootSaveSeq(build_root);
 
     if (self.worker) |w| {
-        w.enqueueRefreshGraph(
+        if (w.enqueueRefreshGraph(
             build_root,
             zig_exe,
             self.lib_dir,
@@ -1717,9 +2088,19 @@ fn refreshBuildGraph(self: *Server, arena: Allocator, run_check: bool, saved_pat
             build_manifest_changed,
             self.config_epoch,
             root_epoch,
-        );
+            save_seq,
+        )) {
+            self.markWarmedRoot(build_root);
+            self.startRootProgress(build_root, run_check);
+        }
         return;
     }
+
+    const prog_tok = self.beginWorkDoneProgress(
+        if (run_check) "zig build check" else "zig build configure",
+        std.Io.Dir.path.basename(build_root),
+    );
+    defer self.endWorkDoneProgress(prog_tok, null);
 
     var maybe_res = self.sync_pool.executeRefresh(self.gpa, io, .{
         .build_root = build_root,
@@ -1732,13 +2113,16 @@ fn refreshBuildGraph(self: *Server, arena: Allocator, run_check: bool, saved_pat
         .force_restart = build_manifest_changed,
         .config_epoch = self.config_epoch,
         .root_epoch = root_epoch,
-    });
+        .save_seq = save_seq,
+    }, null);
     if (maybe_res) |*res| {
         defer res.deinit(self.gpa);
+        self.markWarmedRoot(build_root);
         switch (res.*) {
             .build_snapshot => |*snap| {
                 self.applyBuildGraphForRoot(arena, snap.root_dir, snap.in_memory, snap.modules, snap.scoped_imports);
                 if (snap.has_diagnostics) {
+                    self.emitBuildFailureNotice(arena, snap.diagnostics, snap.stderr_message);
                     self.replaceCompilerDiagsForRoot(snap.root_dir, snap.diagnostics);
                     snap.diagnostics = &.{};
                 }
@@ -1778,22 +2162,155 @@ fn applyBuildGraphForRoot(
 
 fn notifyDiagnosticsUpdated(self: *Server, arena: Allocator) !void {
     if (self.client_pull_diagnostics) {
-        const req_id = self.next_server_req_id;
-        self.next_server_req_id += 1;
-        try self.transport.writeRequest(.{ .integer = req_id }, "workspace/diagnostic/refresh", null);
+        if (self.client_diag_refresh_support) {
+            const req_id = self.next_server_req_id;
+            self.next_server_req_id += 1;
+            try self.transport.writeRequest(.{ .integer = req_id }, "workspace/diagnostic/refresh", null);
+        }
         return;
     }
     try self.publishDiagnosticsForAllOpenDocs(arena);
 }
 
+fn compilerDiagToLsp(
+    arena: Allocator,
+    ws: *const Workspace,
+    target_doc: ?*const Workspace.Document,
+    target_uri: []const u8,
+    cd: BuildHost.CompilerDiagnostic,
+) !Transport.Diagnostic {
+    const start_char: u32 = if (target_doc) |d|
+        d.line_index.utf8ColToUtf16(d.source, cd.line, cd.column)
+    else
+        cd.column;
+    const start_pos: Transport.Position = .{ .line = cd.line, .character = start_char };
+    const end_pos: Transport.Position = if (cd.end_line > cd.line or (cd.end_line == cd.line and cd.end_column > cd.column))
+        .{
+            .line = cd.end_line,
+            .character = if (target_doc) |d|
+                d.line_index.utf8ColToUtf16(d.source, cd.end_line, cd.end_column)
+            else
+                cd.end_column,
+        }
+    else
+        .{ .line = cd.line, .character = start_char + 1 };
+
+    var related: ?[]const Transport.DiagnosticRelatedInformation = null;
+    if (cd.notes.len > 0) {
+        var rel_list: std.ArrayList(Transport.DiagnosticRelatedInformation) = .empty;
+        for (cd.notes) |note| {
+            const note_doc: ?*const Workspace.Document = if (note.file_path) |np|
+                (if (ws.findByPath(np)) |nid| ws.getDoc(nid) else null)
+            else
+                target_doc;
+            const note_uri = if (note.file_path) |np|
+                try Transport.pathToUri(arena, np)
+            else
+                target_uri;
+            const n_start_char: u32 = if (note_doc) |nd|
+                nd.line_index.utf8ColToUtf16(nd.source, note.line, note.column)
+            else
+                note.column;
+            const n_start: Transport.Position = .{ .line = note.line, .character = n_start_char };
+            const n_end: Transport.Position = if (note.end_line > note.line or (note.end_line == note.line and note.end_column > note.column))
+                .{
+                    .line = note.end_line,
+                    .character = if (note_doc) |nd|
+                        nd.line_index.utf8ColToUtf16(nd.source, note.end_line, note.end_column)
+                    else
+                        note.end_column,
+                }
+            else
+                .{ .line = note.line, .character = n_start_char + 1 };
+            try rel_list.append(arena, .{
+                .location = .{
+                    .uri = note_uri,
+                    .range = .{ .start = n_start, .end = n_end },
+                },
+                .message = try arena.dupe(u8, note.message),
+            });
+        }
+        related = rel_list.items;
+    }
+
+    return .{
+        .range = .{ .start = start_pos, .end = end_pos },
+        .severity = .@"error",
+        .source = "zig.bsp",
+        .message = try arena.dupe(u8, cd.message),
+        .relatedInformation = related,
+    };
+}
+
 fn publishDiagnosticsForAllOpenDocs(self: *Server, arena: Allocator) !void {
     if (self.client_pull_diagnostics) return;
     const compiler_diags = try self.allCompilerDiagsSlice(arena);
-    const open_docs = self.workspace.docCount();
-    for (0..open_docs) |di| {
+    var open_paths: std.StringHashMapUnmanaged(void) = .empty;
+    const total_docs = self.workspace.docCount();
+    for (0..total_docs) |di| {
         const doc = self.workspace.getDoc(self.workspace.docIdAt(di));
         if (doc.is_open) {
+            try open_paths.put(arena, doc.path, {});
             try self.publishDiagnosticsWithSlice(arena, doc.id, compiler_diags);
+        }
+    }
+
+    // Publish compiler diagnostics for closed files (e.g. broken unopened `build.zig` or closed modules)
+    // and clear any previously-published closed file URIs whose errors have resolved.
+    var closed_by_path: std.StringArrayHashMapUnmanaged(std.ArrayList(Transport.Diagnostic)) = .empty;
+    for (compiler_diags) |cd| {
+        if (cd.file_path.len == 0) continue;
+        if (open_paths.contains(cd.file_path)) continue;
+        const gop = try closed_by_path.getOrPut(arena, cd.file_path);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .empty;
+        }
+        const maybe_doc: ?*const Workspace.Document = if (self.workspace.findByPath(cd.file_path)) |did|
+            self.workspace.getDoc(did)
+        else
+            null;
+        const uri = if (maybe_doc) |d| d.uri else (Transport.pathToUri(arena, cd.file_path) catch continue);
+        const lsp_diag = try compilerDiagToLsp(arena, &self.workspace, maybe_doc, uri, cd);
+        try gop.value_ptr.append(arena, lsp_diag);
+    }
+
+    var active_closed_uris: std.StringHashMapUnmanaged(void) = .empty;
+    var cb_it = closed_by_path.iterator();
+    while (cb_it.next()) |entry| {
+        const file_path = entry.key_ptr.*;
+        const uri = if (self.workspace.findByPath(file_path)) |did|
+            self.workspace.getDoc(did).uri
+        else
+            (Transport.pathToUri(arena, file_path) catch continue);
+        try active_closed_uris.put(arena, uri, {});
+        try self.transport.writeNotification("textDocument/publishDiagnostics", Transport.PublishDiagnosticsParams{
+            .uri = uri,
+            .diagnostics = entry.value_ptr.items,
+        });
+        if (!self.published_closed_uris.contains(uri)) {
+            if (self.gpa.dupe(u8, uri)) |dup| {
+                self.published_closed_uris.put(self.gpa, dup, {}) catch self.gpa.free(dup);
+            } else |_| {}
+        }
+    }
+
+    var stale_uris: std.ArrayList([]const u8) = .empty;
+    var pcu_it = self.published_closed_uris.keyIterator();
+    while (pcu_it.next()) |k| {
+        if (!active_closed_uris.contains(k.*)) {
+            try stale_uris.append(arena, k.*);
+        }
+    }
+    for (stale_uris.items) |stale_uri| {
+        if (self.published_closed_uris.fetchRemove(stale_uri)) |kv| {
+            defer self.gpa.free(kv.key);
+            if (self.workspace.findByUri(kv.key)) |did| {
+                if (self.workspace.getDoc(did).is_open) continue;
+            }
+            try self.transport.writeNotification("textDocument/publishDiagnostics", Transport.PublishDiagnosticsParams{
+                .uri = kv.key,
+                .diagnostics = &.{},
+            });
         }
     }
 }
@@ -1811,7 +2328,11 @@ fn publishDiagnosticsWithSlice(
     compiler_diags: []const BuildHost.CompilerDiagnostic,
 ) !void {
     const doc = self.workspace.getDoc(doc_id);
-    const diags = try Features.diagnostics(arena, &self.workspace, doc_id, compiler_diags);
+    const effective_bsp: []const BuildHost.CompilerDiagnostic = if (self.isDocDirtySinceSave(doc))
+        &.{}
+    else
+        compiler_diags;
+    const diags = try Features.diagnostics(arena, &self.workspace, doc_id, effective_bsp);
     try self.transport.writeNotification("textDocument/publishDiagnostics", Transport.PublishDiagnosticsParams{
         .uri = doc.uri,
         .version = doc.version,
@@ -1819,7 +2340,14 @@ fn publishDiagnosticsWithSlice(
     });
 }
 
-fn handleExecuteCommand(self: *Server, arena: Allocator, id: Transport.RequestId, cmd: []const u8, target_path: ?[]const u8) !void {
+fn handleExecuteCommand(
+    self: *Server,
+    arena: Allocator,
+    id: Transport.RequestId,
+    cmd: []const u8,
+    target_path: ?[]const u8,
+    test_filter: ?[]const u8,
+) !void {
     const is_test = std.mem.eql(u8, cmd, "zls.runTest");
     const is_check = std.mem.eql(u8, cmd, "zls.runCheck");
     if (!is_test and !is_check) {
@@ -1827,26 +2355,66 @@ fn handleExecuteCommand(self: *Server, arena: Allocator, id: Transport.RequestId
         return;
     }
 
-    var ok = true;
+    var ok = false;
     var duration_ms: f64 = 0.0;
     var diag_count: usize = 0;
     if (self.io) |io| {
+        const zig_exe = self.effectiveZigExe();
+        const prog_tok = self.beginWorkDoneProgress(cmd, if (test_filter) |f| f else null);
+        defer self.endWorkDoneProgress(prog_tok, null);
+
         if (self.resolveBuildRoot(io, target_path)) |root| {
             defer self.gpa.free(root);
-            const zig_exe = self.effectiveZigExe();
-            var outcome = self.runPersistentBspStep(io, zig_exe, root, is_test);
+            var outcome = self.runPersistentBspStep(io, zig_exe, root, is_test, test_filter);
             defer outcome.deinit(self.gpa);
             ok = outcome.ok;
             duration_ms = outcome.duration_ms;
             if (outcome.snapshot) |*snap| {
                 self.applyBuildGraphForRoot(arena, snap.root_dir, snap.in_memory, snap.modules, snap.scoped_imports);
                 if (snap.has_diagnostics) {
+                    if (!ok) {
+                        self.emitBuildFailureNotice(arena, snap.diagnostics, snap.stderr_message);
+                    }
                     self.replaceCompilerDiagsForRoot(snap.root_dir, snap.diagnostics);
                     snap.diagnostics = &.{};
                 }
             }
             diag_count = self.compilerDiagsCountForRoot(root);
             try self.notifyDiagnosticsUpdated(arena);
+        } else if (target_path) |tp| {
+            // Standalone `.zig` file without `build.zig`: invoke `zig test` / `zig ast-check` directly.
+            const t0 = Io.Timestamp.now(io, .awake);
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.append(arena, zig_exe);
+            if (is_test) {
+                try argv.append(arena, "test");
+                if (test_filter) |f| {
+                    try argv.append(arena, "--test-filter");
+                    try argv.append(arena, f);
+                }
+            } else {
+                try argv.append(arena, "ast-check");
+            }
+            try argv.append(arena, tp);
+
+            if (std.process.run(self.gpa, io, .{
+                .argv = argv.items,
+                .stdout_limit = .limited(256 * 1024),
+                .stderr_limit = .limited(256 * 1024),
+            })) |res| {
+                defer self.gpa.free(res.stdout);
+                defer self.gpa.free(res.stderr);
+                const t1 = Io.Timestamp.now(io, .awake);
+                const ns = t0.durationTo(t1).nanoseconds;
+                duration_ms = if (ns > 0) @as(f64, @floatFromInt(ns)) / 1_000_000.0 else 0.0;
+                ok = switch (res.term) {
+                    .exited => |code| code == 0,
+                    else => false,
+                };
+                if (!ok and res.stderr.len > 0) {
+                    self.emitBuildFailureNotice(arena, &.{}, res.stderr);
+                }
+            } else |_| {}
         }
     }
 
@@ -1869,8 +2437,16 @@ const BspCommandOutcome = struct {
     }
 };
 
-fn runPersistentBspStep(self: *Server, io: Io, zig_exe: []const u8, root: []const u8, run_test: bool) BspCommandOutcome {
+fn runPersistentBspStep(
+    self: *Server,
+    io: Io,
+    zig_exe: []const u8,
+    root: []const u8,
+    run_test: bool,
+    test_filter: ?[]const u8,
+) BspCommandOutcome {
     const root_epoch = self.currentRootEpoch(root);
+    const save_seq = self.currentRootSaveSeq(root);
     if (self.worker) |w| {
         // Route explicit commands through BspWorker so they reuse the single persistent pool
         // with zero concurrent `.zig-cache` contention.
@@ -1882,8 +2458,10 @@ fn runPersistentBspStep(self: *Server, io: Io, zig_exe: []const u8, root: []cons
             self.config.stepName(),
             self.config.build_on_save_args,
             run_test,
+            test_filter,
             self.config_epoch,
             root_epoch,
+            save_seq,
         );
     }
     return self.sync_pool.executeCommand(self.gpa, io, .{
@@ -1897,7 +2475,8 @@ fn runPersistentBspStep(self: *Server, io: Io, zig_exe: []const u8, root: []cons
         .force_restart = false,
         .config_epoch = self.config_epoch,
         .root_epoch = root_epoch,
-    }, run_test);
+        .save_seq = save_seq,
+    }, run_test, test_filter, null);
 }
 
 // -----------------------------------------------------------------------------
@@ -1915,6 +2494,7 @@ const RefreshSpec = struct {
     force_restart: bool,
     config_epoch: u64,
     root_epoch: u64,
+    save_seq: u64 = 0,
 };
 
 const BspSessionPool = struct {
@@ -1947,12 +2527,25 @@ const BspSessionPool = struct {
         gpa.free(removed.root_dir);
     }
 
-    fn acquireSlot(self: *BspSessionPool, gpa: Allocator, io: Io, spec: RefreshSpec) !usize {
+    fn acquireSlot(
+        self: *BspSessionPool,
+        gpa: Allocator,
+        io: Io,
+        spec: RefreshSpec,
+        abort_flag: ?*const std.atomic.Value(bool),
+        failure_stderr_out: ?*?[]u8,
+    ) !usize {
         self.use_clock += 1;
         if (self.findSlot(spec.build_root)) |idx| {
             self.sessions.items[idx].last_used = self.use_clock;
             if (spec.force_restart or !self.sessions.items[idx].session.isConfigured()) {
                 self.sessions.items[idx].session.restart() catch |err| {
+                    if (failure_stderr_out) |out_ptr| {
+                        const s = self.sessions.items[idx].session.lastStderr();
+                        if (s.len > 0 and out_ptr.* == null) {
+                            out_ptr.* = gpa.dupe(u8, s) catch null;
+                        }
+                    }
                     self.removeSlot(gpa, idx);
                     return err;
                 };
@@ -1980,6 +2573,8 @@ const BspSessionPool = struct {
             .global_cache_dir = spec.global_cache_dir,
             .check_step_name = spec.step_name,
             .build_args = spec.build_args,
+            .abort_flag = abort_flag,
+            .failure_stderr_out = failure_stderr_out,
         });
         errdefer session.deinit();
 
@@ -2004,10 +2599,13 @@ const BspSessionPool = struct {
         session: *const BuildHost.PersistentSession,
         has_diagnostics: bool,
         owned_diags: []BuildHost.CompilerDiagnostic,
+        owned_stderr: ?[]u8,
         config_epoch: u64,
         root_epoch: u64,
+        save_seq: u64,
     ) Allocator.Error!WorkerResult.BuildSnapshotResult {
         errdefer freeCompilerDiagSlice(gpa, owned_diags);
+        errdefer if (owned_stderr) |s| gpa.free(s);
         const root_dup = try gpa.dupe(u8, root_dir);
         errdefer gpa.free(root_dup);
 
@@ -2032,20 +2630,55 @@ const BspSessionPool = struct {
             .scoped_imports = edges,
             .has_diagnostics = has_diagnostics,
             .diagnostics = owned_diags,
+            .stderr_message = owned_stderr,
             .config_epoch = config_epoch,
             .root_epoch = root_epoch,
+            .save_seq = save_seq,
         };
     }
 
-    fn executeRefresh(self: *BspSessionPool, gpa: Allocator, io: Io, spec: RefreshSpec) ?WorkerResult {
-        const slot_idx = self.acquireSlot(gpa, io, spec) catch {
-            return self.executeRefreshFallback(gpa, io, spec);
+    fn failureSnapshotFromStderr(
+        gpa: Allocator,
+        spec: RefreshSpec,
+        owned_stderr: ?[]u8,
+    ) ?WorkerResult {
+        const msg = owned_stderr orelse return null;
+        const root_dup = gpa.dupe(u8, spec.build_root) catch {
+            gpa.free(msg);
+            return null;
         };
+        return .{ .build_snapshot = .{
+            .root_dir = root_dup,
+            .in_memory = &.{},
+            .modules = &.{},
+            .scoped_imports = &.{},
+            .has_diagnostics = true,
+            .diagnostics = &.{},
+            .stderr_message = msg,
+            .config_epoch = spec.config_epoch,
+            .root_epoch = spec.root_epoch,
+            .save_seq = spec.save_seq,
+        } };
+    }
+
+    fn executeRefresh(
+        self: *BspSessionPool,
+        gpa: Allocator,
+        io: Io,
+        spec: RefreshSpec,
+        abort_flag: ?*const std.atomic.Value(bool),
+    ) ?WorkerResult {
+        var failure_stderr: ?[]u8 = null;
+        const slot_idx = self.acquireSlot(gpa, io, spec, abort_flag, &failure_stderr) catch {
+            return failureSnapshotFromStderr(gpa, spec, failure_stderr);
+        };
+        if (failure_stderr) |s| gpa.free(s);
         const session = &self.sessions.items[slot_idx].session;
 
         if (!session.isConfigured()) {
             const diags = BuildHost.CompilerDiagnostic.cloneSlice(gpa, session.configDiagnostics()) catch return null;
-            const snap = snapshotFromSession(gpa, spec.build_root, session, true, diags, spec.config_epoch, spec.root_epoch) catch return null;
+            const stderr_dup: ?[]u8 = if (session.lastStderr().len > 0) (gpa.dupe(u8, session.lastStderr()) catch null) else null;
+            const snap = snapshotFromSession(gpa, spec.build_root, session, true, diags, stderr_dup, spec.config_epoch, spec.root_epoch, spec.save_seq) catch return null;
             return .{ .build_snapshot = snap };
         }
 
@@ -2056,86 +2689,138 @@ const BspSessionPool = struct {
                     defer warm.deinit(gpa);
                 } else |_| {}
             }
-            const snap = snapshotFromSession(gpa, spec.build_root, session, false, &.{}, spec.config_epoch, spec.root_epoch) catch return null;
+            const snap = snapshotFromSession(gpa, spec.build_root, session, false, &.{}, null, spec.config_epoch, spec.root_epoch, spec.save_seq) catch return null;
             return .{ .build_snapshot = snap };
         }
 
         var res = session.run(.check) catch |err| blk: {
             if (err == error.NoCheckStep) {
-                const snap = snapshotFromSession(gpa, spec.build_root, session, false, &.{}, spec.config_epoch, spec.root_epoch) catch return null;
+                const snap = snapshotFromSession(gpa, spec.build_root, session, false, &.{}, null, spec.config_epoch, spec.root_epoch, spec.save_seq) catch return null;
                 return .{ .build_snapshot = snap };
             }
-            session.restart() catch {
+            if (err == error.Canceled) {
                 self.removeSlot(gpa, slot_idx);
-                return self.executeRefreshFallback(gpa, io, spec);
+                return null;
+            }
+            session.restart() catch {
+                const err_stderr: ?[]u8 = if (session.lastStderr().len > 0) (gpa.dupe(u8, session.lastStderr()) catch null) else null;
+                self.removeSlot(gpa, slot_idx);
+                return failureSnapshotFromStderr(gpa, spec, err_stderr);
             };
             if (!session.isConfigured()) {
                 const diags = BuildHost.CompilerDiagnostic.cloneSlice(gpa, session.configDiagnostics()) catch return null;
-                const snap = snapshotFromSession(gpa, spec.build_root, session, true, diags, spec.config_epoch, spec.root_epoch) catch return null;
+                const stderr_dup: ?[]u8 = if (session.lastStderr().len > 0) (gpa.dupe(u8, session.lastStderr()) catch null) else null;
+                const snap = snapshotFromSession(gpa, spec.build_root, session, true, diags, stderr_dup, spec.config_epoch, spec.root_epoch, spec.save_seq) catch return null;
                 return .{ .build_snapshot = snap };
             }
             break :blk session.run(.check) catch {
+                const err_stderr: ?[]u8 = if (session.lastStderr().len > 0) (gpa.dupe(u8, session.lastStderr()) catch null) else null;
                 self.removeSlot(gpa, slot_idx);
-                return self.executeRefreshFallback(gpa, io, spec);
+                return failureSnapshotFromStderr(gpa, spec, err_stderr);
             };
         };
         defer res.deinit(gpa);
 
         const owned_diags = res.diagnostics;
         res.diagnostics = &.{};
-        const snap = snapshotFromSession(gpa, spec.build_root, session, true, owned_diags, spec.config_epoch, spec.root_epoch) catch return null;
+        const owned_stderr: ?[]u8 = if (!res.summary.ok() and res.stderr.len > 0) blk: {
+            const s = res.stderr;
+            res.stderr = &.{};
+            break :blk s;
+        } else null;
+        const snap = snapshotFromSession(gpa, spec.build_root, session, true, owned_diags, owned_stderr, spec.config_epoch, spec.root_epoch, spec.save_seq) catch return null;
         return .{ .build_snapshot = snap };
     }
 
-    fn executeRefreshFallback(_: *BspSessionPool, gpa: Allocator, io: Io, spec: RefreshSpec) ?WorkerResult {
-        var snap = BuildHost.runOnce(gpa, io, spec.zig_exe, spec.build_root, .{
-            .zig_lib_dir = spec.lib_dir,
-            .global_cache_dir = spec.global_cache_dir,
-            .check_step_name = spec.step_name,
-            .build_args = spec.build_args,
-        }, if (spec.run_check) .check else .inspect_only) catch return null;
-        defer snap.deinit(gpa);
-
-        const root_dup = gpa.dupe(u8, spec.build_root) catch return null;
-        const has_diags = spec.run_check or !snap.configured;
-        const diags: []BuildHost.CompilerDiagnostic = if (has_diags) blk: {
-            const d = snap.diagnostics;
-            snap.diagnostics = &.{};
-            break :blk d;
-        } else &.{};
-
-        const im = snap.in_memory_modules;
-        snap.in_memory_modules = &.{};
-        const mods = snap.modules;
-        snap.modules = &.{};
-        const edges = snap.scoped_imports;
-        snap.scoped_imports = &.{};
-
-        return .{ .build_snapshot = .{
-            .root_dir = root_dup,
-            .in_memory = im,
-            .modules = mods,
-            .scoped_imports = edges,
-            .has_diagnostics = has_diags,
-            .diagnostics = diags,
-            .config_epoch = spec.config_epoch,
-            .root_epoch = spec.root_epoch,
-        } };
+    fn findFilterOptionName(session: *const BuildHost.PersistentSession) ?[]const u8 {
+        for (session.availableOptionSlice()) |opt| {
+            if (std.mem.eql(u8, opt.name, "test-filter") or std.mem.eql(u8, opt.name, "filter")) {
+                return opt.name;
+            }
+        }
+        return null;
     }
 
-    fn executeCommand(self: *BspSessionPool, gpa: Allocator, io: Io, spec: RefreshSpec, run_test: bool) BspCommandOutcome {
-        const slot_idx = self.acquireSlot(gpa, io, spec) catch return .{ .ok = false };
+    fn executeCommand(
+        self: *BspSessionPool,
+        gpa: Allocator,
+        io: Io,
+        spec: RefreshSpec,
+        run_test: bool,
+        test_filter: ?[]const u8,
+        abort_flag: ?*const std.atomic.Value(bool),
+    ) BspCommandOutcome {
+        var failure_stderr: ?[]u8 = null;
+        const slot_idx = self.acquireSlot(gpa, io, spec, abort_flag, &failure_stderr) catch {
+            if (failure_stderr) |msg| {
+                if (failureSnapshotFromStderr(gpa, spec, msg)) |wr| {
+                    return .{ .ok = false, .snapshot = wr.build_snapshot };
+                }
+            }
+            return .{ .ok = false };
+        };
+        if (failure_stderr) |s| gpa.free(s);
         const session = &self.sessions.items[slot_idx].session;
 
         if (!session.isConfigured()) {
             const diags = BuildHost.CompilerDiagnostic.cloneSlice(gpa, session.configDiagnostics()) catch return .{ .ok = false };
-            const snap = snapshotFromSession(gpa, spec.build_root, session, true, diags, spec.config_epoch, spec.root_epoch) catch null;
+            const stderr_dup: ?[]u8 = if (session.lastStderr().len > 0) (gpa.dupe(u8, session.lastStderr()) catch null) else null;
+            const snap = snapshotFromSession(gpa, spec.build_root, session, true, diags, stderr_dup, spec.config_epoch, spec.root_epoch, spec.save_seq) catch null;
             return .{ .ok = false, .snapshot = snap };
+        }
+
+        // If running a single CodeLens test and `build.zig` exposes `-Dtest-filter` or `-Dfilter`,
+        // run a targeted one-shot BSP test session forwarding `-D<opt>=<filter>`.
+        if (run_test) {
+            if (test_filter) |filter| {
+                if (findFilterOptionName(session)) |opt_name| {
+                    const d_arg = gpa.print("-D{s}={s}", .{ opt_name, filter }) catch null;
+                    if (d_arg) |owned_arg| {
+                        defer gpa.free(owned_arg);
+                        var extra_args: std.ArrayList([]const u8) = .empty;
+                        defer extra_args.deinit(gpa);
+                        for (spec.build_args) |a| extra_args.append(gpa, a) catch {};
+                        extra_args.append(gpa, owned_arg) catch {};
+
+                        var filtered_err: ?[]u8 = null;
+                        if (BuildHost.runOnce(gpa, io, spec.zig_exe, spec.build_root, .{
+                            .zig_lib_dir = spec.lib_dir,
+                            .global_cache_dir = spec.global_cache_dir,
+                            .check_step_name = spec.step_name,
+                            .build_args = extra_args.items,
+                            .abort_flag = abort_flag,
+                            .failure_stderr_out = &filtered_err,
+                        }, .@"test")) |snap_val| {
+                            if (filtered_err) |fe| gpa.free(fe);
+                            var one_snap = snap_val;
+                            defer one_snap.deinit(gpa);
+                            const ok = one_snap.configured and one_snap.summary.ok();
+                            const dur_ms = @as(f64, @floatFromInt(one_snap.summary.total_duration_ns)) / 1_000_000.0;
+                            const owned_diags = one_snap.diagnostics;
+                            one_snap.diagnostics = &.{};
+                            const owned_stderr: ?[]u8 = if (!ok and one_snap.stderr.len > 0) blk_s: {
+                                const s = one_snap.stderr;
+                                one_snap.stderr = &.{};
+                                break :blk_s s;
+                            } else null;
+                            const out_snap = snapshotFromSession(gpa, spec.build_root, session, true, owned_diags, owned_stderr, spec.config_epoch, spec.root_epoch, spec.save_seq) catch null;
+                            return .{ .ok = ok, .duration_ms = dur_ms, .snapshot = out_snap };
+                        } else |_| {
+                            if (filtered_err) |fe| {
+                                if (failureSnapshotFromStderr(gpa, spec, fe)) |wr| {
+                                    return .{ .ok = false, .snapshot = wr.build_snapshot };
+                                }
+                            }
+                            return .{ .ok = false };
+                        }
+                    }
+                }
+            }
         }
 
         const target: BuildHost.RunTarget = if (run_test) .@"test" else .check;
         var res = session.run(target) catch |err| blk: {
-            if (err == error.NoCheckStep or err == error.NoTestStep or err == error.StepNotFound) {
+            if (err == error.NoCheckStep or err == error.NoTestStep or err == error.StepNotFound or err == error.Canceled) {
                 return .{ .ok = false };
             }
             session.restart() catch {
@@ -2144,7 +2829,8 @@ const BspSessionPool = struct {
             };
             if (!session.isConfigured()) {
                 const diags = BuildHost.CompilerDiagnostic.cloneSlice(gpa, session.configDiagnostics()) catch return .{ .ok = false };
-                const snap = snapshotFromSession(gpa, spec.build_root, session, true, diags, spec.config_epoch, spec.root_epoch) catch null;
+                const stderr_dup: ?[]u8 = if (session.lastStderr().len > 0) (gpa.dupe(u8, session.lastStderr()) catch null) else null;
+                const snap = snapshotFromSession(gpa, spec.build_root, session, true, diags, stderr_dup, spec.config_epoch, spec.root_epoch, spec.save_seq) catch null;
                 return .{ .ok = false, .snapshot = snap };
             }
             break :blk session.run(target) catch return .{ .ok = false };
@@ -2155,7 +2841,12 @@ const BspSessionPool = struct {
         const dur_ms = @as(f64, @floatFromInt(res.summary.total_duration_ns)) / 1_000_000.0;
         const owned_diags = res.diagnostics;
         res.diagnostics = &.{};
-        const snap = snapshotFromSession(gpa, spec.build_root, session, true, owned_diags, spec.config_epoch, spec.root_epoch) catch null;
+        const owned_stderr: ?[]u8 = if (!ok and res.stderr.len > 0) blk: {
+            const s = res.stderr;
+            res.stderr = &.{};
+            break :blk s;
+        } else null;
+        const snap = snapshotFromSession(gpa, spec.build_root, session, true, owned_diags, owned_stderr, spec.config_epoch, spec.root_epoch, spec.save_seq) catch null;
         return .{ .ok = ok, .duration_ms = dur_ms, .snapshot = snap };
     }
 };
@@ -2167,7 +2858,7 @@ const BspSessionPool = struct {
 const WorkerJob = union(enum) {
     fetch_builtin: struct { zig_exe: []u8, config_epoch: u64 },
     refresh_graph: RefreshJob,
-    run_command: struct { job: RefreshJob, run_test: bool },
+    run_command: struct { job: RefreshJob, run_test: bool, test_filter: ?[]u8 },
     remove_root: []u8,
     reset_all,
 
@@ -2182,6 +2873,7 @@ const WorkerJob = union(enum) {
         force_restart: bool,
         config_epoch: u64,
         root_epoch: u64,
+        save_seq: u64,
 
         fn asSpec(self: *const RefreshJob) RefreshSpec {
             return .{
@@ -2195,6 +2887,7 @@ const WorkerJob = union(enum) {
                 .force_restart = self.force_restart,
                 .config_epoch = self.config_epoch,
                 .root_epoch = self.root_epoch,
+                .save_seq = self.save_seq,
             };
         }
 
@@ -2213,7 +2906,10 @@ const WorkerJob = union(enum) {
         switch (self.*) {
             .fetch_builtin => |f| gpa.free(f.zig_exe),
             .refresh_graph => |*j| j.deinit(gpa),
-            .run_command => |*c| c.job.deinit(gpa),
+            .run_command => |*c| {
+                c.job.deinit(gpa);
+                if (c.test_filter) |f| gpa.free(f);
+            },
             .remove_root => |p| gpa.free(p),
             .reset_all => {},
         }
@@ -2231,8 +2927,10 @@ const WorkerResult = union(enum) {
         scoped_imports: []BuildHost.ScopedModuleImport,
         has_diagnostics: bool,
         diagnostics: []BuildHost.CompilerDiagnostic,
+        stderr_message: ?[]u8 = null,
         config_epoch: u64,
         root_epoch: u64,
+        save_seq: u64 = 0,
 
         fn deinit(self: *BuildSnapshotResult, gpa: Allocator) void {
             gpa.free(self.root_dir);
@@ -2243,6 +2941,7 @@ const WorkerResult = union(enum) {
             for (self.scoped_imports) |*e| e.deinit(gpa);
             if (self.scoped_imports.len > 0) gpa.free(self.scoped_imports);
             freeCompilerDiagSlice(gpa, self.diagnostics);
+            if (self.stderr_message) |s| gpa.free(s);
         }
     };
 
@@ -2254,8 +2953,65 @@ const WorkerResult = union(enum) {
     }
 };
 
+const OwnedRequestId = union(enum) {
+    integer: i64,
+    string: []u8,
+
+    fn deinit(self: *OwnedRequestId, gpa: Allocator) void {
+        switch (self.*) {
+            .integer => {},
+            .string => |s| gpa.free(s),
+        }
+    }
+
+    fn asRequestId(self: OwnedRequestId) Transport.RequestId {
+        return switch (self) {
+            .integer => |n| .{ .integer = n },
+            .string => |s| .{ .string = s },
+        };
+    }
+
+    fn eqlJson(self: OwnedRequestId, v: std.json.Value) bool {
+        return switch (self) {
+            .integer => |n| v == .integer and v.integer == n,
+            .string => |s| v == .string and std.mem.eql(u8, v.string, s),
+        };
+    }
+};
+
+fn tryExtractCancelRequestId(gpa: Allocator, raw: []const u8) ?OwnedRequestId {
+    if (std.mem.find(u8, raw, "$/cancelRequest") == null) return null;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const val = std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), raw, .{}) catch return null;
+    if (val != .object) return null;
+    if (val.object.get("id") != null) return null;
+    const method_v = val.object.get("method") orelse return null;
+    if (method_v != .string or !std.mem.eql(u8, method_v.string, "$/cancelRequest")) return null;
+    const params_v = val.object.get("params") orelse return null;
+    if (params_v != .object) return null;
+    const id_v = params_v.object.get("id") orelse return null;
+    return switch (id_v) {
+        .integer => |n| .{ .integer = n },
+        .string => |s| .{ .string = gpa.dupe(u8, s) catch return null },
+        else => null,
+    };
+}
+
+fn frameMatchesRequestId(gpa: Allocator, raw: []const u8, target: OwnedRequestId) bool {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const val = std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), raw, .{}) catch return false;
+    if (val != .object) return false;
+    const method_v = val.object.get("method") orelse return false;
+    if (method_v != .string) return false;
+    const id_v = val.object.get("id") orelse return false;
+    return target.eqlJson(id_v);
+}
+
 const ServerEvent = union(enum) {
     lsp_frame: []u8,
+    lsp_cancelled: OwnedRequestId,
     lsp_eof,
     lsp_read_err: Transport.ReadError,
     bsp_result: WorkerResult,
@@ -2263,76 +3019,81 @@ const ServerEvent = union(enum) {
     fn deinit(self: *ServerEvent, gpa: Allocator) void {
         switch (self.*) {
             .lsp_frame => |raw| gpa.free(raw),
+            .lsp_cancelled => |*cid| cid.deinit(gpa),
             .bsp_result => |*r| r.deinit(gpa),
             .lsp_eof, .lsp_read_err => {},
         }
     }
 };
 
-const BspWorker = struct {
-    const max_queued_jobs: usize = 32;
+/// Reference-counted cross-thread event inbox shared between `Server` / `BspWorker`
+/// and `stdinReaderThreadMain`. Guarantees zero Use-After-Free even if the client
+/// sends `"exit"` without closing stdin (forcing `reader_thread.detach()`), and bounds
+/// queued LSP frames with backpressure.
+const EventInbox = struct {
+    const max_queued_lsp_frames: usize = 1024;
 
     gpa: Allocator,
     io: Io,
     mutex: Io.Mutex = .init,
-    cond: Io.Condition = .init,
     event_cond: Io.Condition = .init,
-    done_cond: Io.Condition = .init,
-    cmd_cond: Io.Condition = .init,
+    backpressure_cond: Io.Condition = .init,
     reader_eof_cond: Io.Condition = .init,
 
-    stopping: bool = false,
-    busy: bool = false,
+    refs: usize = 1,
+    closed: bool = false,
     reader_eof_seen: bool = false,
-    cmd_pending: bool = false,
-    cmd_reply: ?BspCommandOutcome = null,
-
-    jobs: std.ArrayList(WorkerJob) = .empty,
+    lsp_frame_count: usize = 0,
     events: std.ArrayList(ServerEvent) = .empty,
-    jobs_coalesced: usize = 0,
 
-    // Worker-thread-exclusive BSP session pool (never touched by the LSP main thread!).
-    pool: BspSessionPool = .{},
-    thread: std.Thread = undefined,
-
-    fn start(gpa: Allocator, io: Io) !*BspWorker {
-        const w = try gpa.create(BspWorker);
-        errdefer gpa.destroy(w);
-        w.* = .{
-            .gpa = gpa,
-            .io = io,
-        };
-        w.thread = try std.Thread.spawn(.{}, threadMain, .{w});
-        return w;
+    fn create(gpa: Allocator, io: Io) !*EventInbox {
+        const inbox = try gpa.create(EventInbox);
+        inbox.* = .{ .gpa = gpa, .io = io };
+        return inbox;
     }
 
-    fn stopAndDestroy(self: *BspWorker) void {
-        self.mutex.lockUncancelable(self.io);
-        self.stopping = true;
-        self.cond.signal(self.io);
-        self.done_cond.broadcast(self.io);
-        self.cmd_cond.broadcast(self.io);
-        self.event_cond.broadcast(self.io);
-        self.mutex.unlock(self.io);
-
-        self.thread.join();
-
-        for (self.jobs.items) |*j| j.deinit(self.gpa);
-        self.jobs.deinit(self.gpa);
-        for (self.events.items) |*ev| ev.deinit(self.gpa);
-        self.events.deinit(self.gpa);
-        if (self.cmd_reply) |*r| r.deinit(self.gpa);
-        self.pool.deinit(self.gpa);
-        self.gpa.destroy(self);
-    }
-
-    fn resetReaderState(self: *BspWorker) void {
+    fn retain(self: *EventInbox) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.refs += 1;
+    }
+
+    fn release(self: *EventInbox) void {
+        self.mutex.lockUncancelable(self.io);
+        self.refs -= 1;
+        const last = self.refs == 0;
+        self.mutex.unlock(self.io);
+        if (last) {
+            const gpa = self.gpa;
+            for (self.events.items) |*ev| ev.deinit(gpa);
+            self.events.deinit(gpa);
+            gpa.destroy(self);
+        }
+    }
+
+    fn reopenForRun(self: *EventInbox) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.closed = false;
         self.reader_eof_seen = false;
     }
 
-    fn waitForReaderEof(self: *BspWorker, timeout_ms: u32) bool {
+    fn isClosed(self: *EventInbox) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.closed;
+    }
+
+    fn close(self: *EventInbox) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.closed = true;
+        self.event_cond.broadcast(self.io);
+        self.backpressure_cond.broadcast(self.io);
+        self.reader_eof_cond.broadcast(self.io);
+    }
+
+    fn waitForReaderEof(self: *EventInbox, timeout_ms: u32) bool {
         const deadline = Io.Timeout{ .deadline = .fromNow(self.io, .{
             .raw = .fromMilliseconds(timeout_ms),
             .clock = .awake,
@@ -2345,7 +3106,46 @@ const BspWorker = struct {
         return true;
     }
 
-    fn pushEvent(self: *BspWorker, ev_in: ServerEvent) void {
+    fn pushLspFrame(self: *EventInbox, raw: []u8) void {
+        if (tryExtractCancelRequestId(self.gpa, raw)) |cancel_id_val| {
+            var cancel_id = cancel_id_val;
+            self.gpa.free(raw);
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (!self.closed) {
+                for (self.events.items) |*slot| {
+                    if (slot.* == .lsp_frame and frameMatchesRequestId(self.gpa, slot.lsp_frame, cancel_id)) {
+                        self.gpa.free(slot.lsp_frame);
+                        slot.* = .{ .lsp_cancelled = cancel_id };
+                        self.lsp_frame_count -|= 1;
+                        self.backpressure_cond.signal(self.io);
+                        self.event_cond.signal(self.io);
+                        return;
+                    }
+                }
+            }
+            cancel_id.deinit(self.gpa);
+            return;
+        }
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (!self.closed and self.lsp_frame_count >= max_queued_lsp_frames) {
+            self.backpressure_cond.waitUncancelable(self.io, &self.mutex);
+        }
+        if (self.closed) {
+            self.gpa.free(raw);
+            return;
+        }
+        self.events.append(self.gpa, .{ .lsp_frame = raw }) catch {
+            self.gpa.free(raw);
+            return;
+        };
+        self.lsp_frame_count += 1;
+        self.event_cond.signal(self.io);
+    }
+
+    fn pushEvent(self: *EventInbox, ev_in: ServerEvent) void {
         var ev = ev_in;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -2353,7 +3153,7 @@ const BspWorker = struct {
             self.reader_eof_seen = true;
             self.reader_eof_cond.broadcast(self.io);
         }
-        if (self.stopping) {
+        if (self.closed) {
             ev.deinit(self.gpa);
             return;
         }
@@ -2373,24 +3173,31 @@ const BspWorker = struct {
                 i += 1;
             }
         }
+        if (ev == .lsp_frame) self.lsp_frame_count += 1;
         self.events.append(self.gpa, ev) catch {
+            if (ev == .lsp_frame) self.lsp_frame_count -|= 1;
             ev.deinit(self.gpa);
             return;
         };
         self.event_cond.signal(self.io);
     }
 
-    fn popEvent(self: *BspWorker) ServerEvent {
+    fn popEvent(self: *EventInbox) ServerEvent {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (!self.stopping and self.events.items.len == 0) {
+        while (!self.closed and self.events.items.len == 0) {
             self.event_cond.waitUncancelable(self.io, &self.mutex);
         }
         if (self.events.items.len == 0) return .lsp_eof;
-        return self.events.orderedRemove(0);
+        const ev = self.events.orderedRemove(0);
+        if (ev == .lsp_frame) {
+            self.lsp_frame_count -|= 1;
+            self.backpressure_cond.signal(self.io);
+        }
+        return ev;
     }
 
-    fn takeCompletedResults(self: *BspWorker, out: *std.ArrayList(WorkerResult)) void {
+    fn takeCompletedResults(self: *EventInbox, out: *std.ArrayList(WorkerResult)) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         var i: usize = 0;
@@ -2406,20 +3213,9 @@ const BspWorker = struct {
         }
     }
 
-    fn waitUntilIdle(self: *BspWorker, timeout_ms: u32) bool {
-        const deadline = Io.Timeout{ .deadline = .fromNow(self.io, .{
-            .raw = .fromMilliseconds(timeout_ms),
-            .clock = .awake,
-        }) };
+    fn purgeStaleResults(self: *EventInbox, min_config_epoch: u64) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (!self.stopping and (self.busy or self.jobs.items.len > 0)) {
-            self.done_cond.waitTimeout(self.io, &self.mutex, deadline) catch return false;
-        }
-        return true;
-    }
-
-    fn purgeStaleResultsLocked(self: *BspWorker, min_config_epoch: u64) void {
         var i: usize = 0;
         while (i < self.events.items.len) {
             if (self.events.items[i] == .bsp_result) {
@@ -2437,10 +3233,106 @@ const BspWorker = struct {
         }
     }
 
-    fn purgeStaleResults(self: *BspWorker, min_config_epoch: u64) void {
+    fn purgeRootResults(self: *EventInbox, root_dir: []const u8, next_root_epoch: u64) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.purgeStaleResultsLocked(min_config_epoch);
+        var ei: usize = 0;
+        while (ei < self.events.items.len) {
+            if (self.events.items[ei] == .bsp_result and self.events.items[ei].bsp_result == .build_snapshot) {
+                const s = self.events.items[ei].bsp_result.build_snapshot;
+                if (std.mem.eql(u8, s.root_dir, root_dir) and s.root_epoch < next_root_epoch) {
+                    var dropped = self.events.orderedRemove(ei);
+                    dropped.deinit(self.gpa);
+                    continue;
+                }
+            }
+            ei += 1;
+        }
+    }
+};
+
+const BspWorker = struct {
+    const max_queued_jobs: usize = 32;
+
+    gpa: Allocator,
+    io: Io,
+    inbox: *EventInbox,
+    abort_flag: std.atomic.Value(bool) = .init(false),
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    done_cond: Io.Condition = .init,
+    cmd_cond: Io.Condition = .init,
+
+    stopping: bool = false,
+    busy: bool = false,
+    cmd_pending: bool = false,
+    cmd_reply: ?BspCommandOutcome = null,
+
+    jobs: std.ArrayList(WorkerJob) = .empty,
+    jobs_coalesced: usize = 0,
+
+    // Worker-thread-exclusive BSP session pool (never touched by the LSP main thread!).
+    pool: BspSessionPool = .{},
+    thread: std.Thread = undefined,
+
+    fn start(gpa: Allocator, io: Io) !*BspWorker {
+        const inbox = try EventInbox.create(gpa, io);
+        errdefer inbox.release();
+        const w = try gpa.create(BspWorker);
+        errdefer gpa.destroy(w);
+        w.* = .{
+            .gpa = gpa,
+            .io = io,
+            .inbox = inbox,
+        };
+        w.thread = try std.Thread.spawn(.{}, threadMain, .{w});
+        return w;
+    }
+
+    fn stopAndDestroy(self: *BspWorker) void {
+        self.abort_flag.store(true, .release);
+        self.inbox.close();
+
+        self.mutex.lockUncancelable(self.io);
+        self.stopping = true;
+        self.cond.signal(self.io);
+        self.done_cond.broadcast(self.io);
+        self.cmd_cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+
+        self.thread.join();
+
+        for (self.jobs.items) |*j| j.deinit(self.gpa);
+        self.jobs.deinit(self.gpa);
+        if (self.cmd_reply) |*r| r.deinit(self.gpa);
+        self.pool.deinit(self.gpa);
+        self.inbox.release();
+        self.gpa.destroy(self);
+    }
+
+    fn pushEvent(self: *BspWorker, ev: ServerEvent) void {
+        self.inbox.pushEvent(ev);
+    }
+
+    fn takeCompletedResults(self: *BspWorker, out: *std.ArrayList(WorkerResult)) void {
+        self.inbox.takeCompletedResults(out);
+    }
+
+    fn waitUntilIdle(self: *BspWorker, timeout_ms: u32) bool {
+        const deadline = Io.Timeout{ .deadline = .fromNow(self.io, .{
+            .raw = .fromMilliseconds(timeout_ms),
+            .clock = .awake,
+        }) };
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (!self.stopping and (self.busy or self.jobs.items.len > 0)) {
+            self.done_cond.waitTimeout(self.io, &self.mutex, deadline) catch return false;
+        }
+        return true;
+    }
+
+    fn purgeStaleResults(self: *BspWorker, min_config_epoch: u64) void {
+        self.inbox.purgeStaleResults(min_config_epoch);
     }
 
     fn enqueueFetchBuiltin(self: *BspWorker, zig_exe: []const u8, config_epoch: u64) void {
@@ -2473,13 +3365,14 @@ const BspWorker = struct {
 
     fn enqueueRemoveRoot(self: *BspWorker, build_root: []const u8, next_root_epoch: u64) void {
         const dup = self.gpa.dupe(u8, build_root) catch return;
+        self.inbox.purgeRootResults(build_root, next_root_epoch);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.stopping) {
             self.gpa.free(dup);
             return;
         }
-        // Drop queued refresh jobs AND already-completed stale snapshots for the deleted root.
+        // Drop queued refresh jobs for the deleted root.
         var i: usize = 0;
         while (i < self.jobs.items.len) {
             if (self.jobs.items[i] == .refresh_graph and
@@ -2492,18 +3385,6 @@ const BspWorker = struct {
             }
             i += 1;
         }
-        var ei: usize = 0;
-        while (ei < self.events.items.len) {
-            if (self.events.items[ei] == .bsp_result and self.events.items[ei].bsp_result == .build_snapshot) {
-                const s = self.events.items[ei].bsp_result.build_snapshot;
-                if (std.mem.eql(u8, s.root_dir, dup) and s.root_epoch < next_root_epoch) {
-                    var dropped = self.events.orderedRemove(ei);
-                    dropped.deinit(self.gpa);
-                    continue;
-                }
-            }
-            ei += 1;
-        }
         // Never drop `remove_root` due to queue cap (avoid leaking a dead session slot).
         self.jobs.append(self.gpa, .{ .remove_root = dup }) catch {
             self.gpa.free(dup);
@@ -2513,6 +3394,7 @@ const BspWorker = struct {
     }
 
     fn enqueueResetAll(self: *BspWorker, new_config_epoch: u64) void {
+        self.inbox.purgeStaleResults(new_config_epoch);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.stopping) return;
@@ -2527,7 +3409,6 @@ const BspWorker = struct {
                 .fetch_builtin, .run_command => i += 1,
             }
         }
-        self.purgeStaleResultsLocked(new_config_epoch);
         self.jobs.append(self.gpa, .reset_all) catch return;
         self.cond.signal(self.io);
     }
@@ -2544,7 +3425,8 @@ const BspWorker = struct {
         force_restart: bool,
         config_epoch: u64,
         root_epoch: u64,
-    ) void {
+        save_seq: u64,
+    ) bool {
         var job = buildRefreshJob(
             self.gpa,
             build_root,
@@ -2557,13 +3439,14 @@ const BspWorker = struct {
             force_restart,
             config_epoch,
             root_epoch,
-        ) catch return;
+            save_seq,
+        ) catch return false;
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.stopping) {
             job.deinit(self.gpa);
-            return;
+            return false;
         }
 
         // Coalesce rapid saves for the same `build_root` into one latest job (unioning flags).
@@ -2577,19 +3460,20 @@ const BspWorker = struct {
                 existing.refresh_graph = job;
                 self.jobs_coalesced += 1;
                 self.cond.signal(self.io);
-                return;
+                return true;
             }
         }
 
         if (self.jobs.items.len >= max_queued_jobs) {
             job.deinit(self.gpa);
-            return;
+            return false;
         }
         self.jobs.append(self.gpa, .{ .refresh_graph = job }) catch {
             job.deinit(self.gpa);
-            return;
+            return false;
         };
         self.cond.signal(self.io);
+        return true;
     }
 
     fn runCommandSync(
@@ -2601,8 +3485,10 @@ const BspWorker = struct {
         step_name: []const u8,
         build_args: []const []u8,
         run_test: bool,
+        test_filter: ?[]const u8,
         config_epoch: u64,
         root_epoch: u64,
+        save_seq: u64,
     ) BspCommandOutcome {
         var job = buildRefreshJob(
             self.gpa,
@@ -2616,12 +3502,18 @@ const BspWorker = struct {
             false,
             config_epoch,
             root_epoch,
+            save_seq,
         ) catch return .{ .ok = false };
+        const filter_dup: ?[]u8 = if (test_filter) |f| (self.gpa.dupe(u8, f) catch {
+            job.deinit(self.gpa);
+            return .{ .ok = false };
+        }) else null;
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.stopping) {
             job.deinit(self.gpa);
+            if (filter_dup) |f| self.gpa.free(f);
             return .{ .ok = false };
         }
         self.cmd_pending = true;
@@ -2629,9 +3521,10 @@ const BspWorker = struct {
             old.deinit(self.gpa);
             self.cmd_reply = null;
         }
-        self.jobs.append(self.gpa, .{ .run_command = .{ .job = job, .run_test = run_test } }) catch {
+        self.jobs.append(self.gpa, .{ .run_command = .{ .job = job, .run_test = run_test, .test_filter = filter_dup } }) catch {
             self.cmd_pending = false;
             job.deinit(self.gpa);
+            if (filter_dup) |f| self.gpa.free(f);
             return .{ .ok = false };
         };
         self.cond.signal(self.io);
@@ -2658,6 +3551,7 @@ const BspWorker = struct {
         force_restart: bool,
         config_epoch: u64,
         root_epoch: u64,
+        save_seq: u64,
     ) Allocator.Error!WorkerJob.RefreshJob {
         const root_d = try gpa.dupe(u8, build_root);
         errdefer gpa.free(root_d);
@@ -2690,6 +3584,7 @@ const BspWorker = struct {
             .force_restart = force_restart,
             .config_epoch = config_epoch,
             .root_epoch = root_epoch,
+            .save_seq = save_seq,
         };
     }
 
@@ -2710,7 +3605,7 @@ const BspWorker = struct {
 
             switch (job) {
                 .run_command => |c| {
-                    var outcome = self.pool.executeCommand(self.gpa, self.io, c.job.asSpec(), c.run_test);
+                    var outcome = self.pool.executeCommand(self.gpa, self.io, c.job.asSpec(), c.run_test, c.test_filter, &self.abort_flag);
                     job.deinit(self.gpa);
                     self.mutex.lockUncancelable(self.io);
                     if (self.stopping) {
@@ -2754,7 +3649,7 @@ const BspWorker = struct {
                 return null;
             },
             .refresh_graph => |*j| {
-                return self.pool.executeRefresh(self.gpa, self.io, j.asSpec());
+                return self.pool.executeRefresh(self.gpa, self.io, j.asSpec(), &self.abort_flag);
             },
             .run_command => unreachable,
         }
@@ -3027,7 +3922,7 @@ test "End-to-end LSP session: full feature suite, $/cancelRequest, and lifecycle
     var saw_fold = false;
     var saw_action = false;
     var saw_typedef = false;
-    var saw_cancelled = false;
+    var saw_after_unknown_cancel = false;
     var saw_post_shutdown_err = false;
 
     while (try vt.readRawMessage()) |msg| {
@@ -3047,7 +3942,7 @@ test "End-to-end LSP session: full feature suite, $/cancelRequest, and lifecycle
         if (std.mem.find(u8, msg, "\"id\":6") != null and std.mem.find(u8, msg, "\"kind\":\"comment\"") != null) saw_fold = true;
         if (std.mem.find(u8, msg, "\"id\":7") != null and std.mem.find(u8, msg, "_ = unused;") != null) saw_action = true;
         if (std.mem.find(u8, msg, "\"id\":8") != null and std.mem.find(u8, msg, "\"line\":2") != null) saw_typedef = true;
-        if (std.mem.find(u8, msg, "\"id\":9") != null and std.mem.find(u8, msg, "\"result\"") != null) saw_cancelled = true;
+        if (std.mem.find(u8, msg, "\"id\":9") != null and std.mem.find(u8, msg, "\"result\"") != null) saw_after_unknown_cancel = true;
         if (std.mem.find(u8, msg, "\"id\":11") != null and std.mem.find(u8, msg, "-32600") != null) saw_post_shutdown_err = true;
     }
 
@@ -3060,7 +3955,7 @@ test "End-to-end LSP session: full feature suite, $/cancelRequest, and lifecycle
     try std.testing.expect(saw_fold);
     try std.testing.expect(saw_action);
     try std.testing.expect(saw_typedef);
-    try std.testing.expect(saw_cancelled);
+    try std.testing.expect(saw_after_unknown_cancel);
     try std.testing.expect(saw_post_shutdown_err);
 }
 
@@ -4240,5 +5135,312 @@ test "R7: Server JSON-RPC error codes (-32700/-32600/-32601), warmed_roots dedup
         srv.processRawMessage(req_arena.allocator(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") catch {};
         _ = req_arena.reset(.retain_capacity);
         srv.processRawMessage(req_arena.allocator(), "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/oom.zig\",\"languageId\":\"zig\",\"version\":1,\"text\":\"pub const a = 1;\\n\"}}}") catch {};
+    }
+}
+
+test "Batch 1-3 Server: stale BSP version fencing on didChange, closed-file diagnostics & clearing, refreshSupport gate, $/progress, queued $/cancelRequest (-32800), multi-root folders, standalone CodeLens test filter, and detached-stdin shutdown safety" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Stale `zig.bsp` suppression when open buffer has unsaved `didChange` edits + closed-file publishing/clearing + `window/showMessage`
+    {
+        var reqs: std.ArrayList(u8) = .empty;
+        defer reqs.deinit(gpa);
+        try appendFrame(&reqs, gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///proj\"}}");
+        try appendFrame(&reqs, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+        try appendFrame(&reqs, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///proj/src/a.zig\",\"languageId\":\"zig\",\"version\":1,\"text\":\"pub const x: u32 = 1;\\n\"}}}");
+
+        var in_r: Io.Reader = .fixed(reqs.items);
+        var out_w: Io.Writer.Allocating = .init(gpa);
+        defer out_w.deinit();
+        var srv = try Server.init(gpa, null, &in_r, &out_w.writer, .{ .enable_bsp_on_save = true });
+        defer srv.deinit();
+        try srv.run();
+        out_w.clearRetainingCapacity();
+
+        var arena_s = std.heap.ArenaAllocator.init(gpa);
+        defer arena_s.deinit();
+        const arena = arena_s.allocator();
+
+        // Inject BSP diagnostics for both open `/proj/src/a.zig` AND closed `/proj/build.zig` + stderr notice
+        const diags = try gpa.alloc(BuildHost.CompilerDiagnostic, 2);
+        diags[0] = .{
+            .file_path = try gpa.dupe(u8, "/proj/src/a.zig"),
+            .line = 0,
+            .column = 4,
+            .message = try gpa.dupe(u8, "on-disk-type-mismatch"),
+        };
+        diags[1] = .{
+            .file_path = try gpa.dupe(u8, "/proj/build.zig"),
+            .line = 2,
+            .column = 0,
+            .message = try gpa.dupe(u8, "closed-build-zig-error"),
+        };
+        srv.replaceCompilerDiagsForRoot("/proj", diags);
+        try srv.notifyDiagnosticsUpdated(arena);
+
+        // Both open `a.zig` and closed `build.zig` diagnostics were published!
+        try std.testing.expect(std.mem.find(u8, out_w.written(), "on-disk-type-mismatch") != null);
+        try std.testing.expect(std.mem.find(u8, out_w.written(), "file:///proj/build.zig") != null);
+        try std.testing.expect(std.mem.find(u8, out_w.written(), "closed-build-zig-error") != null);
+
+        // User edits `a.zig` in-memory (`version: 2`, unsaved): stale `on-disk-type-mismatch` MUST be suppressed!
+        out_w.clearRetainingCapacity();
+        var edit_reqs: std.ArrayList(u8) = .empty;
+        defer edit_reqs.deinit(gpa);
+        try appendFrame(&edit_reqs, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///proj/src/a.zig\",\"version\":2},\"contentChanges\":[{\"text\":\"// inserted top line\\npub const x: u32 = 1;\\n\"}]}}");
+        var edit_r: Io.Reader = .fixed(edit_reqs.items);
+        srv.transport.in = &edit_r;
+        try srv.run();
+        try std.testing.expect(std.mem.find(u8, out_w.written(), "publishDiagnostics") != null);
+        try std.testing.expect(std.mem.find(u8, out_w.written(), "on-disk-type-mismatch") == null);
+
+        // When build errors resolve, previously-published closed `file:///proj/build.zig` receives empty `diagnostics:[]`!
+        out_w.clearRetainingCapacity();
+        srv.replaceCompilerDiagsForRoot("/proj", &.{});
+        try srv.notifyDiagnosticsUpdated(arena);
+        try std.testing.expect(std.mem.find(u8, out_w.written(), "\"uri\":\"file:///proj/build.zig\",\"diagnostics\":[]") != null);
+
+        // Stderr failure with 0 ErrorBundle diagnostics surfaces `window/showMessage`
+        out_w.clearRetainingCapacity();
+        srv.emitBuildFailureNotice(arena, &.{}, "thread 123 panic: runtime boom\nstack trace...");
+        try std.testing.expect(std.mem.find(u8, out_w.written(), "window/showMessage") != null);
+        try std.testing.expect(std.mem.find(u8, out_w.written(), "runtime boom") != null);
+    }
+
+    // 2. LSP 3.17 `workspace/diagnostic/refresh` capability gate & `$/progress` notifications
+    {
+        // 2a. Pull client WITHOUT `refreshSupport: true` gets ZERO `workspace/diagnostic/refresh` requests.
+        var reqs_no_rs: std.ArrayList(u8) = .empty;
+        defer reqs_no_rs.deinit(gpa);
+        try appendFrame(&reqs_no_rs, gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"textDocument\":{\"diagnostic\":{}}}}}");
+        try appendFrame(&reqs_no_rs, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+        var in1: Io.Reader = .fixed(reqs_no_rs.items);
+        var out1: Io.Writer.Allocating = .init(gpa);
+        defer out1.deinit();
+        var srv1 = try Server.init(gpa, null, &in1, &out1.writer, .{ .enable_bsp_on_save = false });
+        defer srv1.deinit();
+        try srv1.run();
+        try std.testing.expect(srv1.client_pull_diagnostics and !srv1.client_diag_refresh_support);
+        out1.clearRetainingCapacity();
+        var a1 = std.heap.ArenaAllocator.init(gpa);
+        defer a1.deinit();
+        try srv1.notifyDiagnosticsUpdated(a1.allocator());
+        try std.testing.expectEqual(@as(usize, 0), out1.written().len);
+
+        // 2b. Pull client WITH `refreshSupport: true` + `workDoneProgress: true` receives both!
+        var reqs_rs: std.ArrayList(u8) = .empty;
+        defer reqs_rs.deinit(gpa);
+        try appendFrame(&reqs_rs, gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"textDocument\":{\"diagnostic\":{}},\"workspace\":{\"diagnostics\":{\"refreshSupport\":true}},\"window\":{\"workDoneProgress\":true}}}}");
+        try appendFrame(&reqs_rs, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+        var in2: Io.Reader = .fixed(reqs_rs.items);
+        var out2: Io.Writer.Allocating = .init(gpa);
+        defer out2.deinit();
+        var srv2 = try Server.init(gpa, null, &in2, &out2.writer, .{ .enable_bsp_on_save = false });
+        defer srv2.deinit();
+        try srv2.run();
+        try std.testing.expect(srv2.client_diag_refresh_support and srv2.client_work_done_progress);
+        out2.clearRetainingCapacity();
+        try srv2.notifyDiagnosticsUpdated(a1.allocator());
+        const tok = srv2.beginWorkDoneProgress("zig build check", "demo");
+        srv2.endWorkDoneProgress(tok, "done");
+        try std.testing.expect(std.mem.find(u8, out2.written(), "workspace/diagnostic/refresh") != null);
+        try std.testing.expect(std.mem.find(u8, out2.written(), "window/workDoneProgress/create") != null);
+        try std.testing.expect(std.mem.find(u8, out2.written(), "\"kind\":\"begin\"") != null);
+        try std.testing.expect(std.mem.find(u8, out2.written(), "\"kind\":\"end\"") != null);
+    }
+
+    // 3. Queued `$/cancelRequest` in `EventInbox` cancels queued request in-place -> `-32800` (`RequestCancelled`)
+    //    AND detached-stdin shutdown (`exit` without stdin EOF) has zero UAF and zero leaks!
+    {
+        const OpenStdin = struct {
+            io: Io,
+            data: []const u8,
+            pos: usize = 0,
+            mutex: Io.Mutex = .init,
+            cond: Io.Condition = .init,
+            allow_eof: bool = false,
+            reader: Io.Reader,
+
+            fn streamFn(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+                const self: *@This() = @fieldParentPtr("reader", r);
+                if (self.pos < self.data.len) {
+                    const rem = self.data[self.pos..];
+                    const n = @min(rem.len, limit.toInt() orelse rem.len);
+                    try w.writeAll(rem[0..n]);
+                    self.pos += n;
+                    return n;
+                }
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                while (!self.allow_eof) {
+                    self.cond.waitUncancelable(self.io, &self.mutex);
+                }
+                return error.EndOfStream;
+            }
+
+            fn closePipe(self: *@This()) void {
+                self.mutex.lockUncancelable(self.io);
+                self.allow_eof = true;
+                self.cond.broadcast(self.io);
+                self.mutex.unlock(self.io);
+            }
+        };
+
+        // Test EventInbox in-place request cancellation directly before popEvent:
+        const inbox = try EventInbox.create(gpa, io);
+        inbox.pushLspFrame(try gpa.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"textDocument/hover\",\"params\":{}}"));
+        inbox.pushLspFrame(try gpa.dupe(u8, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":42}}"));
+        var cancelled_ev = inbox.popEvent();
+        try std.testing.expect(cancelled_ev == .lsp_cancelled);
+        try std.testing.expectEqual(@as(i64, 42), cancelled_ev.lsp_cancelled.integer);
+        cancelled_ev.deinit(gpa);
+        inbox.release();
+
+        // Test full Server `.async_worker` shutdown + exit while stdin pipe stays open (`detach()` path):
+        var frames: std.ArrayList(u8) = .empty;
+        defer frames.deinit(gpa);
+        try appendFrame(&frames, gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+        try appendFrame(&frames, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+        try appendFrame(&frames, gpa, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}");
+        try appendFrame(&frames, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+        var rbuf: [1024]u8 = undefined;
+        var open_in: OpenStdin = .{
+            .io = io,
+            .data = frames.items,
+            .reader = .{
+                .vtable = &.{ .stream = OpenStdin.streamFn },
+                .buffer = &rbuf,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+        var out_w: Io.Writer.Allocating = .init(gpa);
+        defer out_w.deinit();
+
+        {
+            var srv = try Server.init(gpa, io, &open_in.reader, &out_w.writer, .{
+                .enable_bsp_on_save = false,
+                .bsp_mode = .async_worker,
+            });
+            try srv.run();
+            try std.testing.expectEqual(@as(u8, 0), srv.exitCode());
+            // Destroy Server BEFORE stdin hits EOF (exercising detached reader + ref-counted EventInbox!)
+            srv.deinit();
+        }
+        // Now release stdin EOF and yield briefly so the detached thread releases the last EventInbox ref cleanly.
+        open_in.closePipe();
+        io.sleep(.fromMilliseconds(30), .awake) catch {};
+    }
+
+    // 4. Multi-root `workspaceFolders` + `didChangeWorkspaceFolders` + standalone `CodeLens` single-test filter (`zls.runTest`)
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cwd = try std.process.currentPathAlloc(io, gpa);
+        defer gpa.free(cwd);
+        const base_abs = try std.Io.Dir.path.resolve(gpa, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+        defer gpa.free(base_abs);
+
+        try tmp.dir.createDirPath(io, "ws_a/src");
+        try tmp.dir.createDirPath(io, "ws_b/src");
+        try tmp.dir.createDirPath(io, "standalone");
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws_a/build.zig", .data = "const std = @import(\"std\");\npub fn build(_: *std.Build) void {}\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws_b/build.zig", .data = "const std = @import(\"std\");\npub fn build(_: *std.Build) void {}\n" });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "standalone/single_test.zig",
+            .data =
+            \\const std = @import("std");
+            \\test "pass_one" {
+            \\    try std.testing.expectEqual(@as(u32, 4), 2 + 2);
+            \\}
+            \\test "fail_two" {
+            \\    return error.IntentionalTestFailure;
+            \\}
+            \\
+            ,
+        });
+
+        const ws_a_abs = try std.Io.Dir.path.resolve(gpa, &.{ base_abs, "ws_a" });
+        defer gpa.free(ws_a_abs);
+        const ws_b_abs = try std.Io.Dir.path.resolve(gpa, &.{ base_abs, "ws_b" });
+        defer gpa.free(ws_b_abs);
+        const ws_b_file = try std.Io.Dir.path.resolve(gpa, &.{ ws_b_abs, "src", "mod.zig" });
+        defer gpa.free(ws_b_file);
+        const standalone_file = try std.Io.Dir.path.resolve(gpa, &.{ base_abs, "standalone", "single_test.zig" });
+        defer gpa.free(standalone_file);
+
+        const uri_a = try Transport.pathToUri(gpa, ws_a_abs);
+        defer gpa.free(uri_a);
+        const uri_b = try Transport.pathToUri(gpa, ws_b_abs);
+        defer gpa.free(uri_b);
+        const uri_standalone = try Transport.pathToUri(gpa, standalone_file);
+        defer gpa.free(uri_standalone);
+
+        var stream: std.ArrayList(u8) = .empty;
+        defer stream.deinit(gpa);
+        const init_msg = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"rootUri\":\"{s}\",\"workspaceFolders\":[{{\"uri\":\"{s}\",\"name\":\"a\"}},{{\"uri\":\"{s}\",\"name\":\"b\"}}]}}}}",
+            .{ uri_a, uri_a, uri_b },
+        );
+        defer gpa.free(init_msg);
+        try appendFrame(&stream, gpa, init_msg);
+        try appendFrame(&stream, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+
+        // Single-test CodeLens execution: `"pass_one"` succeeds (`ok: true`), `"fail_two"` fails (`ok: false`)!
+        const cmd_pass = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/executeCommand\",\"params\":{{\"command\":\"zls.runTest\",\"arguments\":[\"{s}\",\"pass_one\"]}}}}",
+            .{uri_standalone},
+        );
+        defer gpa.free(cmd_pass);
+        try appendFrame(&stream, gpa, cmd_pass);
+
+        const cmd_fail = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace/executeCommand\",\"params\":{{\"command\":\"zls.runTest\",\"arguments\":[\"{s}\",\"fail_two\"]}}}}",
+            .{uri_standalone},
+        );
+        defer gpa.free(cmd_fail);
+        try appendFrame(&stream, gpa, cmd_fail);
+
+        var in_r: Io.Reader = .fixed(stream.items);
+        var out_w: Io.Writer.Allocating = .init(gpa);
+        defer out_w.deinit();
+        var srv = try Server.init(gpa, io, &in_r, &out_w.writer, .{ .enable_bsp_on_save = false });
+        defer srv.deinit();
+        try srv.run();
+
+        // Multi-root `resolveBuildRoot` resolves `ws_b/src/mod.zig` to `ws_b` (not `ws_a`!)
+        const resolved_b = srv.resolveBuildRoot(io, ws_b_file).?;
+        defer gpa.free(resolved_b);
+        try std.testing.expectEqualStrings(ws_b_abs, resolved_b);
+
+        // Dynamic `workspace/didChangeWorkspaceFolders` removing `ws_b` updates `workspace_folders`
+        var rem_stream: std.ArrayList(u8) = .empty;
+        defer rem_stream.deinit(gpa);
+        const rem_msg = try gpa.print(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{{\"event\":{{\"added\":[],\"removed\":[{{\"uri\":\"{s}\",\"name\":\"b\"}}]}}}}}}",
+            .{uri_b},
+        );
+        defer gpa.free(rem_msg);
+        try appendFrame(&rem_stream, gpa, rem_msg);
+        var rem_r: Io.Reader = .fixed(rem_stream.items);
+        srv.transport.in = &rem_r;
+        try srv.run();
+        try std.testing.expectEqual(@as(usize, 1), srv.workspace_folders.items.len);
+
+        var vr: Io.Reader = .fixed(out_w.written());
+        var dummy: Io.Writer.Allocating = .init(gpa);
+        defer dummy.deinit();
+        var vt = Transport.init(gpa, &vr, &dummy.writer);
+        defer vt.deinit();
+        var saw_pass_ok = false;
+        var saw_fail_false = false;
+        while (try vt.readRawMessage()) |msg| {
+            if (std.mem.find(u8, msg, "\"id\":2") != null and std.mem.find(u8, msg, "\"ok\":true") != null) saw_pass_ok = true;
+            if (std.mem.find(u8, msg, "\"id\":3") != null and std.mem.find(u8, msg, "\"ok\":false") != null) saw_fail_false = true;
+        }
+        try std.testing.expect(saw_pass_ok);
+        try std.testing.expect(saw_fail_false);
     }
 }

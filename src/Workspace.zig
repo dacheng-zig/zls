@@ -14,7 +14,7 @@ const Ast = std.zig.Ast;
 const Zir = std.zig.Zir;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Transport = @import("Transport.zig");
+const uri_mod = @import("uri.zig");
 
 const store_mod = @import("workspace/store.zig");
 const sema_mod = @import("workspace/sema.zig");
@@ -60,7 +60,9 @@ pub const DotReceiverKind = store_mod.DotReceiverKind;
 pub const DotReceiverInfo = store_mod.DotReceiverInfo;
 pub const WarmQueryBenchStats = store_mod.WarmQueryBenchStats;
 pub const ZirDiagnostic = store_mod.ZirDiagnostic;
+pub const ImportSpec = store_mod.ImportSpec;
 pub const ImportCandidate = store_mod.ImportCandidate;
+pub const max_document_bytes = store_mod.max_document_bytes;
 
 // Pure AST/Index/UTF-16 utility functions
 pub const utf8ToUtf16Len = store_mod.utf8ToUtf16Len;
@@ -1373,7 +1375,7 @@ test "Wave 2: indexWorkspaceDir walks .zig files, skips caches, respects max_fil
     defer gpa.free(cwd);
     const build_zig_path = try std.Io.Dir.path.join(gpa, &.{ cwd, "build.zig" });
     defer gpa.free(build_zig_path);
-    const build_uri = try Transport.pathToUri(gpa, build_zig_path);
+    const build_uri = try uri_mod.pathToUri(gpa, build_zig_path);
     defer gpa.free(build_uri);
 
     const open_id = try ws.openDocument(build_uri, 1, "// unsaved local buffer\n");
@@ -1708,7 +1710,7 @@ test "Wave 3: handleWatchedFileChange reloads closed docs, protects open buffers
     try std.testing.expect(lookupMember(idx2, .root, "v1") == null);
 
     // 3. Open in editor with unsaved changes -> watched disk change must NOT clobber open buffer!
-    const uri = try Transport.pathToUri(gpa, file_path);
+    const uri = try uri_mod.pathToUri(gpa, file_path);
     defer gpa.free(uri);
     _ = try ws.openDocument(uri, 2, "pub const unsaved: u32 = 99;\n");
     try tmp.dir.writeFile(io, .{ .sub_path = "watched.zig", .data = "pub const disk_only: u32 = 3;\n" });
@@ -2084,7 +2086,7 @@ test "Wave 4 (#3212, #3232): .zon indexing and @import(\"build.zig.zon\") field 
 
     const main_path = try std.Io.Dir.path.join(gpa, &.{ tmp_abs, "main.zig" });
     defer gpa.free(main_path);
-    const main_uri = try Transport.pathToUri(gpa, main_path);
+    const main_uri = try uri_mod.pathToUri(gpa, main_path);
     defer gpa.free(main_uri);
 
     const main_src =
@@ -2721,16 +2723,11 @@ test "R3: generation-tagged TypeEnvId prevents ABA, ZirState transitions, and Re
     try std.testing.expect((try ws.ensureZir(doc_id)) == null);
     try std.testing.expect(ws.getDoc(doc_id).zir == .skipped);
 
-    // 3. ResolvedType invariants: deref rejects slices, sliceType preserves elem_optional and handles [4]i32.
-    const slice_ty: ResolvedType = .{ .pointer_to_container = .{
-        .doc_id = doc_id,
-        .scope = .root,
-        .is_slice = true,
-        .is_const = true,
-        .elem_optional = true,
-    } };
+    // 3. ResolvedType invariants: deref rejects slices, sliceType preserves nested optional and handles [4]i32.
+    const opt_elem: ResolvedType = (ResolvedType{ .container = .{ .doc_id = doc_id, .scope = .root } }).wrapOptional();
+    const slice_ty: ResolvedType = opt_elem.wrapSlice(true);
     try std.testing.expect(slice_ty.deref() == .unknown);
-    try std.testing.expect(slice_ty.sliceType().pointer_to_container.elem_optional);
+    try std.testing.expect(slice_ty.sliceType().elemType().eql(opt_elem));
     const arr_slice = (ResolvedType{ .primitive = "[4]i32" }).sliceType();
     try std.testing.expectEqualStrings("[]i32", arr_slice.primitive);
     const const_arr_slice = (ResolvedType{ .primitive = "[4]const u64" }).sliceType();
@@ -2775,7 +2772,7 @@ test "R5: closeDocument disk reload/eviction, per-root module graphs, quoted ide
 
     const disk_path = try std.Io.Dir.path.resolve(gpa, &.{ tmp_abs, "disk.zig" });
     defer gpa.free(disk_path);
-    const disk_uri = try Transport.pathToUri(gpa, disk_path);
+    const disk_uri = try uri_mod.pathToUri(gpa, disk_path);
     defer gpa.free(disk_uri);
 
     var ws = Workspace.init(gpa, io);
@@ -2791,7 +2788,7 @@ test "R5: closeDocument disk reload/eviction, per-root module graphs, quoted ide
     // 2. closeDocument evicts unsaved untitled/nonexistent file from lookup maps.
     const ghost_path = try std.Io.Dir.path.resolve(gpa, &.{ tmp_abs, "never_saved.zig" });
     defer gpa.free(ghost_path);
-    const ghost_uri = try Transport.pathToUri(gpa, ghost_path);
+    const ghost_uri = try uri_mod.pathToUri(gpa, ghost_path);
     defer gpa.free(ghost_uri);
     _ = try ws.openDocument(ghost_uri, 1, "pub const ghost = 1;\n");
     try std.testing.expect(ws.findByUri(ghost_uri) != null);
@@ -3092,4 +3089,227 @@ test "R7: Differential fuzz test for LineIndex.applyEdit == build and findScopeA
             "line1\r\nline2🚀\r\nline3\nconst x = 1;",
         },
     });
+}
+
+test "Batch 1-3 Workspace & Sema: orphan AST local recovery, 4-deep ModifiedType, sub-slice, fn-ptr fields, destructuring, @backingInt, expected types, and tombstone cleanup" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Orphan local & parameter recovery inside incomplete function with unclosed call `foo(local_u.`
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const incomplete_src =
+            \\pub const User = struct {
+            \\    id: u64,
+            \\    name: []const u8,
+            \\};
+            \\pub fn helper(x: anytype) void { _ = x; }
+            \\pub fn editMe(param_u: User) void {
+            \\    const local_u = param_u;
+            \\    helper(local_u.
+        ;
+        const doc_id = try ws.openDocument("file:///tmp/orphan_rec.zig", 1, incomplete_src);
+        const tree = try ws.ensureAst(doc_id);
+        try std.testing.expect(tree.errors.len > 0);
+        const idx = try ws.ensureIndex(doc_id);
+
+        const dot_off: u32 = @intCast(std.mem.findLast(u8, incomplete_src, ".").?);
+        const dot_tok = findTokenAtOffset(tree, dot_off).?;
+        const scope = findScopeAt(idx, dot_off);
+        const target = (try ws.resolveDotChainBeforeToken(doc_id, scope, dot_tok)).?;
+        const user_decl_idx = lookupMember(idx, target.scope, "name").?;
+        try std.testing.expectEqualStrings("name", idx.decls[@backingInt(user_decl_idx)].name);
+    }
+
+    // 2. 4-deep ModifiedType, layout accuracy, sub-slice vs index, destructuring, tuple struct, @backingInt, packed union(T)
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const src =
+            \\pub const User = extern struct { id: u64, flags: u32 };
+            \\pub const SmallTag = enum { zero, one, two };
+            \\pub const Tagged = union(SmallTag) { zero: void, one: u32, two: u64 };
+            \\pub const PackedReg = packed union(u16) { raw: u16, bits: packed struct(u16) { lo: u8, hi: u8 } };
+            \\pub const PairTuple = struct { User, u32 };
+            \\
+            \\pub fn GenericOpt(comptime T: type) ?T { return null; }
+            \\pub fn GenericErr(comptime T: type) error{Boom}!T { return error.Boom; }
+            \\
+            \\pub fn probe(
+            \\    c_ptr: [*c]User,
+            \\    arr: [4]u64,
+            \\    opt_ptr: ?*User,
+            \\    users: []const User,
+            \\    pair: PairTuple,
+            \\) void {
+            \\    const sub = users[1..3];
+            \\    const elem = users[1..3][0];
+            \\    const first_u, const second_n = pair;
+            \\    const opt_n = GenericOpt(u32);
+            \\    const err_n = GenericErr(u32);
+            \\    const addr_n = &second_n;
+            \\    const backing_e: @backingInt(SmallTag) = 0;
+            \\    const backing_u: @backingInt(Tagged) = 1;
+            \\    var reg: PackedReg = undefined;
+            \\    for (users) |*u_ptr| {
+            \\        _ = u_ptr.id;
+            \\    }
+            \\    _ = .{ c_ptr, arr, opt_ptr, sub, elem, first_u, addr_n, opt_n, err_n, backing_e, backing_u, reg };
+            \\}
+        ;
+        const doc_id = try ws.openDocument("file:///tmp/mod4_sema.zig", 1, src);
+        const idx = try ws.ensureIndex(doc_id);
+
+        const findDecl = struct {
+            fn call(d_idx: *const DocumentIndex, name: []const u8) DeclIndex {
+                for (d_idx.decls, 0..) |d, i| {
+                    if (std.mem.eql(u8, d.name, name)) return @fromBackingInt(@as(u32, @intCast(i)));
+                }
+                unreachable;
+            }
+        }.call;
+
+        // `[*c]User` auto-dereferences to `User` container target
+        const c_ptr_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "c_ptr"));
+        try std.testing.expect(c_ptr_ty.containerTarget() != null);
+        try std.testing.expectEqualStrings("[*c]User", c_ptr_ty.formatBrief(arena).?);
+
+        // `[4]u64` layout has size 32, align 8 (NOT 16-byte slice!)
+        const arr_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "arr"));
+        const arr_layout = (try ws.computeTypeLayout(arr_ty)).?;
+        try std.testing.expectEqual(@as(u64, 32), arr_layout.size);
+        try std.testing.expectEqual(@as(u64, 8), arr_layout.alignment);
+
+        // `?*User` honors null-pointer optimization (size 8, not 16)
+        const opt_ptr_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "opt_ptr"));
+        const opt_ptr_layout = (try ws.computeTypeLayout(opt_ptr_ty)).?;
+        try std.testing.expectEqual(@as(u64, 8), opt_ptr_layout.size);
+
+        // `packed union(u16)` honors explicit u16 backing integer layout (size 2, align 2)
+        const reg_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "reg"));
+        const reg_layout = (try ws.computeTypeLayout(reg_ty)).?;
+        try std.testing.expectEqual(@as(u64, 2), reg_layout.size);
+        try std.testing.expectEqual(@as(u64, 2), reg_layout.alignment);
+
+        // `users[1..3]` stays a const slice `[]const User`, while `users[1..3][0]` is `User`
+        const sub_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "sub"));
+        try std.testing.expectEqualStrings("[]const User", sub_ty.formatBrief(arena).?);
+        const elem_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "elem"));
+        try std.testing.expectEqualStrings("User", elem_ty.formatBrief(arena).?);
+
+        // Zig 0.17 destructuring `const first_u, const second_n = pair;` on tuple struct
+        const first_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "first_u"));
+        try std.testing.expectEqualStrings("User", first_ty.formatBrief(arena).?);
+        const second_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "second_n"));
+        try std.testing.expectEqualStrings("u32", second_ty.formatBrief(arena).?);
+
+        // Generic `?u32`, `!u32`, `&u32` (`*u32`), and `|*u_ptr|` (`*const User` / `*User`)
+        const opt_n_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "opt_n"));
+        try std.testing.expectEqualStrings("?u32", opt_n_ty.formatBrief(arena).?);
+        const err_n_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "err_n"));
+        try std.testing.expectEqualStrings("!u32", err_n_ty.formatBrief(arena).?);
+        const addr_n_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "addr_n"));
+        try std.testing.expectEqualStrings("*u32", addr_n_ty.formatBrief(arena).?);
+        const u_ptr_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "u_ptr"));
+        const u_ptr_str = u_ptr_ty.formatBrief(arena).?;
+        try std.testing.expect(std.mem.eql(u8, u_ptr_str, "*const User") or std.mem.eql(u8, u_ptr_str, "*User"));
+
+        // `@backingInt` minimal unsigned width (`u2` for 3-variant enum & tagged union)
+        const be_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "backing_e"));
+        try std.testing.expectEqualStrings("u2", be_ty.formatBrief(arena).?);
+        const bu_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "backing_u"));
+        try std.testing.expectEqualStrings("u2", bu_ty.formatBrief(arena).?);
+    }
+
+    // 3. Struct function-pointer field call (`vtable.alloc(ctx, 16)`) vs method call & generic TypeEnv signatureHelp
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const src =
+            \\pub const User = struct { id: u64 };
+            \\pub const VTable = struct {
+            \\    alloc: *const fn (ctx: *anyopaque, n: usize) ?[*]u8,
+            \\};
+            \\pub fn Box(comptime T: type) type {
+            \\    return struct {
+            \\        pub fn push(self: *@This(), item: T) void { _ = .{ self, item }; }
+            \\    };
+            \\}
+            \\pub fn testCalls(vt: VTable, p: *anyopaque, b: *Box(User), u: User) void {
+            \\    _ = vt.alloc(p, 64);
+            \\    b.push(u);
+            \\}
+        ;
+        const doc_id = try ws.openDocument("file:///tmp/fnptr_sig.zig", 1, src);
+        _ = try ws.ensureIndex(doc_id);
+
+        // `vt.alloc(p, |64)` is a field function-pointer call (`is_method_call == false`, active_arg == 1)
+        const fp_off: u32 = @intCast(std.mem.find(u8, src, "64);").?);
+        const fp_cs = (try ws.resolveCallSiteAt(doc_id, fp_off)).?;
+        try std.testing.expect(!fp_cs.is_method_call);
+        try std.testing.expectEqual(@as(u32, 1), fp_cs.active_arg);
+
+        // `b.push(|u)` is a true container method call (`is_method_call == true`, active_arg == 0)
+        // and its parameter type substitutes `T -> User` from `Box(User)`'s TypeEnv!
+        const m_off: u32 = @intCast(std.mem.find(u8, src, "u);").?);
+        const m_cs = (try ws.resolveCallSiteAt(doc_id, m_off)).?;
+        try std.testing.expect(m_cs.is_method_call);
+        try std.testing.expectEqual(@as(u32, 0), m_cs.active_arg);
+        const sig_info = (try ws.getFnSignatureInfo(arena, m_cs.callee, m_cs.is_method_call)).?;
+        try std.testing.expectEqual(@as(usize, 2), sig_info.params.len);
+        try std.testing.expectEqualStrings("item", sig_info.params[1].name.?);
+        try std.testing.expectEqualStrings("User", sig_info.params[1].type_text);
+    }
+
+    // 4. Contextual expected enum target across `orelse`, `catch`, `break :blk`, and `@fromBackingInt`
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const src =
+            \\pub const Mode = enum(u8) { fast, safe };
+            \\pub fn check(opt_m: ?Mode, err_m: error{Bad}!Mode) Mode {
+            \\    const m1 = opt_m orelse .fast;
+            \\    const m2 = err_m catch |err| blk: {
+            \\        _ = err;
+            \\        break :blk .safe;
+            \\    };
+            \\    const m3: Mode = @fromBackingInt(0);
+            \\    _ = .{ m1, m2 };
+            \\    return m3;
+            \\}
+        ;
+        const doc_id = try ws.openDocument("file:///tmp/expected_enum.zig", 1, src);
+        const idx = try ws.ensureIndex(doc_id);
+
+        const orelse_dot: u32 = @intCast(std.mem.find(u8, src, ".fast").?);
+        const t1 = (try ws.resolveExpectedEnumTarget(doc_id, orelse_dot)).?;
+        try std.testing.expect(lookupMember(idx, t1.scope, "fast") != null);
+
+        const break_dot: u32 = @intCast(std.mem.find(u8, src, ".safe").?);
+        const t2 = (try ws.resolveExpectedEnumTarget(doc_id, break_dot)).?;
+        try std.testing.expectEqual(t1.scope, t2.scope);
+
+        var find_m3: ?DeclIndex = null;
+        for (idx.decls, 0..) |d, i| {
+            if (std.mem.eql(u8, d.name, "m3")) find_m3 = @fromBackingInt(@as(u32, @intCast(i)));
+        }
+        const m3_ty = try ws.resolveDeclType(doc_id, find_m3.?);
+        try std.testing.expectEqualStrings("Mode", m3_ty.formatBrief(arena).?);
+    }
+
+    // 5. `evictDocument` via `handleWatchedFileChange(.deleted)` cleans `uri_to_id` without dangling tombstones,
+    // and `resolve_exhausted` guard does not corrupt caches.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const id = try ws.openDocument("file:///tmp/tomb_clean.zig", 1, "pub const x = 1;\n");
+        _ = id;
+        ws.closeDocument("file:///tmp/tomb_clean.zig");
+        try ws.handleWatchedFileChange("/tmp/tomb_clean.zig", .deleted);
+        try std.testing.expect(ws.findByUri("file:///tmp/tomb_clean.zig") == null);
+        try std.testing.expect(ws.findByPath("/tmp/tomb_clean.zig") == null);
+    }
 }

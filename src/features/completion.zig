@@ -117,6 +117,7 @@ pub fn completion(
                     null;
 
                 const fmt_name = try common.formatZigIdent(arena, decl.name);
+                const needs_quote = !std.mem.eql(u8, fmt_name, decl.name);
                 const ins_text: []const u8 = if (opts.enable_snippets)
                     (if (has_leading_dot)
                         try arena.print("{s} = $1", .{fmt_name})
@@ -127,6 +128,13 @@ pub fn completion(
                         try arena.print("{s} = ", .{fmt_name})
                     else
                         try arena.print(".{s} = ", .{fmt_name}));
+                const field_edit: ?Transport.TextEdit = if (ctx.is_quoted_ident or needs_quote)
+                    (if (ctx.dot_offset) |doff| .{
+                        .range = quotedDotReplaceRange(doc, doff, offset, ctx.is_quoted_ident),
+                        .newText = ins_text,
+                    } else null)
+                else
+                    null;
 
                 try items.append(arena, .{
                     .label = if (has_leading_dot) decl.name else try arena.print(".{s}", .{decl.name}),
@@ -135,8 +143,9 @@ pub fn completion(
                     .documentation = if (doc_comment) |dc| .{ .value = dc } else null,
                     .sortText = try arena.print("{c}_{s}", .{ rank, decl.name }),
                     .filterText = decl.name,
-                    .insertText = ins_text,
+                    .insertText = if (field_edit == null) ins_text else null,
                     .insertTextFormat = if (opts.enable_snippets) 2 else 1,
+                    .textEdit = field_edit,
                     .data = if (decls.len > 16) .{
                         .docId = @backingInt(sctx.container.doc_id),
                         .declIndex = global_decl_idx,
@@ -184,6 +193,45 @@ pub fn completion(
                             .detail = "error",
                             .sortText = try arena.print("0_{s}", .{ename}),
                         });
+                    }
+                }
+                // Fallback for `const e: MyErr = error.|`, `if (err == error.|)`, or inferred `!void` bodies:
+                // check expected type before `error.` and collect in-scope `error{...}` declarations.
+                if (items.items.len == 0) {
+                    const err_kw_start = tree.tokenStart(dot_tok - 1);
+                    if (try ws.resolveExpectedEnumTarget(doc_id, err_kw_start)) |et| {
+                        const tidx = try ws.ensureIndex(et.doc_id);
+                        const tsc = tidx.scopes[@backingInt(et.scope)];
+                        if (tsc.kind == .error_set) {
+                            for (tidx.scopeDecls(et.scope)) |ed| {
+                                if (ctx.prefix.len > 0 and !matchesPrefixCI(ed.name, ctx.prefix)) continue;
+                                if (seen.contains(ed.name)) continue;
+                                try seen.put(arena, ed.name, {});
+                                try items.append(arena, .{
+                                    .label = ed.name,
+                                    .kind = .enum_member,
+                                    .detail = "error",
+                                    .sortText = try arena.print("0_{s}", .{ed.name}),
+                                });
+                            }
+                        }
+                    }
+                }
+                if (items.items.len == 0) {
+                    for (index.scopes, 0..) |sc, si| {
+                        if (sc.kind != .error_set) continue;
+                        const sidx: Workspace.ScopeIndex = @fromBackingInt(@as(u32, @intCast(si)));
+                        for (index.scopeDecls(sidx)) |ed| {
+                            if (ctx.prefix.len > 0 and !matchesPrefixCI(ed.name, ctx.prefix)) continue;
+                            if (seen.contains(ed.name)) continue;
+                            try seen.put(arena, ed.name, {});
+                            try items.append(arena, .{
+                                .label = ed.name,
+                                .kind = .enum_member,
+                                .detail = "error",
+                                .sortText = try arena.print("1_{s}", .{ed.name}),
+                            });
+                        }
                     }
                 }
                 return .{ .items = items.items };
@@ -394,13 +442,31 @@ pub fn completion(
             try seen.put(arena, decl.name, {});
 
             const global_decl_idx: u32 = s.decls_start + @as(u32, @intCast(local_idx));
+            const fmt_ident = try common.formatZigIdent(arena, decl.name);
+            const needs_quote = !std.mem.eql(u8, fmt_ident, decl.name);
             var insert_text: ?[]const u8 = null;
             var insert_fmt: ?u8 = null;
+            var lex_edit: ?Transport.TextEdit = null;
             if (opts.enable_snippets and decl.kind == .function) {
                 if (try formatFnCallSnippet(arena, tree, decl, false)) |snip| {
                     insert_text = snip;
                     insert_fmt = 2;
                 }
+            }
+            if (ctx.is_quoted_ident or needs_quote) {
+                const q_start: u32 = if (ctx.is_quoted_ident)
+                    offset - @as(u32, @intCast(ctx.prefix.len)) - 2
+                else
+                    offset - @as(u32, @intCast(ctx.prefix.len));
+                const q_end: u32 = if (ctx.is_quoted_ident and offset < doc.source.len and doc.source[offset] == '"')
+                    offset + 1
+                else
+                    offset;
+                lex_edit = .{
+                    .range = doc.byteRange(q_start, q_end),
+                    .newText = insert_text orelse fmt_ident,
+                };
+                if (lex_edit != null) insert_text = null;
             }
 
             try items.append(arena, .{
@@ -408,8 +474,10 @@ pub fn completion(
                 .kind = declKindToCompletionKind(decl.kind),
                 .detail = try common.formatDeclSignature(arena, tree, decl),
                 .sortText = try arena.print("{c}_{s}", .{ rank, decl.name }),
+                .filterText = decl.name,
                 .insertText = insert_text,
                 .insertTextFormat = insert_fmt,
+                .textEdit = lex_edit,
                 .data = .{
                     .docId = @backingInt(doc_id),
                     .declIndex = global_decl_idx,
@@ -421,6 +489,11 @@ pub fn completion(
     }
 
     if (tree.mode == .zon) return .{ .items = items.items };
+
+    // Context 3.5: Unimported workspace & named-module auto-import completions (with `additionalTextEdits`).
+    if (ctx.prefix.len >= 2 and !ctx.is_quoted_ident) {
+        try collectAutoImportCompletions(arena, ws, doc, doc_id, tree, ctx.prefix, &items, &seen);
+    }
 
     const primitives = [_][]const u8{
         "anytype", "anyopaque", "anyerror", "anyframe",     "noreturn",       "type", "void",
@@ -930,4 +1003,106 @@ fn declKindToCompletionKind(kind: Workspace.DeclKind) Transport.CompletionItemKi
         .import_alias => .module,
         .test_block => .event,
     };
+}
+
+fn collectAutoImportCompletions(
+    arena: Allocator,
+    ws: *Workspace,
+    doc: *const Workspace.Document,
+    doc_id: Workspace.DocId,
+    tree: *const Ast,
+    prefix: []const u8,
+    items: *std.ArrayList(Transport.CompletionItem),
+    seen: *std.StringHashMapUnmanaged(void),
+) !void {
+    const ins_pos = common.findTopImportInsertPos(doc, tree);
+    const nl = if (std.mem.find(u8, doc.source, "\r\n") != null) "\r\n" else "\n";
+    const prefix_nl = if (ins_pos.line >= doc.line_index.lineCount() and doc.source.len > 0 and doc.source[doc.source.len - 1] != '\n') nl else "";
+
+    var emitted: usize = 0;
+    const max_auto_imports: usize = 16;
+
+    // 1. Named / std / builtin modules matching `prefix` (e.g. `std`, `builtin`, BSP modules).
+    const mod_cands = try ws.listImportCandidates(arena, doc_id, prefix);
+    for (mod_cands) |mc| {
+        if (emitted >= max_auto_imports) return;
+        if (mc.kind != .scoped_module and mc.kind != .named_module and mc.kind != .stdlib) continue;
+        if (!common.isValidZigIdent(mc.label) or std.mem.startsWith(u8, mc.label, "@\"")) continue;
+        if (seen.contains(mc.label)) continue;
+        try seen.put(arena, mc.label, {});
+
+        const add_edits = try arena.alloc(Transport.TextEdit, 1);
+        add_edits[0] = .{
+            .range = .{ .start = ins_pos, .end = ins_pos },
+            .newText = try arena.print("{s}const {s} = @import(\"{s}\");{s}", .{ prefix_nl, mc.label, mc.label, nl }),
+        };
+        try items.append(arena, .{
+            .label = mc.label,
+            .kind = .module,
+            .detail = try arena.print("auto-import @import(\"{s}\")", .{mc.label}),
+            .sortText = try arena.print("3_{s}", .{mc.label}),
+            .additionalTextEdits = add_edits,
+        });
+        emitted += 1;
+    }
+
+    // 2. Loaded workspace `.zig` files (file-as-struct stem or top-level `pub` declarations).
+    const doc_count = ws.docCount();
+    var cold_budget: usize = 8;
+    for (0..doc_count) |di| {
+        if (emitted >= max_auto_imports) return;
+        const other = ws.getDoc(ws.docIdAt(di));
+        if (other.id == doc_id or other.is_deleted or ws.isStdLibDoc(other.id)) continue;
+        if (!std.mem.endsWith(u8, other.path, ".zig")) continue;
+
+        const base = std.Io.Dir.path.basename(other.path);
+        const stem = base[0 .. base.len - ".zig".len];
+
+        if (matchesPrefixCI(stem, prefix) and common.isValidZigIdent(stem) and !std.mem.startsWith(u8, stem, "@\"") and !seen.contains(stem)) {
+            if (try ws.bestImportSpecifierForTarget(arena, doc_id, other.id)) |spec| {
+                try seen.put(arena, stem, {});
+                const add_edits = try arena.alloc(Transport.TextEdit, 1);
+                add_edits[0] = .{
+                    .range = .{ .start = ins_pos, .end = ins_pos },
+                    .newText = try arena.print("{s}const {s} = @import(\"{s}\");{s}", .{ prefix_nl, stem, spec, nl }),
+                };
+                try items.append(arena, .{
+                    .label = stem,
+                    .kind = .module,
+                    .detail = try arena.print("auto-import from \"{s}\"", .{spec}),
+                    .sortText = try arena.print("3_{s}", .{stem}),
+                    .additionalTextEdits = add_edits,
+                });
+                emitted += 1;
+            }
+        }
+
+        if (other.index == null) {
+            if (cold_budget == 0) continue;
+            cold_budget -= 1;
+        }
+        const oidx = try ws.ensureIndex(other.id);
+        for (oidx.scopeDecls(.root)) |od| {
+            if (emitted >= max_auto_imports) return;
+            if (!od.is_pub or od.kind == .test_block or od.kind == .container_field or od.kind == .enum_field) continue;
+            if (!matchesPrefixCI(od.name, prefix) or !common.isValidZigIdent(od.name) or std.mem.startsWith(u8, od.name, "@\"")) continue;
+            if (seen.contains(od.name)) continue;
+
+            const spec = (try ws.bestImportSpecifierForTarget(arena, doc_id, other.id)) orelse break;
+            try seen.put(arena, od.name, {});
+            const add_edits = try arena.alloc(Transport.TextEdit, 1);
+            add_edits[0] = .{
+                .range = .{ .start = ins_pos, .end = ins_pos },
+                .newText = try arena.print("{s}const {s} = @import(\"{s}\").{s};{s}", .{ prefix_nl, od.name, spec, od.name, nl }),
+            };
+            try items.append(arena, .{
+                .label = od.name,
+                .kind = declKindToCompletionKind(od.kind),
+                .detail = try arena.print("auto-import from \"{s}\"", .{spec}),
+                .sortText = try arena.print("3_{s}", .{od.name}),
+                .additionalTextEdits = add_edits,
+            });
+            emitted += 1;
+        }
+    }
 }

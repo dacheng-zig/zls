@@ -299,19 +299,61 @@ pub fn rename(
     pos: Transport.Position,
     new_name: []const u8,
 ) !?[]Transport.FileEdits {
-    if (!common.isValidZigIdent(new_name)) return null;
     const doc = ws.getDoc(doc_id);
     const offset = doc.line_index.positionToByteOffset(doc.source, pos);
     const target = (try ws.resolveSymbolAt(doc_id, offset)) orelse return null;
-    switch (target) {
-        .decl => |sym| {
-            if (ws.isStdLibDoc(sym.doc_id)) return null;
+    const sym = switch (target) {
+        .decl => |s| blk: {
+            if (ws.isStdLibDoc(s.doc_id)) return null;
+            break :blk s;
         },
         .file_root => return null,
+    };
+
+    const tidx = try ws.ensureIndex(sym.doc_id);
+    const target_decl = tidx.decls[@backingInt(sym.decl_index)];
+    const is_field_or_variant = target_decl.kind == .container_field or target_decl.kind == .enum_field;
+
+    const formatted_new: []const u8 = if (common.isValidZigIdent(new_name))
+        new_name
+    else if (is_field_or_variant and common.isAutoQuotableKeywordIdent(new_name))
+        try common.formatZigIdent(arena, new_name)
+    else
+        return null;
+
+    const clean_new = Workspace.stripQuotedIdent(formatted_new);
+    if (clean_new.len == 0 or std.mem.eql(u8, clean_new, "_")) return null;
+    if (std.mem.eql(u8, formatted_new, clean_new) and std.zig.primitives.isPrimitive(clean_new)) return null;
+
+    // Collision check 1: reject duplicate declaration in the owning scope.
+    if (!std.mem.eql(u8, clean_new, target_decl.name)) {
+        if (Workspace.lookupMember(tidx, target_decl.scope, clean_new)) |existing_idx| {
+            if (existing_idx != sym.decl_index) return null;
+        }
     }
 
     const locs = try references(arena, ws, doc_id, pos, true);
     if (locs.len == 0) return null;
+
+    // Collision check 2: for lexical symbols, reject if `clean_new` is shadowed at any unqualified reference site.
+    const is_lexical_symbol = target_decl.kind != .container_field and target_decl.kind != .enum_field;
+    if (is_lexical_symbol and !std.mem.eql(u8, clean_new, target_decl.name)) {
+        for (locs) |loc| {
+            const rdoc_id = ws.findByUri(loc.uri) orelse continue;
+            const rdoc = ws.getDoc(rdoc_id);
+            const rtree = try ws.ensureAst(rdoc_id);
+            const ridx = try ws.ensureIndex(rdoc_id);
+            const roff = rdoc.line_index.positionToByteOffset(rdoc.source, loc.range.start);
+            const rtok = Workspace.findTokenAtOffset(rtree, roff) orelse continue;
+            if (rtok > 0 and rtree.tokenTag(rtok - 1) == .period) continue;
+            const rscope = Workspace.findScopeAt(ridx, roff);
+            if (Workspace.lookupInScopeChain(ridx, rscope, clean_new)) |shadow_idx| {
+                if (!(rdoc_id == sym.doc_id and shadow_idx == sym.decl_index)) {
+                    return null;
+                }
+            }
+        }
+    }
 
     var by_uri: std.StringArrayHashMapUnmanaged(std.ArrayList(Transport.TextEdit)) = .empty;
     for (locs) |loc| {
@@ -319,7 +361,7 @@ pub fn rename(
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.append(arena, .{
             .range = loc.range,
-            .newText = new_name,
+            .newText = formatted_new,
         });
     }
 
@@ -619,9 +661,40 @@ pub fn documentLink(
 ) ![]Transport.DocumentLink {
     const doc = ws.getDoc(doc_id);
     const tree = try ws.ensureAst(doc_id);
-    if (tree.mode != .zig) return &.{};
-
     var out: std.ArrayList(Transport.DocumentLink) = .empty;
+
+    if (tree.mode == .zon) {
+        // Clickable `.path = "../dep"` links in `build.zig.zon`.
+        var ti: usize = 0;
+        while (ti + 3 < tree.tokens.len) : (ti += 1) {
+            const tok: Ast.TokenIndex = @intCast(ti);
+            if (tree.tokenTag(tok) == .period and
+                tree.tokenTag(tok + 1) == .identifier and
+                std.mem.eql(u8, Workspace.stripQuotedIdent(tree.tokenSlice(tok + 1)), "path") and
+                tree.tokenTag(tok + 2) == .equal and
+                tree.tokenTag(tok + 3) == .string_literal)
+            {
+                const str_tok = tok + 3;
+                const raw = tree.tokenSlice(str_tok);
+                if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') continue;
+                const rel = raw[1 .. raw.len - 1];
+                if (rel.len == 0) continue;
+                const dep_build = try arena.print("{s}/build.zig", .{rel});
+                const resolved = (try ws.resolveImportPath(arena, doc_id, dep_build, true)) orelse
+                    (try ws.resolveImportPath(arena, doc_id, rel, true)) orelse continue;
+                const uri = try Transport.pathToUri(arena, resolved);
+                const tok_start = tree.tokenStart(str_tok);
+                try out.append(arena, .{
+                    .range = doc.byteRange(tok_start + 1, tok_start + @as(u32, @intCast(raw.len)) - 1),
+                    .target = uri,
+                    .tooltip = try arena.print("Open {s}", .{rel}),
+                });
+            }
+        }
+        return out.items;
+    }
+
+    if (tree.mode != .zig) return &.{};
 
     for (1..tree.nodes.len) |ni_usize| {
         const node: Ast.Node.Index = @fromBackingInt(@as(u32, @intCast(ni_usize)));
@@ -673,15 +746,24 @@ pub fn codeLens(
     doc_id: Workspace.DocId,
 ) ![]Transport.CodeLens {
     const doc = ws.getDoc(doc_id);
-    _ = try ws.ensureAst(doc_id);
+    const tree = try ws.ensureAst(doc_id);
     const index = try ws.ensureIndex(doc_id);
 
     var out: std.ArrayList(Transport.CodeLens) = .empty;
     for (index.decls) |decl| {
         if (decl.kind != .test_block) continue;
-        const args = try arena.alloc([]const u8, 2);
-        args[0] = doc.uri;
-        args[1] = decl.name;
+        const has_explicit_name = tree.nodeTag(decl.node) == .test_decl and
+            tree.nodeData(decl.node).opt_token_and_node[0] != .none;
+        const args: []const []const u8 = if (has_explicit_name) blk: {
+            const a = try arena.alloc([]const u8, 2);
+            a[0] = doc.uri;
+            a[1] = decl.name;
+            break :blk a;
+        } else blk: {
+            const a = try arena.alloc([]const u8, 1);
+            a[0] = doc.uri;
+            break :blk a;
+        };
         try out.append(arena, .{
             .range = doc.tokenRange(decl.name_token),
             .command = .{

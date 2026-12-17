@@ -2355,7 +2355,7 @@ test "R7: workspaceSymbols ranking, formatting, OOM resilience on semanticTokens
     });
 }
 
-test "@typeInfo std.builtin.Type resolution, quoted-ident completion, hover, and definition" {
+test "@typeInfo std.lang.Type resolution, quoted-ident completion, hover, and definition" {
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -2417,10 +2417,10 @@ test "@typeInfo std.builtin.Type resolution, quoted-ident completion, hover, and
     const id = try ws.openDocument("file:///tmp/typeinfo_serve.zig", 1, src);
     const doc = ws.getDoc(id);
 
-    // 1. Hover on `info` resolves to `std.builtin.Type`.
+    // 1. Hover on `info` resolves to `std.lang.Type`.
     const info_off: u32 = @intCast(std.mem.find(u8, src, "const info =").? + "const ".len);
     const info_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, info_off))).?;
-    try std.testing.expect(std.mem.find(u8, info_hov.contents.value, "std.builtin.Type") != null);
+    try std.testing.expect(std.mem.find(u8, info_hov.contents.value, "std.lang.Type") != null);
 
     // 2. Hover & definition on `info.@"struct"`, `.field_names`, `.field_types`, `|name, FT|`,
     //    `if (info != .@"struct")`, `switch (info) { .@"struct" => |s| s.decl_names }`,
@@ -2657,4 +2657,306 @@ test "@typeInfo integration against real Zig 0.17 stdlib (std/lang.zig)" {
 
     const ftypes_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, ftypes_dot))).?;
     try std.testing.expect(std.mem.find(u8, ftypes_hov.contents.value, "field_types: []const type") != null);
+}
+
+test "Dogfooding gate: ZLS indexes and analyzes all own src/**/*.zig files with zero AST/ZIR errors and zero leaks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const cwd = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(cwd);
+
+    var ws = Workspace.init(gpa, io);
+    defer ws.deinit();
+    try ws.setRootPath(cwd);
+
+    if (BuildHost.discoverZigEnv(gpa, io, null)) |env_val| {
+        var env = env_val;
+        defer env.deinit(gpa);
+        try ws.setStdDir(env.std_dir);
+    } else |_| {}
+
+    const repo_files = [_][]const u8{
+        "build.zig",
+        "src/root.zig",
+        "src/uri.zig",
+        "src/Transport.zig",
+        "src/Workspace.zig",
+        "src/BuildHost.zig",
+        "src/Features.zig",
+        "src/Server.zig",
+        "src/main.zig",
+        "src/workspace/store.zig",
+        "src/workspace/sema.zig",
+        "src/workspace/layout.zig",
+        "src/workspace/error_sets.zig",
+        "src/features/common.zig",
+        "src/features/diagnostics.zig",
+        "src/features/hover.zig",
+        "src/features/completion.zig",
+        "src/features/code_action.zig",
+        "src/features/semantic_tokens.zig",
+        "src/features/navigation.zig",
+    };
+
+    var doc_ids: std.ArrayList(Workspace.DocId) = .empty;
+    defer doc_ids.deinit(gpa);
+
+    for (repo_files) |rel| {
+        const abs = try std.Io.Dir.path.resolve(gpa, &.{ cwd, rel });
+        defer gpa.free(abs);
+        const did = (try ws.loadFileFromDisk(abs)) orelse return error.MissingRepoSourceFile;
+        try doc_ids.append(gpa, did);
+    }
+
+    var req_arena = std.heap.ArenaAllocator.init(gpa);
+    defer req_arena.deinit();
+
+    for (doc_ids.items) |did| {
+        defer _ = req_arena.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+        const arena = req_arena.allocator();
+
+        // 0 AST & 0 ZIR errors across ZLS's entire Zig 0.17 source tree!
+        const diags = try diagnostics(arena, &ws, did, &.{});
+        try std.testing.expectEqual(@as(usize, 0), diags.len);
+
+        const syms = try documentSymbols(arena, &ws, did);
+        try std.testing.expect(syms.len > 0);
+
+        _ = try foldingRange(arena, &ws, did);
+        _ = try documentLink(arena, &ws, did);
+        _ = try codeLens(arena, &ws, did);
+        _ = try semanticTokens(arena, &ws, did);
+        _ = try inlayHint(arena, &ws, did, .{
+            .start = .{ .line = 0, .character = 0 },
+            .end = .{ .line = 120, .character = 0 },
+        }, .{});
+        _ = try ws.runWarmQueryPass(did, 24);
+    }
+}
+
+test "Batch 1-3 Features: auto-import completion, quoted struct-init field edit, error.| fallback, rename collision/shadowing & field keyword auto-quoting, .zon documentLink, unnamed test codeLens, builtin signatureHelp, multiline string fmt:off immunity" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Auto-import completion with `additionalTextEdits` placed after `//!` + `// Copyright` banner, before `///` doc comment!
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        _ = try ws.openDocument("file:///proj/src/math_helper.zig", 1,
+            \\pub fn computeChecksum(data: []const u8) u32 {
+            \\    return @intCast(data.len);
+            \\}
+            \\
+        );
+        const main_src =
+            \\//! Main application module.
+            \\// Copyright 2026 Demo Corp.
+            \\
+            \\/// Entry point doc comment (must stay attached to `run`!).
+            \\pub fn run() u32 {
+            \\    return computeCh
+            \\}
+            \\
+        ;
+        const main_id = try ws.openDocument("file:///proj/src/main.zig", 1, main_src);
+        const main_doc = ws.getDoc(main_id);
+        const cur_off: u32 = @intCast(std.mem.find(u8, main_src, "computeCh").? + "computeCh".len);
+        const comp = try completion(arena, &ws, main_id, main_doc.line_index.byteOffsetToPosition(main_src, cur_off), .{});
+
+        var auto_item: ?Transport.CompletionItem = null;
+        for (comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "computeChecksum") and it.additionalTextEdits != null) {
+                auto_item = it;
+                break;
+            }
+        }
+        try std.testing.expect(auto_item != null);
+        try std.testing.expectEqualStrings("computeChecksum", auto_item.?.label);
+        const imp_edit = auto_item.?.additionalTextEdits.?[0];
+        // Inserted AFTER line 0 (`//!`) and line 1 (`// Copyright`), BEFORE line 3 (`/// Entry point`)!
+        try std.testing.expect(imp_edit.range.start.line >= 2 and imp_edit.range.start.line <= 3);
+        try std.testing.expectEqualStrings("const computeChecksum = @import(\"math_helper.zig\").computeChecksum;\n", imp_edit.newText);
+    }
+
+    // 2. Quoted struct-init field completion `.@"|` emits clean `textEdit` replacing `@"` without duplicating `.` or `@"`
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const src =
+            \\pub const Spec = struct {
+            \\    @"error": u32,
+            \\    normal: u32 = 0,
+            \\};
+            \\pub fn make() Spec {
+            \\    return .{ .@"err" };
+            \\}
+            \\
+        ;
+        const id = try ws.openDocument("file:///tmp/quoted_field_comp.zig", 1, src);
+        const doc = ws.getDoc(id);
+        const cur_off: u32 = @intCast(std.mem.find(u8, src, ".@\"err").? + ".@\"err".len);
+        const comp = try completion(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, cur_off), .{ .enable_snippets = true });
+
+        var err_item: ?Transport.CompletionItem = null;
+        for (comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "error")) {
+                err_item = it;
+                break;
+            }
+        }
+        try std.testing.expect(err_item != null);
+        try std.testing.expect(err_item.?.textEdit != null);
+        try std.testing.expectEqualStrings("@\"error\" = $1", err_item.?.textEdit.?.newText);
+    }
+
+    // 3. `error.|` fallback completion suggests expected return error set & in-scope `error{...}` members
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const src =
+            \\pub const IoErr = error{ Timeout, BrokenPipe };
+            \\pub fn send() IoErr!void {
+            \\    return error.Ti
+            \\}
+            \\
+        ;
+        const id = try ws.openDocument("file:///tmp/err_fallback.zig", 1, src);
+        const doc = ws.getDoc(id);
+        const cur_off: u32 = @intCast(std.mem.find(u8, src, "error.Ti").? + "error.Ti".len);
+        const comp = try completion(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, cur_off), .{});
+
+        var saw_timeout = false;
+        for (comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "Timeout")) saw_timeout = true;
+        }
+        try std.testing.expect(saw_timeout);
+    }
+
+    // 4. `rename` rejects duplicate declaration & lexical shadowing, while auto-quoting keyword names on struct/enum fields
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const src =
+            \\pub const Packet = struct {
+            \\    code: u32,
+            \\    existing: u32,
+            \\};
+            \\pub const outer_val: u32 = 10;
+            \\pub const sibling_val: u32 = 20;
+            \\pub fn useIt() u32 {
+            \\    const inner_shadow: u32 = 99;
+            \\    _ = inner_shadow;
+            \\    return outer_val;
+            \\}
+            \\
+        ;
+        const id = try ws.openDocument("file:///tmp/rename_safety.zig", 1, src);
+        const doc = ws.getDoc(id);
+
+        // Duplicate top-level decl `outer_val` -> `sibling_val` rejected!
+        const outer_off: u32 = @intCast(std.mem.find(u8, src, "outer_val: u32").?);
+        const dup_res = try rename(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, outer_off), "sibling_val");
+        try std.testing.expect(dup_res == null);
+
+        // Lexical shadowing `outer_val` -> `inner_shadow` rejected because `useIt()` has local `inner_shadow`!
+        const shadow_res = try rename(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, outer_off), "inner_shadow");
+        try std.testing.expect(shadow_res == null);
+
+        // Duplicate struct field `code` -> `existing` rejected!
+        const field_off: u32 = @intCast(std.mem.find(u8, src, "code: u32").?);
+        const dup_field = try rename(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, field_off), "existing");
+        try std.testing.expect(dup_field == null);
+
+        // Keyword rename on struct field `code` -> `"error"` auto-quotes to `@"error"`!
+        const kw_field = (try rename(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, field_off), "error")).?;
+        try std.testing.expectEqual(@as(usize, 1), kw_field.len);
+        try std.testing.expectEqualStrings("@\"error\"", kw_field[0].edits[0].newText);
+    }
+
+    // 5. `.zon` `documentLink` resolves `.path = "dep"` to existing sibling directory/build.zig
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cwd = try std.process.currentPathAlloc(io, gpa);
+        defer gpa.free(cwd);
+        const tmp_abs = try std.Io.Dir.path.resolve(gpa, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+        defer gpa.free(tmp_abs);
+
+        try tmp.dir.createDirPath(io, "sub_dep");
+        try tmp.dir.writeFile(io, .{ .sub_path = "sub_dep/build.zig", .data = "pub fn build() void {}\n" });
+        const zon_abs = try std.Io.Dir.path.resolve(gpa, &.{ tmp_abs, "build.zig.zon" });
+        defer gpa.free(zon_abs);
+        const zon_uri = try Transport.pathToUri(gpa, zon_abs);
+        defer gpa.free(zon_uri);
+
+        var ws = Workspace.init(gpa, io);
+        defer ws.deinit();
+        const zid = try ws.openDocument(zon_uri, 1,
+            \\.{
+            \\    .name = .demo,
+            \\    .dependencies = .{
+            \\        .sub = .{ .path = "sub_dep" },
+            \\    },
+            \\}
+            \\
+        );
+        const links = try documentLink(arena, &ws, zid);
+        try std.testing.expectEqual(@as(usize, 1), links.len);
+        try std.testing.expect(std.mem.endsWith(u8, links[0].target.?, "sub_dep/build.zig"));
+    }
+
+    // 6. Unnamed `test {}` codeLens omits `"test"` filter arg; `@as(` builtin signatureHelp populates `parameters` & clamps activeParameter; multiline string `\\ // zig fmt: off` does NOT suppress inlayHint
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const src =
+            \\fn computeSeed() u32 { return 7; }
+            \\pub fn demo() u32 {
+            \\    const banner =
+            \\        \\hello
+            \\        \\ // zig fmt: off
+            \\        \\world
+            \\    ;
+            \\    _ = banner;
+            \\    const count = computeSeed();
+            \\    return @as(u32, count);
+            \\}
+            \\test {
+            \\    _ = demo();
+            \\}
+            \\test "named case" {
+            \\    _ = demo();
+            \\}
+            \\
+        ;
+        const id = try ws.openDocument("file:///tmp/misc_b3.zig", 1, src);
+        const doc = ws.getDoc(id);
+
+        const lenses = try codeLens(arena, &ws, id);
+        try std.testing.expectEqual(@as(usize, 2), lenses.len);
+        try std.testing.expectEqual(@as(usize, 1), lenses[0].command.?.arguments.?.len);
+        try std.testing.expectEqual(@as(usize, 2), lenses[1].command.?.arguments.?.len);
+        try std.testing.expectEqualStrings("named case", lenses[1].command.?.arguments.?[1]);
+
+        const as_second_arg: u32 = @intCast(std.mem.find(u8, src, "count);").?);
+        const sh = (try signatureHelp(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, as_second_arg))).?;
+        try std.testing.expectEqual(@as(?u32, 1), sh.activeParameter);
+        try std.testing.expect(sh.signatures[0].parameters != null);
+        try std.testing.expectEqual(@as(usize, 2), sh.signatures[0].parameters.?.len);
+
+        const hints = try inlayHint(arena, &ws, id, .{
+            .start = .{ .line = 0, .character = 0 },
+            .end = .{ .line = 18, .character = 0 },
+        }, .{});
+        var saw_count_hint = false;
+        for (hints) |h| {
+            const lbl = try testInlayLabelText(arena, h.label);
+            if (std.mem.find(u8, lbl, "u32") != null) saw_count_hint = true;
+        }
+        try std.testing.expect(saw_count_hint);
+    }
 }

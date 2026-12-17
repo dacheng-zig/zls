@@ -81,7 +81,7 @@ fn collectErrorSetFromNode(
             const pair = tree.nodeData(node).token_and_token;
             var t: Ast.TokenIndex = pair[0] + 1;
             while (t < pair[1] and t < tree.tokens.len) : (t += 1) {
-                if (tree.tokenTag(t) == .identifier) out.addName(tree.tokenSlice(t));
+                if (tree.tokenTag(t) == .identifier) out.addName(Store.stripQuotedIdent(tree.tokenSlice(t)));
             }
         },
         .merge_error_sets => {
@@ -97,7 +97,7 @@ fn collectErrorSetFromNode(
             try collectErrorSetFromNode(ws, doc_id, scope, env_id, tree.nodeData(node).node_and_token[0], out, depth + 1);
         },
         .identifier => {
-            const name = tree.tokenSlice(tree.nodeMainToken(node));
+            const name = Store.stripQuotedIdent(tree.tokenSlice(tree.nodeMainToken(node)));
             if (Store.lookupInScopeChain(index, scope, name)) |didx| {
                 try collectErrorSetFromDecl(ws, doc_id, didx, env_id, out, depth + 1);
             }
@@ -224,7 +224,7 @@ fn collectErrorSetFromFn(
                     tree.tokenTag(t + 1) == .period and
                     tree.tokenTag(t + 2) == .identifier)
                 {
-                    out.addName(tree.tokenSlice(t + 2));
+                    out.addName(Store.stripQuotedIdent(tree.tokenSlice(t + 2)));
                 }
             }
         }
@@ -245,7 +245,7 @@ pub fn resolveErrorSetFromTokenRange(
     var out: ErrorSetResult = .{};
 
     if (start_tok + 1 == end_tok and tree.tokenTag(start_tok) == .identifier) {
-        const name = tree.tokenSlice(start_tok);
+        const name = Store.stripQuotedIdent(tree.tokenSlice(start_tok));
         if (Store.lookupInScopeChain(index, scope, name)) |didx| {
             try collectErrorSetFromDecl(ws, doc_id, didx, .none, &out, depth + 1);
             if (out.names_len > 0 or out.container != null) return out;
@@ -288,7 +288,7 @@ fn resolveErrorSetEndingBeforeToken(
             return try resolveErrorSetEndingBeforeToken(ws, doc_id, scope, prev, depth + 1);
         },
         .identifier => {
-            const ident = tree.tokenSlice(prev);
+            const ident = Store.stripQuotedIdent(tree.tokenSlice(prev));
             if (prev >= 2 and tree.tokenTag(prev - 1) == .period) {
                 if (try sema.resolveDotChainBeforeTokenWithDepth(ws, doc_id, scope, prev - 1, depth + 1)) |ct| {
                     const tidx = try ws.ensureIndex(ct.doc_id);
@@ -332,7 +332,7 @@ fn resolveErrorCaptureTokenFallback(
             tree.tokenTag(scan + 1) == .pipe and
             tree.tokenTag(scan + 2) == .identifier and
             tree.tokenTag(scan + 3) == .pipe and
-            std.mem.eql(u8, tree.tokenSlice(scan + 2), capture_name))
+            std.mem.eql(u8, Store.stripQuotedIdent(tree.tokenSlice(scan + 2)), capture_name))
         {
             if (tag == .keyword_catch) {
                 const catch_scope = Store.findScopeAt(index, tree.tokenStart(scan));

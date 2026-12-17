@@ -8,6 +8,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
+const uri_mod = @import("uri.zig");
 
 const Transport = @This();
 
@@ -250,15 +251,8 @@ pub const ErrorCode = enum(i32) {
     content_modified = -32801,
 };
 
-pub const Position = struct {
-    line: u32,
-    character: u32,
-};
-
-pub const Range = struct {
-    start: Position,
-    end: Position,
-};
+pub const Position = uri_mod.Position;
+pub const Range = uri_mod.Range;
 
 pub const Location = struct {
     uri: []const u8,
@@ -678,61 +672,9 @@ comptime {
     }
 }
 
-pub const UriError = error{
-    UnsupportedUriScheme,
-    OutOfMemory,
-};
-
-/// Converts a `file://` URI into an OS file path (percent-decoded).
-/// Rejects non-`file://` schemes (e.g. `untitled:`, `git:`) explicitly with `error.UnsupportedUriScheme`.
-/// Caller owns the returned slice.
-pub fn uriToPath(gpa: Allocator, uri: []const u8) UriError![]u8 {
-    if (!std.mem.startsWith(u8, uri, "file://")) {
-        return error.UnsupportedUriScheme;
-    }
-    var raw = uri["file://".len..];
-    if (std.mem.startsWith(u8, raw, "localhost/")) {
-        raw = raw["localhost".len..];
-    }
-
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    try out.ensureTotalCapacity(gpa, raw.len);
-
-    var i: usize = 0;
-    while (i < raw.len) {
-        if (raw[i] == '%' and i + 2 < raw.len) {
-            if (std.fmt.parseInt(u8, raw[i + 1 .. i + 3], 16)) |byte| {
-                out.appendAssumeCapacity(byte);
-                i += 3;
-                continue;
-            } else |_| {}
-        }
-        out.appendAssumeCapacity(raw[i]);
-        i += 1;
-    }
-    return out.toOwnedSlice(gpa);
-}
-
-/// Converts an absolute OS path into a `file://` URI (percent-encoding reserved bytes).
-/// Caller owns the returned slice.
-pub fn pathToUri(gpa: Allocator, path: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    try out.appendSlice(gpa, "file://");
-    for (path) |c| {
-        const unreserved = std.ascii.isAlphanumeric(c) or
-            c == '/' or c == '-' or c == '_' or c == '.' or c == '~' or c == ':';
-        if (unreserved) {
-            try out.append(gpa, c);
-        } else {
-            var buf: [3]u8 = undefined;
-            _ = std.fmt.bufPrint(&buf, "%{X:0>2}", .{c}) catch unreachable;
-            try out.appendSlice(gpa, &buf);
-        }
-    }
-    return out.toOwnedSlice(gpa);
-}
+pub const UriError = uri_mod.UriError;
+pub const uriToPath = uri_mod.uriToPath;
+pub const pathToUri = uri_mod.pathToUri;
 
 // -----------------------------------------------------------------------------
 // Unit Tests
@@ -830,6 +772,78 @@ test "Transport serializes WorkspaceEdit, CodeAction, InlayHint, DocumentHighlig
     };
     try transport.writeResponse(.{ .integer = 7 }, &[_]SelectionRange{inner_sr});
     try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"parent\":{\"range\":") != null);
+
+    // Verify InlayHint (both string & clickable parts), DocumentHighlight, SignatureHelp, and CallHierarchyItem
+    out_buf.clearRetainingCapacity();
+    const parts = [_]InlayHintLabelPart{
+        .{ .value = ": " },
+        .{
+            .value = "User",
+            .location = .{
+                .uri = "file:///tmp/user.zig",
+                .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 4 } },
+            },
+        },
+    };
+    const hints = [_]InlayHint{
+        .{
+            .position = .{ .line = 2, .character = 10 },
+            .label = .{ .parts = &parts },
+            .kind = .type,
+        },
+        .{
+            .position = .{ .line = 3, .character = 12 },
+            .label = .{ .string = "count: " },
+            .kind = .parameter,
+            .paddingRight = true,
+        },
+    };
+    try transport.writeResponse(.{ .integer = 8 }, &hints);
+    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"kind\":1") != null);
+    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"kind\":2") != null);
+    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"value\":\"User\"") != null);
+    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"label\":\"count: \"") != null);
+
+    out_buf.clearRetainingCapacity();
+    const highlights = [_]DocumentHighlight{
+        .{
+            .range = .{ .start = .{ .line = 1, .character = 4 }, .end = .{ .line = 1, .character = 7 } },
+            .kind = .write,
+        },
+    };
+    try transport.writeResponse(.{ .integer = 9 }, &highlights);
+    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"kind\":3") != null);
+
+    out_buf.clearRetainingCapacity();
+    const params_info = [_]ParameterInformation{
+        .{ .label = "a: i32" },
+        .{ .label = "b: i32", .documentation = .{ .value = "second arg" } },
+    };
+    const sigs = [_]SignatureInformation{.{
+        .label = "fn add(a: i32, b: i32) i32",
+        .parameters = &params_info,
+        .activeParameter = 1,
+    }};
+    const sig_help: SignatureHelp = .{
+        .signatures = &sigs,
+        .activeSignature = 0,
+        .activeParameter = 1,
+    };
+    try transport.writeResponse(.{ .integer = 10 }, sig_help);
+    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"activeParameter\":1") != null);
+    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"parameters\":[{\"label\":\"a: i32\"}") != null);
+
+    out_buf.clearRetainingCapacity();
+    const ch_items = [_]CallHierarchyItem{.{
+        .name = "dispatch",
+        .kind = .function,
+        .uri = "file:///tmp/server.zig",
+        .range = .{ .start = .{ .line = 10, .character = 0 }, .end = .{ .line = 20, .character = 1 } },
+        .selectionRange = .{ .start = .{ .line = 10, .character = 3 }, .end = .{ .line = 10, .character = 11 } },
+    }};
+    try transport.writeResponse(.{ .integer = 11 }, &ch_items);
+    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"name\":\"dispatch\"") != null);
+    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"kind\":12") != null);
 }
 
 test "R1: fuzz Transport.readRawMessage framing resilience" {

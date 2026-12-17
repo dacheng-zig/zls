@@ -273,6 +273,7 @@ pub const Snapshot = struct {
     available_options: []AvailableOptionInfo = &.{},
     diagnostics: []CompilerDiagnostic = &.{},
     summary: BuildSummary = .{},
+    stderr: []u8 = &.{},
 
     pub fn deinit(self: *Snapshot, gpa: Allocator) void {
         for (self.steps) |*s| s.deinit(gpa);
@@ -288,6 +289,7 @@ pub const Snapshot = struct {
         for (self.diagnostics) |*d| d.deinit(gpa);
         if (self.diagnostics.len > 0) gpa.free(self.diagnostics);
         self.summary.deinit(gpa);
+        if (self.stderr.len > 0) gpa.free(self.stderr);
         self.* = .{};
     }
 };
@@ -341,6 +343,10 @@ pub const SessionOptions = struct {
     step_timeout_ms: u32 = 120_000,
     /// Timeout (ms) for polite `.exit` drain before `kill` on shutdown.
     shutdown_timeout_ms: u32 = 500,
+    /// Optional cooperative cancellation flag polled every 100ms during `readFrame`.
+    abort_flag: ?*const std.atomic.Value(bool) = null,
+    /// Optional out-pointer receiving trimmed stderr when `start()` fails (e.g. `build.zig` panic).
+    failure_stderr_out: ?*?[]u8 = null,
 };
 
 /// Unified target selector for `PersistentSession.run` and `runOnce`.
@@ -367,11 +373,14 @@ pub const RunResult = struct {
     summary: BuildSummary = .{},
     /// True if one or more `.generated` module paths were newly resolved or updated.
     modules_updated: bool = false,
+    /// Bounded tail of trimmed child stderr captured during step execution (e.g. test runtime panics).
+    stderr: []u8 = &.{},
 
     pub fn deinit(self: *RunResult, gpa: Allocator) void {
         for (self.diagnostics) |*d| d.deinit(gpa);
         if (self.diagnostics.len > 0) gpa.free(self.diagnostics);
         self.summary.deinit(gpa);
+        if (self.stderr.len > 0) gpa.free(self.stderr);
         self.* = .{};
     }
 };
@@ -1008,11 +1017,15 @@ const DiscoveredPackage = struct {
 /// Heap-allocated active BSP child process with stable addresses for Zig 0.17
 /// `Io.File.MultiReader` (stdout + stderr simultaneously, zero deadlock, timeout-aware).
 const ActiveProcess = struct {
+    const max_stderr_tail_bytes: usize = 8 * 1024;
+
     child: std.process.Child,
     multi_buf: Io.File.MultiReader.Buffer(2),
     multi_reader: Io.File.MultiReader,
     stdin_writer: Io.File.Writer,
     out_buf: [4 * 1024]u8,
+    stderr_buf: [max_stderr_tail_bytes]u8 = undefined,
+    stderr_len: usize = 0,
     watch_supported: bool = false,
 
     fn create(gpa: Allocator, io: Io, child: std.process.Child) !*ActiveProcess {
@@ -1038,10 +1051,37 @@ const ActiveProcess = struct {
         return self.multi_reader.reader(1);
     }
 
+    fn resetStderr(self: *ActiveProcess) void {
+        self.stderr_len = 0;
+    }
+
     fn drainStderr(self: *ActiveProcess) void {
         const r = self.stderrReader();
-        const avail_len = r.bufferedLen();
-        if (avail_len > 0) r.toss(avail_len);
+        const avail = r.buffered();
+        if (avail.len == 0) return;
+        if (avail.len >= self.stderr_buf.len) {
+            @memcpy(&self.stderr_buf, avail[avail.len - self.stderr_buf.len ..]);
+            self.stderr_len = self.stderr_buf.len;
+        } else {
+            const free_space = self.stderr_buf.len - self.stderr_len;
+            if (avail.len > free_space) {
+                const drop = avail.len - free_space;
+                std.mem.copyForwards(u8, self.stderr_buf[0 .. self.stderr_len - drop], self.stderr_buf[drop..self.stderr_len]);
+                self.stderr_len -= drop;
+            }
+            @memcpy(self.stderr_buf[self.stderr_len .. self.stderr_len + avail.len], avail);
+            self.stderr_len += avail.len;
+        }
+        r.toss(avail.len);
+    }
+
+    fn takeStderrTrimmedAlloc(self: *ActiveProcess, gpa: Allocator) Allocator.Error![]u8 {
+        self.drainStderr();
+        const raw = self.stderr_buf[0..self.stderr_len];
+        self.stderr_len = 0;
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len == 0) return &.{};
+        return try gpa.dupe(u8, trimmed);
     }
 
     fn zigClient(self: *ActiveProcess) ZigClient {
@@ -1147,6 +1187,10 @@ pub const PersistentSession = struct {
         return self.impl.configDiagnostics();
     }
 
+    pub fn lastStderr(self: *const PersistentSession) []const u8 {
+        return self.impl.last_stderr;
+    }
+
     pub fn moduleSlice(self: *const PersistentSession) []const ModuleInfo {
         return self.impl.modules.items;
     }
@@ -1206,6 +1250,9 @@ const SessionImpl = struct {
     config_timeout_ms: u32 = 60_000,
     step_timeout_ms: u32 = 120_000,
     shutdown_timeout_ms: u32 = 500,
+    abort_flag: ?*const std.atomic.Value(bool) = null,
+    failure_stderr_out: ?*?[]u8 = null,
+    last_stderr: []u8 = &.{},
     env_probed: bool = false,
 
     state: SessionState = .closed,
@@ -1292,17 +1339,34 @@ const SessionImpl = struct {
                 .config_timeout_ms = options.config_timeout_ms,
                 .step_timeout_ms = options.step_timeout_ms,
                 .shutdown_timeout_ms = options.shutdown_timeout_ms,
+                .abort_flag = options.abort_flag,
+                .failure_stderr_out = options.failure_stderr_out,
             };
         };
         errdefer self.deinit();
 
         try self.spawnAndConfigure();
+        self.failure_stderr_out = null;
         return self;
+    }
+
+    fn clearLastStderr(self: *SessionImpl) void {
+        if (self.last_stderr.len > 0) {
+            self.gpa.free(self.last_stderr);
+            self.last_stderr = &.{};
+        }
     }
 
     fn deinit(self: *SessionImpl) void {
         self.closeProcess(true);
         self.clearConfigState();
+        if (self.failure_stderr_out) |out_ptr| {
+            if (self.last_stderr.len > 0 and out_ptr.* == null) {
+                out_ptr.* = self.last_stderr;
+                self.last_stderr = &.{};
+            }
+        }
+        self.clearLastStderr();
         self.gpa.free(self.zig_exe);
         self.gpa.free(self.project_dir);
         self.gpa.free(self.local_cache_dir);
@@ -1497,7 +1561,7 @@ const SessionImpl = struct {
         };
 
         while (true) {
-            const frame = self.readFrame(proc, .none) catch |err| switch (err) {
+            const frame = self.readFrame(proc, 0) catch |err| switch (err) {
                 error.EndOfStream => {
                     self.closeProcess(false);
                     return null;
@@ -1521,29 +1585,59 @@ const SessionImpl = struct {
         }
     }
 
-    fn makeDeadline(self: *const SessionImpl, timeout_ms: u32) Io.Timeout {
-        return if (timeout_ms > 0)
-            .{ .deadline = .fromNow(self.io, .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake }) }
-        else
-            .none;
+    fn computeStepTimeout(self: *const SessionImpl, start_ts: Io.Timestamp, timeout_ms: u32) error{ Canceled, Timeout }!Io.Timeout {
+        if (self.abort_flag) |af| {
+            if (af.load(.acquire)) return error.Canceled;
+        }
+        if (timeout_ms == 0) {
+            if (self.abort_flag != null) {
+                return .{ .deadline = .fromNow(self.io, .{ .raw = .fromMilliseconds(100), .clock = .awake }) };
+            }
+            return .none;
+        }
+        const now = Io.Timestamp.now(self.io, .awake);
+        const elapsed_ns = start_ts.durationTo(now).nanoseconds;
+        const elapsed_ms: u64 = if (elapsed_ns > 0) @intCast(@divTrunc(elapsed_ns, 1_000_000)) else 0;
+        if (elapsed_ms >= timeout_ms) return error.Timeout;
+        const rem_ms: u32 = timeout_ms - @as(u32, @intCast(elapsed_ms));
+        const slice_ms: u32 = if (self.abort_flag != null) @min(rem_ms, 100) else rem_ms;
+        return .{ .deadline = .fromNow(self.io, .{ .raw = .fromMilliseconds(slice_ms), .clock = .awake }) };
+    }
+
+    fn drainTrailingStderrOnEof(self: *SessionImpl, proc: *ActiveProcess) void {
+        proc.drainStderr();
+        if (proc.multi_reader.streams.contexts()[1].err != null) return;
+        const tail_timeout: Io.Timeout = .{ .deadline = .fromNow(self.io, .{ .raw = .fromMilliseconds(25), .clock = .awake }) };
+        while (proc.multi_reader.streams.contexts()[1].err == null) {
+            proc.multi_reader.fill(256, tail_timeout) catch break;
+            proc.drainStderr();
+        }
     }
 
     /// Zero-copy bounded BSP frame reader over `MultiReader` (stdout + stderr).
     /// Returns a slice directly into `stdout_r.buffered()`; caller must toss `frame.body.len`
     /// before the next `readFrame` (unless the process is closed first).
-    fn readFrame(self: *SessionImpl, proc: *ActiveProcess, deadline: Io.Timeout) !ReceivedFrame {
-        _ = self;
+    fn readFrame(self: *SessionImpl, proc: *ActiveProcess, timeout_ms: u32) !ReceivedFrame {
         const stdout_r = proc.stdoutReader();
         const hdr_size = @sizeOf(ZigServer.Message.Header);
+        const start_ts = Io.Timestamp.now(self.io, .awake);
 
         while (stdout_r.bufferedLen() < hdr_size) {
             proc.drainStderr();
-            if (proc.multi_reader.streams.contexts()[0].err) |e| return e;
+            if (proc.multi_reader.streams.contexts()[0].err) |e| {
+                if (e == error.EndOfStream) self.drainTrailingStderrOnEof(proc);
+                return e;
+            }
             if (proc.multi_reader.streams.contexts()[1].err) |e| {
                 if (e != error.EndOfStream) return e;
             }
+            const step_timeout = try self.computeStepTimeout(start_ts, timeout_ms);
             const chunk = @min(hdr_size - stdout_r.bufferedLen(), multi_reader_fill_chunk);
-            try proc.multi_reader.fill(chunk, deadline);
+            proc.multi_reader.fill(chunk, step_timeout) catch |err| {
+                if (err == error.Timeout and self.abort_flag != null) continue;
+                if (err == error.EndOfStream) self.drainTrailingStderrOnEof(proc);
+                return err;
+            };
             proc.drainStderr();
         }
         const hdr = stdout_r.takeStruct(ZigServer.Message.Header, .little) catch unreachable;
@@ -1551,12 +1645,20 @@ const SessionImpl = struct {
 
         while (stdout_r.bufferedLen() < hdr.bytes_len) {
             proc.drainStderr();
-            if (proc.multi_reader.streams.contexts()[0].err) |e| return e;
+            if (proc.multi_reader.streams.contexts()[0].err) |e| {
+                if (e == error.EndOfStream) self.drainTrailingStderrOnEof(proc);
+                return e;
+            }
             if (proc.multi_reader.streams.contexts()[1].err) |e| {
                 if (e != error.EndOfStream) return e;
             }
+            const step_timeout = try self.computeStepTimeout(start_ts, timeout_ms);
             const chunk = @min(hdr.bytes_len - stdout_r.bufferedLen(), multi_reader_fill_chunk);
-            try proc.multi_reader.fill(chunk, deadline);
+            proc.multi_reader.fill(chunk, step_timeout) catch |err| {
+                if (err == error.Timeout and self.abort_flag != null) continue;
+                if (err == error.EndOfStream) self.drainTrailingStderrOnEof(proc);
+                return err;
+            };
             proc.drainStderr();
         }
 
@@ -1641,6 +1743,9 @@ const SessionImpl = struct {
             .closed, .config_failed => return error.SessionNotAlive,
         };
 
+        proc.resetStderr();
+        self.clearLastStderr();
+
         const client = proc.zigClient();
         client.serveBuildSteps(step_indices, .{ .watch = false }) catch |err| {
             self.closeProcess(false);
@@ -1650,11 +1755,10 @@ const SessionImpl = struct {
         var acc: BuildAccumulator = .{ .build_start = Io.Timestamp.now(self.io, .awake) };
         defer acc.deinit(self.gpa);
 
-        const deadline = self.makeDeadline(self.step_timeout_ms);
         errdefer self.closeProcess(false);
 
         while (true) {
-            const frame = self.readFrame(proc, deadline) catch |err| switch (err) {
+            const frame = self.readFrame(proc, self.step_timeout_ms) catch |err| switch (err) {
                 error.EndOfStream => return error.SessionClosed,
                 else => return err,
             };
@@ -1701,6 +1805,8 @@ const SessionImpl = struct {
                         for (run_diags) |*d| d.deinit(self.gpa);
                         if (run_diags.len > 0) self.gpa.free(run_diags);
                     }
+                    const stderr_copy = try proc.takeStderrTrimmedAlloc(self.gpa);
+                    errdefer if (stderr_copy.len > 0) self.gpa.free(stderr_copy);
                     self.closeProcess(false);
                     self.clearConfigState();
                     self.state = .{ .config_failed = stored_diags };
@@ -1710,6 +1816,7 @@ const SessionImpl = struct {
                         .diagnostics = run_diags,
                         .summary = summary,
                         .modules_updated = acc.modules_updated,
+                        .stderr = stderr_copy,
                     };
                 },
 
@@ -1719,10 +1826,19 @@ const SessionImpl = struct {
             }
         }
 
-        return try acc.finishBuild(self.gpa, self.io);
+        if (acc.summary.steps_failed > 0 and acc.diags.items.len == 0 and proc.stderr_len == 0) {
+            const short_timeout: Io.Timeout = .{ .deadline = .fromNow(self.io, .{ .raw = .fromMilliseconds(15), .clock = .awake }) };
+            proc.multi_reader.fill(1, short_timeout) catch {};
+            proc.drainStderr();
+        }
+        var out_res = try acc.finishBuild(self.gpa, self.io);
+        errdefer out_res.deinit(self.gpa);
+        out_res.stderr = try proc.takeStderrTrimmedAlloc(self.gpa);
+        return out_res;
     }
 
     fn spawnAndConfigure(self: *SessionImpl) !void {
+        self.clearLastStderr();
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(self.gpa);
         try argv.ensureTotalCapacity(self.gpa, 3 + self.build_args.len);
@@ -1745,11 +1861,10 @@ const SessionImpl = struct {
         self.state = .{ .ready = proc };
         errdefer self.closeProcess(false);
 
-        const deadline = self.makeDeadline(self.config_timeout_ms);
         var saw_handshake = false;
 
         while (true) {
-            const frame = self.readFrame(proc, deadline) catch |err| switch (err) {
+            const frame = self.readFrame(proc, self.config_timeout_ms) catch |err| switch (err) {
                 error.EndOfStream => return error.UnexpectedBspEof,
                 else => return err,
             };
@@ -2451,6 +2566,9 @@ const SessionImpl = struct {
         switch (self.state) {
             .ready, .watching => |proc| {
                 proc.drainStderr();
+                if (self.last_stderr.len == 0 and proc.stderr_len > 0) {
+                    self.last_stderr = proc.takeStderrTrimmedAlloc(self.gpa) catch &.{};
+                }
                 proc.destroy(self.gpa, self.io, polite, self.shutdown_timeout_ms);
                 self.state = .closed;
             },
@@ -2761,6 +2879,10 @@ pub fn runOnce(
             },
             else => {},
         }
+        if (session.impl.last_stderr.len > 0) {
+            snap.stderr = session.impl.last_stderr;
+            session.impl.last_stderr = &.{};
+        }
         return snap;
     }
 
@@ -2772,6 +2894,8 @@ pub fn runOnce(
         run_res.diagnostics = &.{};
         snap.summary = run_res.summary;
         run_res.summary = .{};
+        snap.stderr = run_res.stderr;
+        run_res.stderr = &.{};
     }
 
     // Move steps, modules, and scoped imports out of `session` after running the step
@@ -4618,4 +4742,81 @@ test "R7: BuildHost fuzz firewall on BSP step decode, ErrorBundle decode, and bu
             "\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
         },
     });
+}
+
+test "PersistentSession captures bounded child stderr on inherited step failure and failure_stderr_out on build.zig panic" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var env = try discoverZigEnv(gpa, io, null);
+    defer env.deinit(gpa);
+
+    // 1. `build.zig` panicking during `pub fn build(b: *std.Build)` hands trimmed panic stderr to `failure_stderr_out`.
+    {
+        var tmp_panic = std.testing.tmpDir(.{});
+        defer tmp_panic.cleanup();
+        const cwd = try std.process.currentPathAlloc(io, gpa);
+        defer gpa.free(cwd);
+        const panic_abs = try std.Io.Dir.path.resolve(gpa, &.{ cwd, ".zig-cache", "tmp", &tmp_panic.sub_path });
+        defer gpa.free(panic_abs);
+
+        try tmp_panic.dir.writeFile(io, .{
+            .sub_path = "build.zig",
+            .data =
+            \\const std = @import("std");
+            \\pub fn build(_: *std.Build) void {
+            \\    @panic("boom-from-build-zig");
+            \\}
+            \\
+            ,
+        });
+
+        var captured_err: ?[]u8 = null;
+        defer if (captured_err) |s| gpa.free(s);
+        if (PersistentSession.start(gpa, io, env.zig_exe, panic_abs, .{
+            .zig_lib_dir = env.lib_dir,
+            .global_cache_dir = if (env.global_cache_dir.len > 0) env.global_cache_dir else null,
+            .failure_stderr_out = &captured_err,
+        })) |s| {
+            var owned = s;
+            owned.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.UnexpectedBspEof, err);
+            try std.testing.expect(captured_err != null);
+            try std.testing.expect(std.mem.find(u8, captured_err.?, "boom-from-build-zig") != null);
+        }
+    }
+
+    // 2. Cooperative `abort_flag` cancels `readFrame` promptly without hanging.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const cwd = try std.process.currentPathAlloc(io, gpa);
+        defer gpa.free(cwd);
+        const tmp_abs = try std.Io.Dir.path.resolve(gpa, &.{ cwd, ".zig-cache", "tmp", &tmp.sub_path });
+        defer gpa.free(tmp_abs);
+
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "build.zig",
+            .data =
+            \\const std = @import("std");
+            \\pub fn build(_: *std.Build) void {}
+            \\
+            ,
+        });
+
+        var abort = std.atomic.Value(bool).init(true);
+        if (PersistentSession.start(gpa, io, env.zig_exe, tmp_abs, .{
+            .zig_lib_dir = env.lib_dir,
+            .global_cache_dir = if (env.global_cache_dir.len > 0) env.global_cache_dir else null,
+            .abort_flag = &abort,
+        })) |s| {
+            var owned = s;
+            owned.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.Canceled, err);
+        }
+    }
 }

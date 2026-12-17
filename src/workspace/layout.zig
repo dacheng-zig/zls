@@ -215,6 +215,40 @@ fn optionalLayoutFromChild(child: TypeLayout, is_npo: bool) ?TypeLayout {
     };
 }
 
+fn errorUnionLayoutFromChild(child: TypeLayout) ?TypeLayout {
+    const err_size: u64 = @sizeOf(anyerror);
+    const err_align: u64 = @alignOf(anyerror);
+    if (child.size == 0) {
+        return .{ .size = err_size, .alignment = err_align, .padding = 0, .is_exact = child.is_exact, .layout_kind = .struct_auto };
+    }
+    const alignment = @max(child.alignment, err_align);
+    const first_size = if (child.alignment >= err_align) child.size else err_size;
+    const second_size = if (child.alignment >= err_align) err_size else child.size;
+    const second_align = @min(child.alignment, err_align);
+    const second_off = alignForwardU64(first_size, second_align) orelse return null;
+    const unaligned_total = std.math.add(u64, second_off, second_size) catch return null;
+    const total = alignForwardU64(unaligned_total, alignment) orelse return null;
+    const payload_sum = std.math.add(u64, first_size, second_size) catch return null;
+    const padding = std.math.add(u64, child.padding, total - payload_sum) catch return null;
+    return .{
+        .size = total,
+        .alignment = alignment,
+        .padding = padding,
+        .is_exact = false,
+        .layout_kind = .struct_auto,
+    };
+}
+
+fn isNpoEligibleType(ty: ResolvedType) bool {
+    return switch (ty) {
+        .modified => |m| m.mods_len > 0 and m.top() == .ptr and
+            (m.top().ptr.kind == .single or m.top().ptr.kind == .many),
+        .primitive => |p| (p.len > 1 and p[0] == '*' and !std.mem.startsWith(u8, p, "*allowzero")) or
+            (std.mem.startsWith(u8, p, "[*]") and !std.mem.startsWith(u8, p, "[*]allowzero")),
+        else => false,
+    };
+}
+
 fn computeResolvedTypeLayout(
     ws: *Store,
     ty: ResolvedType,
@@ -225,50 +259,55 @@ fn computeResolvedTypeLayout(
     switch (ty) {
         .unknown, .function, .field_enum_of, .decl_enum_of => return null,
         .primitive => |p| return computePrimitiveTextLayout(p, depth),
-        .pointer_to_container => |p| {
-            return .{
-                .size = if (p.is_slice) 2 * @sizeOf(usize) else @sizeOf(usize),
-                .alignment = @alignOf(usize),
-                .padding = 0,
-                .is_exact = true,
-                .layout_kind = if (p.is_slice) .slice else .pointer,
-            };
-        },
-        .optional_of_container => |c| {
-            const child = (try computeContainerLayout(ws, .{
-                .doc_id = c.doc_id,
-                .scope = c.scope,
-                .env_id = c.env_id,
-            }, visited, depth + 1)) orelse return null;
-            return optionalLayoutFromChild(child, false);
-        },
-        .error_union_of_container => |c| {
-            const child = (try computeContainerLayout(ws, .{
-                .doc_id = c.doc_id,
-                .scope = c.scope,
-                .env_id = c.env_id,
-            }, visited, depth + 1)) orelse return null;
-            const err_size: u64 = @sizeOf(anyerror);
-            const err_align: u64 = @alignOf(anyerror);
-            if (child.size == 0) {
-                return .{ .size = err_size, .alignment = err_align, .padding = 0, .is_exact = child.is_exact, .layout_kind = .struct_auto };
+        .modified => |m| {
+            if (m.mods_len == 0) return null;
+            switch (m.top()) {
+                .ptr => |p| {
+                    const is_slice = (p.kind == .slice);
+                    return .{
+                        .size = if (is_slice) 2 * @sizeOf(usize) else @sizeOf(usize),
+                        .alignment = @alignOf(usize),
+                        .padding = 0,
+                        .is_exact = true,
+                        .layout_kind = if (is_slice) .slice else .pointer,
+                    };
+                },
+                .array => |maybe_len| {
+                    const len: u64 = maybe_len orelse return null;
+                    const inner = m.pop();
+                    const child = (try computeResolvedTypeLayout(ws, inner, visited, depth + 1)) orelse return null;
+                    if (len == 0 or child.size == 0) {
+                        return .{
+                            .size = 0,
+                            .alignment = child.alignment,
+                            .padding = 0,
+                            .is_exact = child.is_exact,
+                            .layout_kind = .array,
+                        };
+                    }
+                    const stride = alignForwardU64(child.size, child.alignment) orelse return null;
+                    const total_size = std.math.mul(u64, stride, len) catch return null;
+                    const elem_pad = std.math.add(u64, stride - child.size, child.padding) catch return null;
+                    const total_pad = std.math.mul(u64, elem_pad, len) catch return null;
+                    return .{
+                        .size = total_size,
+                        .alignment = child.alignment,
+                        .padding = total_pad,
+                        .is_exact = child.is_exact,
+                        .layout_kind = .array,
+                    };
+                },
+                .optional => {
+                    const inner = m.pop();
+                    const child = (try computeResolvedTypeLayout(ws, inner, visited, depth + 1)) orelse return null;
+                    return optionalLayoutFromChild(child, isNpoEligibleType(inner));
+                },
+                .error_union => {
+                    const inner = m.pop();
+                    const child = (try computeResolvedTypeLayout(ws, inner, visited, depth + 1)) orelse return null;
+                    return errorUnionLayoutFromChild(child);
+                },
             }
-            const alignment = @max(child.alignment, err_align);
-            const first_size = if (child.alignment >= err_align) child.size else err_size;
-            const second_size = if (child.alignment >= err_align) err_size else child.size;
-            const second_align = @min(child.alignment, err_align);
-            const second_off = alignForwardU64(first_size, second_align) orelse return null;
-            const unaligned_total = std.math.add(u64, second_off, second_size) catch return null;
-            const total = alignForwardU64(unaligned_total, alignment) orelse return null;
-            const payload_sum = std.math.add(u64, first_size, second_size) catch return null;
-            const padding = std.math.add(u64, child.padding, total - payload_sum) catch return null;
-            return .{
-                .size = total,
-                .alignment = alignment,
-                .padding = padding,
-                .is_exact = false,
-                .layout_kind = .struct_auto,
-            };
         },
         .container => |c| {
             return try computeContainerLayout(ws, .{
@@ -616,6 +655,14 @@ fn computeContainerLayout(
             const is_extern = if (cd.layout_token) |lt| tree.tokenTag(lt) == .keyword_extern else false;
             const is_packed = if (cd.layout_token) |lt| tree.tokenTag(lt) == .keyword_packed else false;
             if (is_packed) {
+                if (cd.ast.arg.unwrap()) |backing_node| {
+                    const pscope = sc.parent.unwrap() orelse .root;
+                    if (try computeNodeLayout(ws, ct.doc_id, pscope, ct.env_id, backing_node, visited, depth + 1)) |bl| {
+                        var res = bl;
+                        res.layout_kind = .@"union";
+                        return res;
+                    }
+                }
                 var max_bits: u32 = 0;
                 for (decls) |d| {
                     if (d.kind != .container_field) continue;

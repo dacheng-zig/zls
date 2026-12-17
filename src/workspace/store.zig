@@ -1,14 +1,14 @@
 //! Internal leaf module: Document Store, Incremental `LineIndex`, DOD `DocumentIndex`,
 //! Cross-File Module Graph, Revision-Scoped Caches, and Pure AST/Token Utilities.
 //!
-//! Strict acyclic leaf: imports ONLY `std` and `../Transport.zig`.
+//! Strict acyclic leaf: imports ONLY `std` and `../uri.zig` (zero JSON-RPC / Transport deps).
 
 const std = @import("std");
 const Ast = std.zig.Ast;
 const Zir = std.zig.Zir;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Transport = @import("../Transport.zig");
+const Transport = @import("../uri.zig");
 
 const Store = @This();
 
@@ -860,6 +860,69 @@ pub const StructLiteralRef = struct {
     }
 };
 
+pub const PtrKind = enum(u2) {
+    single, // *T
+    slice, // []T
+    many, // [*]T
+    c, // [*c]T
+};
+
+pub const TypeMod = union(enum) {
+    ptr: struct {
+        kind: PtrKind,
+        is_const: bool = false,
+    },
+    /// `[N]T` with optional comptime-known element count (`null` = unknown/inferred length).
+    array: ?u32,
+    optional,
+    error_union,
+
+    pub fn eql(a: TypeMod, b: TypeMod) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .ptr => |ap| ap.kind == b.ptr.kind and ap.is_const == b.ptr.is_const,
+            .array => |al| al == b.array,
+            .optional, .error_union => true,
+        };
+    }
+};
+
+pub const ModifiedBase = union(enum) {
+    primitive: []const u8,
+    container: ContainerRef,
+
+    pub fn eql(a: ModifiedBase, b: ModifiedBase) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .primitive => |ap| std.mem.eql(u8, ap, b.primitive),
+            .container => |ac| ac.eql(b.container),
+        };
+    }
+};
+
+pub const ModifiedType = struct {
+    base: ModifiedBase,
+    /// Innermost-to-outermost type modifiers (`mods[mods_len - 1]` is the outermost wrapper).
+    mods: [4]TypeMod = undefined,
+    mods_len: u8 = 0,
+
+    pub fn top(self: ModifiedType) TypeMod {
+        return self.mods[self.mods_len - 1];
+    }
+
+    pub fn pop(self: ModifiedType) ResolvedType {
+        if (self.mods_len <= 1) {
+            return switch (self.base) {
+                .primitive => |p| .{ .primitive = p },
+                .container => |c| .{ .container = c },
+            };
+        }
+        var copy = self;
+        copy.mods_len -= 1;
+        return .{ .modified = copy };
+    }
+};
+
 pub const ResolvedType = union(enum) {
     unknown,
     primitive: []const u8,
@@ -867,28 +930,101 @@ pub const ResolvedType = union(enum) {
     container: ContainerRef,
     /// A function declaration reference.
     function: SymbolRef,
-    /// Pointer or slice to a resolved container (one level flattened to avoid heap trees).
-    pointer_to_container: struct {
-        doc_id: DocId,
-        scope: ScopeIndex,
-        name: ?[]const u8 = null,
-        is_slice: bool = false,
-        is_const: bool = false,
-        elem_optional: bool = false,
-        env_id: TypeEnvId = .none,
-    },
-    optional_of_container: ContainerRef,
-    error_union_of_container: ContainerRef,
+    /// Zero-alloc 4-deep modifier stack over a primitive or container (`?*T`, `!*const [4]?User`, `[*c]Foo`, `?u32`).
+    modified: ModifiedType,
     /// Synthetic `std.meta.FieldEnum(T)` referencing container `T`'s fields.
     field_enum_of: ContainerRef,
     /// Synthetic `std.meta.DeclEnum(T)` referencing container `T`'s non-field declarations.
     decl_enum_of: ContainerRef,
 
+    pub fn pushMod(self: ResolvedType, mod: TypeMod) ResolvedType {
+        return switch (self) {
+            .container => |c| blk: {
+                var m: ModifiedType = .{ .base = .{ .container = c }, .mods_len = 1 };
+                m.mods[0] = mod;
+                break :blk .{ .modified = m };
+            },
+            .primitive => |p| blk: {
+                var m: ModifiedType = .{ .base = .{ .primitive = p }, .mods_len = 1 };
+                m.mods[0] = mod;
+                break :blk .{ .modified = m };
+            },
+            .modified => |prev| blk: {
+                if (prev.mods_len >= prev.mods.len) break :blk .unknown;
+                var m = prev;
+                m.mods[m.mods_len] = mod;
+                m.mods_len += 1;
+                break :blk .{ .modified = m };
+            },
+            else => .unknown,
+        };
+    }
+
+    pub fn wrapPtr(self: ResolvedType, kind: PtrKind, is_const: bool) ResolvedType {
+        return self.pushMod(.{ .ptr = .{ .kind = kind, .is_const = is_const } });
+    }
+
+    pub fn wrapSlice(self: ResolvedType, is_const: bool) ResolvedType {
+        return self.wrapPtr(.slice, is_const);
+    }
+
+    pub fn wrapArray(self: ResolvedType, maybe_len: ?u32) ResolvedType {
+        return self.pushMod(.{ .array = maybe_len });
+    }
+
+    pub fn wrapOptional(self: ResolvedType) ResolvedType {
+        return self.pushMod(.optional);
+    }
+
+    pub fn wrapErrorUnion(self: ResolvedType) ResolvedType {
+        return self.pushMod(.error_union);
+    }
+
+    pub fn setTopPtrConst(self: ResolvedType, is_const: bool) ResolvedType {
+        return switch (self) {
+            .modified => |m| blk: {
+                if (m.mods_len > 0 and m.mods[m.mods_len - 1] == .ptr) {
+                    var copy = m;
+                    copy.mods[copy.mods_len - 1].ptr.is_const = is_const;
+                    break :blk .{ .modified = copy };
+                }
+                break :blk self;
+            },
+            .primitive => |p| if (!is_const and std.mem.startsWith(u8, p, "*const "))
+                (if (wrapPrimitivePtr(std.mem.trimStart(u8, p["*const ".len..], " "), false)) |mut_p| .{ .primitive = mut_p } else self)
+            else
+                self,
+            else => self,
+        };
+    }
+
+    pub fn isTopConstPtr(self: ResolvedType) bool {
+        return switch (self) {
+            .modified => |m| m.mods_len > 0 and m.mods[m.mods_len - 1] == .ptr and m.mods[m.mods_len - 1].ptr.is_const,
+            .primitive => |p| std.mem.startsWith(u8, p, "*const ") or std.mem.startsWith(u8, p, "[]const ") or std.mem.startsWith(u8, p, "[*]const ") or std.mem.startsWith(u8, p, "[*c]const "),
+            else => false,
+        };
+    }
+
+    pub fn baseContainer(self: ResolvedType) ?ContainerRef {
+        return switch (self) {
+            .container, .field_enum_of, .decl_enum_of => |c| c,
+            .modified => |m| switch (m.base) {
+                .container => |c| c,
+                .primitive => null,
+            },
+            else => null,
+        };
+    }
+
     pub fn hasTypeEnv(self: ResolvedType) bool {
         return switch (self) {
-            .container, .optional_of_container, .error_union_of_container, .field_enum_of, .decl_enum_of => |c| c.env_id != .none,
+            .container, .field_enum_of, .decl_enum_of => |c| c.env_id != .none,
             .function => |f| f.env_id != .none,
-            .pointer_to_container => |p| p.env_id != .none,
+            .modified => |m| switch (m.base) {
+                .container => |c| c.env_id != .none,
+                .primitive => false,
+            },
             .unknown, .primitive => false,
         };
     }
@@ -896,14 +1032,21 @@ pub const ResolvedType = union(enum) {
     pub fn containerTarget(self: ResolvedType) ?ContainerTarget {
         return switch (self) {
             .container => |c| .{ .doc_id = c.doc_id, .scope = c.scope, .env_id = c.env_id },
-            .pointer_to_container => |p| if (!p.is_slice) .{ .doc_id = p.doc_id, .scope = p.scope, .env_id = p.env_id } else null,
+            .modified => |m| switch (m.base) {
+                .container => |c| if (m.mods_len == 1 and m.mods[0] == .ptr and
+                    (m.mods[0].ptr.kind == .single or m.mods[0].ptr.kind == .c))
+                    .{ .doc_id = c.doc_id, .scope = c.scope, .env_id = c.env_id }
+                else
+                    null,
+                .primitive => null,
+            },
             else => null,
         };
     }
 
     pub fn unwrapOptional(self: ResolvedType) ResolvedType {
         return switch (self) {
-            .optional_of_container => |c| .{ .container = c },
+            .modified => |m| if (m.mods_len > 0 and m.top() == .optional) m.pop() else self,
             .primitive => |p| if (p.len > 1 and p[0] == '?')
                 .{ .primitive = std.mem.trimStart(u8, p[1..], " ") }
             else
@@ -914,7 +1057,7 @@ pub const ResolvedType = union(enum) {
 
     pub fn unwrapErrorUnion(self: ResolvedType) ResolvedType {
         return switch (self) {
-            .error_union_of_container => |c| .{ .container = c },
+            .modified => |m| if (m.mods_len > 0 and m.top() == .error_union) m.pop() else self,
             .primitive => |p| blk: {
                 if (std.mem.findScalar(u8, p, '!')) |bang| {
                     const rhs = std.mem.trimStart(u8, p[bang + 1 ..], " ");
@@ -929,8 +1072,7 @@ pub const ResolvedType = union(enum) {
     /// Unwraps either an optional (`?T`) or error union (`E!T`) payload.
     pub fn unwrapPayload(self: ResolvedType) ResolvedType {
         return switch (self) {
-            .optional_of_container => self.unwrapOptional(),
-            .error_union_of_container => self.unwrapErrorUnion(),
+            .modified => |m| if (m.mods_len > 0 and (m.top() == .optional or m.top() == .error_union)) m.pop() else self,
             .primitive => |p| blk: {
                 if (p.len > 1 and p[0] == '?') break :blk self.unwrapOptional();
                 if (std.mem.findScalar(u8, p, '!') != null) break :blk self.unwrapErrorUnion();
@@ -942,15 +1084,17 @@ pub const ResolvedType = union(enum) {
 
     pub fn deref(self: ResolvedType) ResolvedType {
         return switch (self) {
-            .pointer_to_container => |p| if (!p.is_slice) .{ .container = .{
-                .doc_id = p.doc_id,
-                .scope = p.scope,
-                .name = p.name,
-                .env_id = p.env_id,
-            } } else .unknown,
+            .modified => |m| if (m.mods_len > 0 and m.top() == .ptr and
+                (m.top().ptr.kind == .single or m.top().ptr.kind == .c))
+                m.pop()
+            else
+                .unknown,
             .primitive => |p| blk: {
                 if (p.len > 1 and p[0] == '*') {
                     const elem = stripTypeQualifiers(p[1..]);
+                    if (elem.len > 0) break :blk .{ .primitive = elem };
+                } else if (std.mem.startsWith(u8, p, "[*c]")) {
+                    const elem = stripTypeQualifiers(p["[*c]".len..]);
                     if (elem.len > 0) break :blk .{ .primitive = elem };
                 }
                 break :blk .unknown;
@@ -959,30 +1103,28 @@ pub const ResolvedType = union(enum) {
         };
     }
 
-    /// Element type of a slice (`[]T`), many-pointer (`[*]T`), or array (`[N]T`).
+    /// Element type of a slice (`[]T`), many/C-pointer (`[*]T` / `[*c]T`), array (`[N]T`), or pointer-to-array (`*[N]T`).
     pub fn elemType(self: ResolvedType) ResolvedType {
         return switch (self) {
-            .pointer_to_container => |p| if (p.is_slice)
-                (if (p.elem_optional)
-                    .{ .optional_of_container = .{
-                        .doc_id = p.doc_id,
-                        .scope = p.scope,
-                        .name = p.name,
-                        .env_id = p.env_id,
-                    } }
-                else
-                    .{ .container = .{
-                        .doc_id = p.doc_id,
-                        .scope = p.scope,
-                        .name = p.name,
-                        .env_id = p.env_id,
-                    } })
-            else
-                .unknown,
+            .modified => |m| blk: {
+                if (m.mods_len == 0) break :blk .unknown;
+                switch (m.top()) {
+                    .array => break :blk m.pop(),
+                    .ptr => |p| switch (p.kind) {
+                        .slice, .many, .c => break :blk m.pop(),
+                        .single => if (m.mods_len >= 2 and m.mods[m.mods_len - 2] == .array) {
+                            break :blk m.pop().elemType();
+                        } else break :blk .unknown,
+                    },
+                    else => break :blk .unknown,
+                }
+            },
             .primitive => |p| blk: {
-                if (p.len >= 3 and p[0] == '[') {
-                    if (std.mem.findScalar(u8, p, ']')) |rb| {
-                        const elem = stripTypeQualifiers(p[rb + 1 ..]);
+                var s = p;
+                if (std.mem.startsWith(u8, s, "*const ")) s = s["*const ".len..] else if (s.len > 1 and s[0] == '*') s = s[1..];
+                if (s.len >= 3 and s[0] == '[') {
+                    if (std.mem.findScalar(u8, s, ']')) |rb| {
+                        const elem = stripTypeQualifiers(s[rb + 1 ..]);
                         if (elem.len > 0) break :blk .{ .primitive = elem };
                     }
                 }
@@ -992,47 +1134,70 @@ pub const ResolvedType = union(enum) {
         };
     }
 
-    /// Slice type produced by slicing an array or slice (`xs[a..b]`).
+    /// Slice type produced by slicing an array, pointer-to-array, many/C-pointer, or slice (`xs[a..b]`).
     pub fn sliceType(self: ResolvedType) ResolvedType {
         return switch (self) {
-            .pointer_to_container => |p| .{ .pointer_to_container = .{
-                .doc_id = p.doc_id,
-                .scope = p.scope,
-                .name = p.name,
-                .is_slice = true,
-                .is_const = p.is_const,
-                .elem_optional = p.elem_optional,
-                .env_id = p.env_id,
-            } },
+            .modified => |m| blk: {
+                if (m.mods_len == 0) break :blk .unknown;
+                switch (m.top()) {
+                    .array => {
+                        var copy = m;
+                        copy.mods[copy.mods_len - 1] = .{ .ptr = .{ .kind = .slice, .is_const = false } };
+                        break :blk .{ .modified = copy };
+                    },
+                    .ptr => |p| switch (p.kind) {
+                        .slice => break :blk self,
+                        .many, .c => {
+                            var copy = m;
+                            copy.mods[copy.mods_len - 1] = .{ .ptr = .{ .kind = .slice, .is_const = p.is_const } };
+                            break :blk .{ .modified = copy };
+                        },
+                        .single => if (m.mods_len >= 2 and m.mods[m.mods_len - 2] == .array) {
+                            const popped2 = m.pop().unwrapArrayOrSelf();
+                            break :blk popped2.wrapSlice(p.is_const);
+                        } else break :blk .unknown,
+                    },
+                    else => break :blk .unknown,
+                }
+            },
             .primitive => |p| blk: {
                 if (std.mem.startsWith(u8, p, "[]")) break :blk self;
-                if (p.len >= 3 and p[0] == '[') {
-                    if (std.mem.findScalar(u8, p, ']')) |rb| {
-                        const tail = std.mem.trimStart(u8, p[rb + 1 ..], " \t");
-                        const is_const = std.mem.startsWith(u8, tail, "const ");
+                var s = p;
+                var outer_const = false;
+                if (std.mem.startsWith(u8, s, "*const ")) {
+                    s = s["*const ".len..];
+                    outer_const = true;
+                } else if (s.len > 1 and s[0] == '*') {
+                    s = s[1..];
+                }
+                if (s.len >= 3 and s[0] == '[') {
+                    if (std.mem.findScalar(u8, s, ']')) |rb| {
+                        const tail = std.mem.trimStart(u8, s[rb + 1 ..], " \t");
+                        const is_const = outer_const or std.mem.startsWith(u8, tail, "const ");
                         const elem = stripTypeQualifiers(tail);
-                        if (wrapPrimitiveSlice(elem, is_const or std.mem.eql(u8, elem, "u8"))) |wrapped| {
+                        if (wrapPrimitiveSlice(elem, is_const)) |wrapped| {
                             break :blk .{ .primitive = wrapped };
                         }
+                        break :blk (ResolvedType{ .primitive = elem }).wrapSlice(is_const);
                     }
                 }
-                break :blk self;
+                break :blk .unknown;
             },
             else => .unknown,
         };
     }
 
-    /// Wraps a container type in a single-item pointer (`*T` / `*const T`).
+    fn unwrapArrayOrSelf(self: ResolvedType) ResolvedType {
+        return switch (self) {
+            .modified => |m| if (m.mods_len > 0 and m.top() == .array) m.pop() else self,
+            else => self,
+        };
+    }
+
+    /// Wraps a type in a single-item pointer (`*T` / `*const T`).
     pub fn pointerTo(self: ResolvedType, is_const: bool) ResolvedType {
         return switch (self) {
-            .container => |c| .{ .pointer_to_container = .{
-                .doc_id = c.doc_id,
-                .scope = c.scope,
-                .name = c.name,
-                .is_slice = false,
-                .is_const = is_const,
-                .env_id = c.env_id,
-            } },
+            .container, .primitive, .modified => self.wrapPtr(.single, is_const),
             else => self,
         };
     }
@@ -1046,14 +1211,14 @@ pub const ResolvedType = union(enum) {
             .function => |af| af.doc_id == b.function.doc_id and
                 af.decl_index == b.function.decl_index and
                 af.env_id == b.function.env_id,
-            .pointer_to_container => |ap| ap.doc_id == b.pointer_to_container.doc_id and
-                ap.scope == b.pointer_to_container.scope and
-                ap.is_slice == b.pointer_to_container.is_slice and
-                ap.is_const == b.pointer_to_container.is_const and
-                ap.elem_optional == b.pointer_to_container.elem_optional and
-                ap.env_id == b.pointer_to_container.env_id,
-            .optional_of_container => |ao| ao.eql(b.optional_of_container),
-            .error_union_of_container => |ae| ae.eql(b.error_union_of_container),
+            .modified => |am| blk: {
+                const bm = b.modified;
+                if (am.mods_len != bm.mods_len or !am.base.eql(bm.base)) break :blk false;
+                for (am.mods[0..am.mods_len], bm.mods[0..bm.mods_len]) |m1, m2| {
+                    if (!m1.eql(m2)) break :blk false;
+                }
+                break :blk true;
+            },
             .field_enum_of => |af| af.eql(b.field_enum_of),
             .decl_enum_of => |ad| ad.eql(b.decl_enum_of),
         };
@@ -1065,18 +1230,41 @@ pub const ResolvedType = union(enum) {
             .unknown => null,
             .primitive => |p| p,
             .container => |c| if (c.name) |n| cleanContainerDisplayName(n) else "container",
-            .pointer_to_container => |p| arena.print("{s}{s}{s}{s}", .{
-                if (p.is_slice) "[]" else "*",
-                if (p.is_const) "const " else "",
-                if (p.elem_optional) "?" else "",
-                if (p.name) |n| cleanContainerDisplayName(n) else "container",
-            }) catch null,
-            .optional_of_container => |c| arena.print("?{s}", .{
-                if (c.name) |n| cleanContainerDisplayName(n) else "container",
-            }) catch null,
-            .error_union_of_container => |c| arena.print("!{s}", .{
-                if (c.name) |n| cleanContainerDisplayName(n) else "container",
-            }) catch null,
+            .modified => |m| blk: {
+                var out: std.ArrayList(u8) = .empty;
+                var i: usize = m.mods_len;
+                while (i > 0) {
+                    i -= 1;
+                    switch (m.mods[i]) {
+                        .optional => out.append(arena, '?') catch return null,
+                        .error_union => out.append(arena, '!') catch return null,
+                        .array => |maybe_len| {
+                            if (maybe_len) |n| {
+                                const s = arena.print("[{d}]", .{n}) catch return null;
+                                out.appendSlice(arena, s) catch return null;
+                            } else {
+                                out.appendSlice(arena, "[_]") catch return null;
+                            }
+                        },
+                        .ptr => |p| {
+                            const prefix = switch (p.kind) {
+                                .single => "*",
+                                .slice => "[]",
+                                .many => "[*]",
+                                .c => "[*c]",
+                            };
+                            out.appendSlice(arena, prefix) catch return null;
+                            if (p.is_const) out.appendSlice(arena, "const ") catch return null;
+                        },
+                    }
+                }
+                const base_str = switch (m.base) {
+                    .primitive => |p| p,
+                    .container => |c| if (c.name) |n| cleanContainerDisplayName(n) else "container",
+                };
+                out.appendSlice(arena, base_str) catch return null;
+                break :blk out.items;
+            },
             .field_enum_of => |c| if (c.name) |n|
                 arena.print("FieldEnum({s})", .{cleanContainerDisplayName(n)}) catch null
             else
@@ -1193,21 +1381,33 @@ pub const TypeEnvHashContext = struct {
                     switch (ty) {
                         .unknown => {},
                         .primitive => |p| h.update(p),
-                        .container => |c| {
+                        .container, .field_enum_of, .decl_enum_of => |c| {
                             h.update(std.mem.asBytes(&c.doc_id));
                             h.update(std.mem.asBytes(&c.scope));
                             h.update(std.mem.asBytes(&c.env_id));
                         },
-                        .pointer_to_container => |p| {
-                            h.update(std.mem.asBytes(&p.doc_id));
-                            h.update(std.mem.asBytes(&p.scope));
-                            h.update(std.mem.asBytes(&p.env_id));
-                            h.update(&.{ @intFromBool(p.is_slice), @intFromBool(p.is_const), @intFromBool(p.elem_optional) });
-                        },
-                        .optional_of_container, .error_union_of_container, .field_enum_of, .decl_enum_of => |c| {
-                            h.update(std.mem.asBytes(&c.doc_id));
-                            h.update(std.mem.asBytes(&c.scope));
-                            h.update(std.mem.asBytes(&c.env_id));
+                        .modified => |m| {
+                            h.update(&.{m.mods_len});
+                            switch (m.base) {
+                                .primitive => |p| h.update(p),
+                                .container => |c| {
+                                    h.update(std.mem.asBytes(&c.doc_id));
+                                    h.update(std.mem.asBytes(&c.scope));
+                                    h.update(std.mem.asBytes(&c.env_id));
+                                },
+                            }
+                            for (m.mods[0..m.mods_len]) |mod| {
+                                const mtag: u8 = @backingInt(mod);
+                                h.update(&.{mtag});
+                                switch (mod) {
+                                    .ptr => |p| h.update(&.{ @backingInt(p.kind), @intFromBool(p.is_const) }),
+                                    .array => |al| {
+                                        const len_v: u32 = al orelse std.math.maxInt(u32);
+                                        h.update(std.mem.asBytes(&len_v));
+                                    },
+                                    .optional, .error_union => {},
+                                }
+                            }
                         },
                         .function => |f| {
                             h.update(std.mem.asBytes(&f.doc_id));
@@ -1390,6 +1590,7 @@ anytype_cache: std.AutoHashMapUnmanaged(AnytypeCacheKey, ResolvedType) = .empty,
 /// Shared per-top-level-query step budget defeating exponential blowup and cross-module recursion resets.
 resolve_active_depth: u16 = 0,
 resolve_steps: u32 = 0,
+resolve_exhausted: bool = false,
 
 pub const max_resolve_steps: u32 = 4096;
 
@@ -1405,6 +1606,7 @@ pub const ResolveGuard = struct {
         self.store.resolve_active_depth -= 1;
         if (self.store.resolve_active_depth == 0) {
             self.store.resolve_steps = 0;
+            self.store.resolve_exhausted = false;
         }
     }
 };
@@ -1412,12 +1614,15 @@ pub const ResolveGuard = struct {
 pub fn enterResolve(self: *Store) ResolveGuard {
     if (self.resolve_active_depth == 0) {
         self.resolve_steps = 0;
+        self.resolve_exhausted = false;
     }
     self.resolve_active_depth += 1;
     self.resolve_steps += 1;
+    const hit_limit = self.resolve_steps > max_resolve_steps;
+    if (hit_limit) self.resolve_exhausted = true;
     return .{
         .store = self,
-        .hit_limit = self.resolve_steps > max_resolve_steps,
+        .hit_limit = hit_limit,
     };
 }
 
@@ -2268,6 +2473,17 @@ fn evictDocument(self: *Store, doc: *Document) void {
     if (self.isStdLibDoc(doc.id)) self.invalidateStdCache();
     _ = self.path_to_id.remove(doc.path);
     _ = self.uri_to_id.remove(doc.uri);
+    var ai: usize = 0;
+    while (ai < self.alias_uris.items.len) {
+        const a_uri = self.alias_uris.items[ai];
+        if (self.uri_to_id.get(a_uri) == doc.id) {
+            _ = self.uri_to_id.remove(a_uri);
+            _ = self.alias_uris.swapRemove(ai);
+            self.gpa.free(a_uri);
+        } else {
+            ai += 1;
+        }
+    }
     doc.invalidateDerived(self.gpa);
     freeDocSource(self.gpa, doc);
     doc.source = @constCast("");
@@ -2622,11 +2838,38 @@ const IndexBuilder = struct {
     /// (replaces O(N_scopes) heap `ArrayList` allocations with 1 flat staging allocation!).
     staged_decls: std.ArrayList(Decl) = .empty,
     imports: std.ArrayList(ImportRef) = .empty,
+    /// Optional visited-node bitset allocated ONLY when `tree.errors.len > 0` to recover orphan AST nodes.
+    visited_nodes: ?std.bit_set.Dynamic = null,
+
+    const tuple_field_names = [_][]const u8{
+        "0",  "1",  "2",  "3",  "4",  "5",  "6",  "7",
+        "8",  "9",  "10", "11", "12", "13", "14", "15",
+        "16", "17", "18", "19", "20", "21", "22", "23",
+        "24", "25", "26", "27", "28", "29", "30", "31",
+    };
 
     fn deinit(self: *IndexBuilder) void {
+        if (self.visited_nodes) |*vn| vn.deinit(self.gpa);
         self.staged_decls.deinit(self.gpa);
         self.scopes.deinit(self.gpa);
         self.imports.deinit(self.gpa);
+    }
+
+    fn markVisited(self: *IndexBuilder, node: Ast.Node.Index) void {
+        if (self.visited_nodes) |*vn| {
+            const idx: usize = @backingInt(node);
+            if (idx < vn.bit_length) vn.set(idx);
+        }
+    }
+
+    fn isInsideTestScope(self: *const IndexBuilder, scope: ScopeIndex) bool {
+        var cur: ?ScopeIndex = scope;
+        while (cur) |sidx| {
+            const sc = self.scopes.items[@backingInt(sidx)];
+            if (sc.kind == .test_decl) return true;
+            cur = sc.parent.unwrap();
+        }
+        return false;
     }
 
     fn pushScope(self: *IndexBuilder, scope: Scope) !ScopeIndex {
@@ -2788,17 +3031,92 @@ const IndexBuilder = struct {
     }
 
     fn nodeSpanBytes(self: *const IndexBuilder, node: Ast.Node.Index) struct { start: u32, end: u32 } {
-        const first_tok = self.tree.firstToken(node);
-        const last_tok = self.tree.lastToken(node);
-        const start = self.tree.tokenStart(first_tok);
-        const last_start = self.tree.tokenStart(last_tok);
-        const last_len: u32 = @intCast(self.tree.tokenSlice(last_tok).len);
+        const tree = self.tree;
+        switch (tree.nodeTag(node)) {
+            .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
+                var pbuf: [1]Ast.Node.Index = undefined;
+                if (tree.fullFnProto(&pbuf, node)) |fp| {
+                    if (fp.ast.return_type == .none) {
+                        const mt = tree.nodeMainToken(node);
+                        const s = tree.tokenStart(mt);
+                        const l: u32 = @intCast(tree.tokenSlice(mt).len);
+                        return .{ .start = s, .end = s + l };
+                    }
+                }
+            },
+            else => {},
+        }
+        const first_tok = tree.firstToken(node);
+        const last_tok = tree.lastToken(node);
+        const start = tree.tokenStart(first_tok);
+        const last_start = tree.tokenStart(last_tok);
+        const last_len: u32 = @intCast(tree.tokenSlice(last_tok).len);
         return .{ .start = start, .end = last_start + last_len };
     }
 
     fn indexContainerMembers(self: *IndexBuilder, scope: ScopeIndex, members: []const Ast.Node.Index) Allocator.Error!void {
+        var tuple_idx: usize = 0;
         for (members) |member| {
+            const tag = self.tree.nodeTag(member);
+            if (tag == .container_field_init or tag == .container_field_align or tag == .container_field) {
+                if (self.tree.fullContainerField(member)) |raw_cf| {
+                    var cf = raw_cf;
+                    const parent_kind = self.scopes.items[@backingInt(scope)].kind;
+                    if (parent_kind == .container_enum or parent_kind == .container_union) {
+                        cf.convertToNonTupleLike(self.tree);
+                    }
+                    if (cf.ast.tuple_like and parent_kind == .container_struct) {
+                        self.markVisited(member);
+                        if (tuple_idx < tuple_field_names.len) {
+                            try self.addDecl(scope, .{
+                                .name = tuple_field_names[tuple_idx],
+                                .kind = .container_field,
+                                .is_pub = !self.isInsideTestScope(scope),
+                                .scope = scope,
+                                .node = member,
+                                .name_token = cf.ast.main_token,
+                                .type_node = cf.ast.type_expr,
+                                .init_node = cf.ast.value_expr,
+                            });
+                        }
+                        tuple_idx += 1;
+                        if (cf.ast.type_expr.unwrap()) |te| try self.indexExpr(scope, te);
+                        if (cf.ast.value_expr.unwrap()) |ve| try self.indexExpr(scope, ve);
+                        continue;
+                    }
+                }
+            }
             try self.indexNode(scope, member);
+        }
+    }
+
+    fn indexAssignDestructure(self: *IndexBuilder, scope: ScopeIndex, node: Ast.Node.Index) Allocator.Error!void {
+        const tree = self.tree;
+        self.markVisited(node);
+        const ad = tree.assignDestructure(node);
+        try self.indexExpr(scope, ad.ast.value_expr);
+        for (ad.ast.variables) |var_node| {
+            self.markVisited(var_node);
+            if (tree.fullVarDecl(var_node)) |vd| {
+                const name_tok = vd.ast.mut_token + 1;
+                if (name_tok < tree.tokens.len and tree.tokenTag(name_tok) == .identifier) {
+                    const name = stripQuotedIdent(tree.tokenSlice(name_tok));
+                    const is_const = tree.tokenTag(vd.ast.mut_token) == .keyword_const;
+                    if (vd.ast.type_node.unwrap()) |tn| try self.indexExpr(scope, tn);
+                    try self.addDecl(scope, .{
+                        .name = name,
+                        .kind = if (is_const) .constant else .variable,
+                        .is_pub = false,
+                        .scope = scope,
+                        .node = var_node,
+                        .name_token = name_tok,
+                        .type_node = vd.ast.type_node,
+                        .init_node = node.toOptional(),
+                    });
+                }
+            } else {
+                try self.indexExpr(scope, var_node);
+            }
         }
     }
 
@@ -2807,6 +3125,7 @@ const IndexBuilder = struct {
         self.depth += 1;
         defer self.depth -= 1;
 
+        self.markVisited(node);
         const tree = self.tree;
         const tag = tree.nodeTag(node);
         switch (tag) {
@@ -2857,6 +3176,10 @@ const IndexBuilder = struct {
                 }
             },
 
+            .assign_destructure => {
+                try self.indexAssignDestructure(scope, node);
+            },
+
             .container_field_init, .container_field_align, .container_field => {
                 if (tree.fullContainerField(node)) |raw_cf| {
                     var cf = raw_cf;
@@ -2870,7 +3193,7 @@ const IndexBuilder = struct {
                         try self.addDecl(scope, .{
                             .name = stripQuotedIdent(tree.tokenSlice(name_tok)),
                             .kind = kind,
-                            .is_pub = true,
+                            .is_pub = !self.isInsideTestScope(scope),
                             .scope = scope,
                             .node = node,
                             .name_token = name_tok,
@@ -2878,6 +3201,7 @@ const IndexBuilder = struct {
                             .init_node = cf.ast.value_expr,
                         });
                     }
+                    if (cf.ast.type_expr.unwrap()) |t| try self.indexExpr(scope, t);
                     if (cf.ast.value_expr.unwrap()) |v| try self.indexExpr(scope, v);
                 }
             },
@@ -2933,6 +3257,8 @@ const IndexBuilder = struct {
         proto_node: Ast.Node.Index,
         body_node: ?Ast.Node.Index,
     ) Allocator.Error!void {
+        self.markVisited(decl_node);
+        self.markVisited(proto_node);
         const tree = self.tree;
         var param_buf: [1]Ast.Node.Index = undefined;
         const proto = tree.fullFnProto(&param_buf, proto_node) orelse return;
@@ -2942,24 +3268,29 @@ const IndexBuilder = struct {
         // `Ast.parse` to emit a bare `fn_proto*` followed by `{ ... }`, extend `fn_scope`
         // across the braced body so parameters remain visible inside the function!
         if (body_node == null or tree.errors.len > 0) {
-            const after_proto = tree.lastToken(proto_node) + 1;
-            if (after_proto < tree.tokens.len and tree.tokenTag(after_proto) == .l_brace) {
-                var depth: i32 = 0;
-                var scan = after_proto;
-                var last_tok = after_proto;
-                while (scan < tree.tokens.len) : (scan += 1) {
-                    const tt = tree.tokenTag(scan);
-                    if (tt == .eof) break;
-                    last_tok = scan;
-                    if (tt == .l_brace) {
-                        depth += 1;
-                    } else if (tt == .r_brace) {
-                        depth -= 1;
-                        if (depth == 0) break;
+            const after_proto: ?Ast.TokenIndex = if (proto.ast.return_type != .none)
+                tree.lastToken(proto_node) + 1
+            else
+                findFnBodyLBraceToken(tree, tree.nodeMainToken(proto_node));
+            if (after_proto) |lb_tok| {
+                if (lb_tok < tree.tokens.len and tree.tokenTag(lb_tok) == .l_brace) {
+                    var depth: i32 = 0;
+                    var scan = lb_tok;
+                    var last_tok = lb_tok;
+                    while (scan < tree.tokens.len) : (scan += 1) {
+                        const tt = tree.tokenTag(scan);
+                        if (tt == .eof) break;
+                        last_tok = scan;
+                        if (tt == .l_brace) {
+                            depth += 1;
+                        } else if (tt == .r_brace) {
+                            depth -= 1;
+                            if (depth == 0) break;
+                        }
                     }
+                    const recovered_end = tree.tokenStart(last_tok) + @as(u32, @intCast(tree.tokenSlice(last_tok).len));
+                    if (recovered_end > span.end) span.end = recovered_end;
                 }
-                const recovered_end = tree.tokenStart(last_tok) + @as(u32, @intCast(tree.tokenSlice(last_tok).len));
-                if (recovered_end > span.end) span.end = recovered_end;
             }
         }
         const fn_scope = try self.pushScope(.{
@@ -3064,9 +3395,13 @@ const IndexBuilder = struct {
         self.depth += 1;
         defer self.depth -= 1;
 
+        self.markVisited(node);
         const tree = self.tree;
         const tag = tree.nodeTag(node);
         switch (tag) {
+            .assign_destructure => {
+                try self.indexAssignDestructure(scope, node);
+            },
             .block_two, .block_two_semicolon => {
                 const pair = tree.nodeData(node).opt_node_and_opt_node;
                 const span = self.blockSpanBytes(scope, node);
@@ -3296,12 +3631,13 @@ const IndexBuilder = struct {
         });
         const pair = tree.nodeData(node).token_and_token;
         var tok = pair[0] + 1;
+        const field_is_pub = !self.isInsideTestScope(parent_scope);
         while (tok < pair[1] and tok < tree.tokens.len) : (tok += 1) {
             if (tree.tokenTag(tok) == .identifier) {
                 try self.addDecl(es_scope, .{
                     .name = stripQuotedIdent(tree.tokenSlice(tok)),
                     .kind = .enum_field,
-                    .is_pub = true,
+                    .is_pub = field_is_pub,
                     .scope = es_scope,
                     .node = node,
                     .name_token = tok,
@@ -3517,7 +3853,130 @@ const IndexBuilder = struct {
         }
         return cap_scope;
     }
+    fn findDeepestBuilderScopeAt(self: *const IndexBuilder, byte_offset: u32, container_only: bool) ScopeIndex {
+        var best: ScopeIndex = .root;
+        var best_len: u32 = std.math.maxInt(u32);
+        for (self.scopes.items, 0..) |sc, si| {
+            if (container_only) {
+                switch (sc.kind) {
+                    .file_root, .container_struct, .container_enum, .container_union, .container_opaque => {},
+                    else => continue,
+                }
+            }
+            if (byte_offset >= sc.start_byte and byte_offset <= sc.end_byte) {
+                const len = sc.end_byte - sc.start_byte;
+                if (len <= best_len) {
+                    best_len = len;
+                    best = @fromBackingInt(@as(u32, @intCast(si)));
+                }
+            }
+        }
+        return best;
+    }
+
+    fn hasDeclAtToken(self: *const IndexBuilder, name_tok: Ast.TokenIndex) bool {
+        for (self.staged_decls.items) |d| {
+            if (d.name_token == name_tok) return true;
+        }
+        return false;
+    }
+
+    /// Recovers orphan function prototypes and local declarations left unattached in `tree.nodes`
+    /// when `Ast.parse` aborts an enclosing block due to unclosed `(` or `{` while the user is typing.
+    fn recoverOrphanNodes(self: *IndexBuilder) Allocator.Error!void {
+        const vn = &(self.visited_nodes orelse return);
+        const tree = self.tree;
+
+        // Pass 1: recover unattached function prototypes so their braced `{ ... }` body scopes exist.
+        var ni: usize = 1;
+        while (ni < tree.nodes.len) : (ni += 1) {
+            if (vn.isSet(ni)) continue;
+            const node: Ast.Node.Index = @fromBackingInt(@as(u32, @intCast(ni)));
+            switch (tree.nodeTag(node)) {
+                .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => {
+                    var pbuf: [1]Ast.Node.Index = undefined;
+                    const proto = tree.fullFnProto(&pbuf, node) orelse continue;
+                    const ntok = proto.name_token orelse continue;
+                    if (self.hasDeclAtToken(ntok)) continue;
+                    const fn_tok = tree.nodeMainToken(node);
+                    const lb_tok = (if (proto.ast.return_type != .none) blk: {
+                        const cand = tree.lastToken(node) + 1;
+                        break :blk if (cand < tree.tokens.len and tree.tokenTag(cand) == .l_brace) cand else null;
+                    } else findFnBodyLBraceToken(tree, fn_tok)) orelse continue;
+                    _ = lb_tok;
+                    const start_off = tree.tokenStart(fn_tok);
+                    const parent = self.findDeepestBuilderScopeAt(start_off, true);
+                    try self.indexFn(parent, node, node, null);
+                },
+                else => {},
+            }
+        }
+
+        // Pass 2: recover unattached declarations and control-flow capture scopes inside recovered bodies.
+        ni = 1;
+        while (ni < tree.nodes.len) : (ni += 1) {
+            if (self.visited_nodes.?.isSet(ni)) continue;
+            const node: Ast.Node.Index = @fromBackingInt(@as(u32, @intCast(ni)));
+            const main_tok = tree.nodeMainToken(node);
+            if (main_tok >= tree.tokens.len) continue;
+            const start_off = tree.tokenStart(main_tok);
+            switch (tree.nodeTag(node)) {
+                .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                    const vd = tree.fullVarDecl(node) orelse continue;
+                    const ntok = vd.ast.mut_token + 1;
+                    if (self.hasDeclAtToken(ntok)) continue;
+                    const target_scope = self.findDeepestBuilderScopeAt(start_off, false);
+                    try self.indexNode(target_scope, node);
+                },
+                .assign_destructure,
+                .block_two,
+                .block_two_semicolon,
+                .block,
+                .block_semicolon,
+                .if_simple,
+                .@"if",
+                .while_simple,
+                .while_cont,
+                .@"while",
+                .for_simple,
+                .@"for",
+                .@"switch",
+                .switch_comma,
+                .@"catch",
+                => {
+                    const target_scope = self.findDeepestBuilderScopeAt(start_off, false);
+                    if (target_scope != .root) {
+                        try self.indexNode(target_scope, node);
+                    }
+                },
+                else => {},
+            }
+        }
+    }
 };
+
+fn findFnBodyLBraceToken(tree: *const Ast, fn_tok: Ast.TokenIndex) ?Ast.TokenIndex {
+    var cur = fn_tok + 1;
+    if (cur < tree.tokens.len and tree.tokenTag(cur) == .identifier) cur += 1;
+    if (cur >= tree.tokens.len or tree.tokenTag(cur) != .l_paren) return null;
+    cur = skipBalancedParensForward(tree, cur, @intCast(tree.tokens.len));
+    var steps: u32 = 0;
+    while (cur < tree.tokens.len and steps < 32) : ({
+        cur += 1;
+        steps += 1;
+    }) {
+        switch (tree.tokenTag(cur)) {
+            .l_brace => return cur,
+            .semicolon, .eof, .keyword_fn, .keyword_pub, .keyword_test => return null,
+            .l_paren => {
+                cur = skipBalancedParensForward(tree, cur, @intCast(tree.tokens.len));
+                if (cur > 0) cur -= 1;
+            },
+            else => {},
+        }
+    }
+    return null;
+}
 
 fn buildDocumentIndex(gpa: Allocator, tree: *const Ast) !DocumentIndex {
     var builder: IndexBuilder = .{
@@ -3527,6 +3986,9 @@ fn buildDocumentIndex(gpa: Allocator, tree: *const Ast) !DocumentIndex {
     defer builder.deinit();
     try builder.scopes.ensureTotalCapacity(gpa, @max(@as(usize, 16), tree.nodes.len / 12));
     try builder.staged_decls.ensureTotalCapacity(gpa, @max(@as(usize, 32), tree.nodes.len / 6));
+    if (tree.mode == .zig and tree.errors.len > 0 and tree.nodes.len > 0) {
+        builder.visited_nodes = try std.bit_set.Dynamic.initEmpty(gpa, tree.nodes.len);
+    }
 
     const root_scope = try builder.pushScope(.{
         .parent = .none,
@@ -3538,6 +4000,9 @@ fn buildDocumentIndex(gpa: Allocator, tree: *const Ast) !DocumentIndex {
 
     if (tree.mode == .zig) {
         try builder.indexContainerMembers(root_scope, tree.rootDecls());
+        if (tree.errors.len > 0) {
+            try builder.recoverOrphanNodes();
+        }
     } else if (tree.mode == .zon) {
         const decls = tree.rootDecls();
         if (decls.len > 0) {

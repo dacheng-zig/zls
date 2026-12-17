@@ -163,3 +163,111 @@ pub fn formatZigIdent(arena: Allocator, name: []const u8) ![]const u8 {
     if (isPlainZigIdent(name)) return name;
     return try arena.print("@\"{f}\"", .{std.zig.fmtString(name)});
 }
+
+/// Returns true if `name` is a plain identifier shape (allowing Zig keywords so callers can auto-quote them).
+pub fn isAutoQuotableKeywordIdent(name: []const u8) bool {
+    if (name.len == 0 or std.mem.eql(u8, name, "_")) return false;
+    if (std.zig.Token.keywords.get(name) == null) return false;
+    return true;
+}
+
+/// Unwraps `@import("...")` as well as chained member imports `@import("...").Foo.Bar`.
+pub fn extractImportSpecifierUnwrapped(tree: *const Ast, start_node: Ast.Node.Index) ?Workspace.ImportSpec {
+    var cur = start_node;
+    var depth: u8 = 0;
+    while (depth < 8) : (depth += 1) {
+        if (Workspace.extractImportSpecifier(tree, cur)) |imp| return imp;
+        if (tree.nodeTag(cur) == .field_access) {
+            cur = tree.nodeData(cur).node_and_token[0];
+            continue;
+        }
+        break;
+    }
+    return null;
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+/// Finds the line immediately after the file's top-level import block, skipping leading `//!`
+/// module doc comments and top-of-file `//` license/copyright header comments (never `///` doc comments).
+pub fn findTopImportInsertPos(doc: *const Workspace.Document, tree: *const Ast) Transport.Position {
+    var last_import_line: ?u32 = null;
+    for (tree.rootDecls()) |decl_node| {
+        switch (tree.nodeTag(decl_node)) {
+            .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                if (tree.fullVarDecl(decl_node)) |vd| {
+                    if (vd.ast.init_node.unwrap()) |init_n| {
+                        if (extractImportSpecifierUnwrapped(tree, init_n) != null) {
+                            var semi_tok = tree.lastToken(decl_node);
+                            if (semi_tok + 1 < tree.tokens.len and tree.tokenTag(semi_tok + 1) == .semicolon) {
+                                semi_tok += 1;
+                            }
+                            last_import_line = doc.line_index.byteOffsetToPosition(doc.source, tree.tokenStart(semi_tok)).line;
+                            continue;
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+        if (last_import_line != null) break;
+    }
+    if (last_import_line) |ll| {
+        if (ll + 1 < doc.line_index.lineCount()) {
+            return .{ .line = ll + 1, .character = 0 };
+        }
+        return doc.line_index.byteOffsetToPosition(doc.source, @intCast(doc.source.len));
+    }
+
+    const lc = doc.line_index.lineCount();
+    var line: u32 = 0;
+    // 1. Skip leading `//!` container doc comments.
+    while (line < lc) : (line += 1) {
+        const trimmed = std.mem.trimStart(u8, doc.lineSlice(line), " \t");
+        if (!std.mem.startsWith(u8, trimmed, "//!")) break;
+    }
+    // 2. Skip a top-of-file plain `//` header block (e.g. `// Copyright ...`, `// SPDX-License-Identifier: ...`)
+    //    without skipping `///` doc comments attached to the first declaration!
+    if (line < lc) {
+        const first_after = std.mem.trimStart(u8, doc.lineSlice(line), " \t");
+        const starts_plain_comment = std.mem.startsWith(u8, first_after, "//") and
+            !std.mem.startsWith(u8, first_after, "///") and
+            !std.mem.startsWith(u8, first_after, "//!");
+        if (starts_plain_comment) {
+            var banner_end = line;
+            var has_banner_keyword = false;
+            while (banner_end < lc) : (banner_end += 1) {
+                const t = std.mem.trimStart(u8, doc.lineSlice(banner_end), " \t");
+                if (std.mem.startsWith(u8, t, "//") and
+                    !std.mem.startsWith(u8, t, "///") and
+                    !std.mem.startsWith(u8, t, "//!"))
+                {
+                    if (containsAsciiIgnoreCase(t, "copyright") or
+                        containsAsciiIgnoreCase(t, "license") or
+                        containsAsciiIgnoreCase(t, "spdx-") or
+                        containsAsciiIgnoreCase(t, "author") or
+                        banner_end == 0)
+                    {
+                        has_banner_keyword = true;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if (has_banner_keyword) {
+                line = banner_end;
+                while (line < lc) : (line += 1) {
+                    if (std.mem.trim(u8, doc.lineSlice(line), " \t\r\n").len != 0) break;
+                }
+            }
+        }
+    }
+    return .{ .line = line, .character = 0 };
+}

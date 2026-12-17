@@ -121,13 +121,21 @@ pub fn main(init: std.process.Init) !u8 {
     return try runLspServer(gpa, arena, io, .{});
 }
 
-fn runLspServer(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, flags: LspFlags) !u8 {
-    var stdin_buf: [64 * 1024]u8 = undefined;
-    var stdout_buf: [64 * 1024]u8 = undefined;
-    var stdin_reader = Io.File.stdin().reader(io, &stdin_buf);
-    var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
+const LspStdioState = struct {
+    stdin_buf: [64 * 1024]u8 = undefined,
+    stdout_buf: [64 * 1024]u8 = undefined,
+    stdin_reader: Io.File.Reader = undefined,
+    stdout_writer: Io.File.Writer = undefined,
+};
 
-    var server = try zls.Server.init(gpa, io, &stdin_reader.interface, &stdout_writer.interface, .{
+fn runLspServer(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, flags: LspFlags) !u8 {
+    // Allocate stdio buffers in process-lifetime `init.arena` so a detached stdin reader
+    // thread (when the client sends `exit` without closing its pipe) never touches popped stack memory.
+    const stdio = try arena.create(LspStdioState);
+    stdio.stdin_reader = Io.File.stdin().reader(io, &stdio.stdin_buf);
+    stdio.stdout_writer = Io.File.stdout().writer(io, &stdio.stdout_buf);
+
+    var server = try zls.Server.init(gpa, io, &stdio.stdin_reader.interface, &stdio.stdout_writer.interface, .{
         .bsp_mode = .async_worker,
     });
     defer server.deinit();
