@@ -235,6 +235,8 @@ pub fn completion(
                     else
                         null;
 
+                    const fmt_name = try common.formatZigIdent(arena, decl.name);
+                    const needs_quoting = !std.mem.eql(u8, fmt_name, decl.name);
                     var insert_text: ?[]const u8 = null;
                     var insert_fmt: ?u8 = null;
                     if (opts.enable_snippets and decl.kind == .function) {
@@ -243,15 +245,25 @@ pub fn completion(
                             insert_fmt = 2;
                         }
                     }
+                    const text_edit: ?Transport.TextEdit = if (ctx.is_quoted_ident or needs_quoting) .{
+                        .range = quotedDotReplaceRange(doc, dot_off, offset, ctx.is_quoted_ident),
+                        .newText = insert_text orelse fmt_name,
+                    } else null;
+                    const filter_text: ?[]const u8 = if (ctx.is_quoted_ident and !needs_quoting)
+                        try arena.print("@\"{s}\"", .{decl.name})
+                    else
+                        null;
 
                     try items.append(arena, .{
-                        .label = decl.name,
+                        .label = fmt_name,
                         .kind = if (decl.kind == .function and is_value_recv) .method else declKindToCompletionKind(decl.kind),
                         .detail = try common.formatDeclSignature(arena, ttree, decl),
                         .documentation = if (doc_comment) |dc| .{ .value = dc } else null,
                         .sortText = try arena.print("0_{s}", .{decl.name}),
-                        .insertText = insert_text,
+                        .filterText = filter_text,
+                        .insertText = if (text_edit == null) insert_text else null,
                         .insertTextFormat = insert_fmt,
+                        .textEdit = text_edit,
                         .data = if (lazy_docs) .{
                             .docId = @backingInt(target.doc_id),
                             .declIndex = global_decl_idx,
@@ -263,7 +275,7 @@ pub fn completion(
 
             // Append postfix completions (`expr.try`, `.orelse`, `.catch`, `.if`, `.while`, `.switch`, `.&`, `.*`, `.?`)
             // ranked `2_...` below real members (`0_...`), strictly gated on `enable_snippets` and a real receiver span!
-            if (opts.enable_snippets) {
+            if (opts.enable_snippets and !ctx.is_quoted_ident) {
                 if (recv_span) |rspan| {
                     try appendPostfixCompletions(arena, doc, rspan, offset, ctx.prefix, &items);
                 }
@@ -320,6 +332,8 @@ pub fn completion(
                     declKindToCompletionKind(decl.kind);
                 const rank: u8 = if (enum_target.kind == .enum_or_union and !is_enum_tag) '1' else '0';
 
+                const fmt_name = try common.formatZigIdent(arena, decl.name);
+                const needs_quoting = !std.mem.eql(u8, fmt_name, decl.name);
                 var insert_text: ?[]const u8 = null;
                 var insert_fmt: ?u8 = null;
                 if (opts.enable_snippets and !is_enum_tag and decl.kind == .function) {
@@ -328,6 +342,14 @@ pub fn completion(
                         insert_fmt = 2;
                     }
                 }
+                const text_edit: ?Transport.TextEdit = if (ctx.is_quoted_ident or needs_quoting) .{
+                    .range = quotedDotReplaceRange(doc, dot_off, offset, ctx.is_quoted_ident),
+                    .newText = insert_text orelse fmt_name,
+                } else null;
+                const filter_text: ?[]const u8 = if (ctx.is_quoted_ident and !needs_quoting)
+                    try arena.print("@\"{s}\"", .{decl.name})
+                else
+                    null;
 
                 const global_decl_idx: u32 = tscope.decls_start + @as(u32, @intCast(local_idx));
                 const doc_comment = if (!lazy_docs)
@@ -335,13 +357,15 @@ pub fn completion(
                 else
                     null;
                 try items.append(arena, .{
-                    .label = decl.name,
+                    .label = fmt_name,
                     .kind = comp_kind,
                     .detail = try common.formatDeclSignature(arena, ttree, decl),
                     .documentation = if (doc_comment) |dc| .{ .value = dc } else null,
                     .sortText = try arena.print("{c}_{s}", .{ rank, decl.name }),
-                    .insertText = insert_text,
+                    .filterText = filter_text,
+                    .insertText = if (text_edit == null) insert_text else null,
                     .insertTextFormat = insert_fmt,
+                    .textEdit = text_edit,
                     .data = if (lazy_docs) .{
                         .docId = @backingInt(enum_target.doc_id),
                         .declIndex = global_decl_idx,
@@ -748,6 +772,7 @@ fn isCursorInCommentOrString(doc: *const Workspace.Document, tree: *const Ast, r
     var i: usize = 0;
     var in_str = false;
     var in_char = false;
+    var in_quoted_ident = false;
     var escaped = false;
     while (i < col_bytes) : (i += 1) {
         const c = line_slice[i];
@@ -771,11 +796,25 @@ fn isCursorInCommentOrString(doc: *const Workspace.Document, tree: *const Ast, r
             }
             continue;
         }
+        if (in_quoted_ident) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_quoted_ident = false;
+            }
+            continue;
+        }
         if (c == '/' and i + 1 < col_bytes and line_slice[i + 1] == '/') return true;
         if (c == '\\' and i + 1 < col_bytes and line_slice[i + 1] == '\\') return true;
+        if (c == '@' and i + 1 < col_bytes and line_slice[i + 1] == '"') {
+            in_quoted_ident = true;
+            i += 1;
+            continue;
+        }
         if (c == '"') {
-            // Do not treat `@"..."` quoted identifier as a string literal!
-            if (i == 0 or line_slice[i - 1] != '@') in_str = true;
+            in_str = true;
         } else if (c == '\'') {
             in_char = true;
         }
@@ -797,8 +836,22 @@ fn isCursorInCommentOrString(doc: *const Workspace.Document, tree: *const Ast, r
 const CompletionContext = struct {
     prefix: []const u8,
     is_builtin: bool = false,
+    is_quoted_ident: bool = false,
     dot_offset: ?u32 = null,
 };
+
+fn quotedDotReplaceRange(
+    doc: *const Workspace.Document,
+    dot_off: u32,
+    offset: u32,
+    is_quoted_ident: bool,
+) Transport.Range {
+    const replace_end: u32 = if (is_quoted_ident and offset < doc.source.len and doc.source[offset] == '"')
+        offset + 1
+    else
+        offset;
+    return doc.byteRange(dot_off + 1, replace_end);
+}
 
 fn scanCompletionContext(source: []const u8, raw_offset: u32) CompletionContext {
     const off: usize = @min(raw_offset, source.len);
@@ -815,7 +868,30 @@ fn scanCompletionContext(source: []const u8, raw_offset: u32) CompletionContext 
     while (start > 0 and common.isIdentChar(source[start - 1])) {
         start -= 1;
     }
+    // Quoted identifier after `.` (`info.@"|`, `info.@"st|`, `info != .@"st|`).
+    if (start >= 2 and source[start - 1] == '"' and source[start - 2] == '@') {
+        const qstart = start - 2;
+        if (qstart > 0 and source[qstart - 1] == '.' and !(qstart >= 2 and source[qstart - 2] == '.')) {
+            return .{
+                .prefix = source[start..off],
+                .is_quoted_ident = true,
+                .dot_offset = @intCast(qstart - 1),
+            };
+        }
+        return .{
+            .prefix = source[start..off],
+            .is_quoted_ident = true,
+        };
+    }
     if (start > 0 and source[start - 1] == '@') {
+        // `.@|` immediately after a single dot begins a quoted identifier (`.@"..."`), never a `@builtin`.
+        if (start == off and start >= 2 and source[start - 2] == '.' and !(start >= 3 and source[start - 3] == '.')) {
+            return .{
+                .prefix = "",
+                .is_quoted_ident = true,
+                .dot_offset = @intCast(start - 2),
+            };
+        }
         return .{
             .prefix = source[start - 1 .. off],
             .is_builtin = true,

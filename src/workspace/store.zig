@@ -3062,6 +3062,39 @@ const IndexBuilder = struct {
         return cscope;
     }
 
+    fn blockSpanBytes(self: *const IndexBuilder, parent_scope: ScopeIndex, node: Ast.Node.Index) struct { start: u32, end: u32 } {
+        const tree = self.tree;
+        var span = self.nodeSpanBytes(node);
+        // Recovery while typing inside a block with syntax errors: `tree.lastToken(node)` can stop
+        // at the last complete statement rather than the closing `}`, hiding locals from mid-typed lines.
+        if (tree.errors.len > 0) {
+            const lbrace = tree.nodeMainToken(node);
+            if (lbrace < tree.tokens.len and tree.tokenTag(lbrace) == .l_brace) {
+                var depth: i32 = 0;
+                var scan = lbrace;
+                var last_tok = lbrace;
+                while (scan < tree.tokens.len) : (scan += 1) {
+                    const tt = tree.tokenTag(scan);
+                    if (tt == .eof) break;
+                    last_tok = scan;
+                    if (tt == .l_brace) {
+                        depth += 1;
+                    } else if (tt == .r_brace) {
+                        depth -= 1;
+                        if (depth == 0) break;
+                    }
+                }
+                const parent_end = self.scopes.items[@backingInt(parent_scope)].end_byte;
+                const recovered_end = @min(
+                    tree.tokenStart(last_tok) + @as(u32, @intCast(tree.tokenSlice(last_tok).len)),
+                    parent_end,
+                );
+                if (recovered_end > span.end) span.end = recovered_end;
+            }
+        }
+        return .{ .start = span.start, .end = span.end };
+    }
+
     fn indexExpr(self: *IndexBuilder, scope: ScopeIndex, node: Ast.Node.Index) Allocator.Error!void {
         if (self.depth >= max_ast_depth) return;
         self.depth += 1;
@@ -3072,7 +3105,7 @@ const IndexBuilder = struct {
         switch (tag) {
             .block_two, .block_two_semicolon => {
                 const pair = tree.nodeData(node).opt_node_and_opt_node;
-                const span = self.nodeSpanBytes(node);
+                const span = self.blockSpanBytes(scope, node);
                 const bscope = try self.pushScope(.{
                     .parent = scope.toOptional(),
                     .kind = .block,
@@ -3086,7 +3119,7 @@ const IndexBuilder = struct {
             .block, .block_semicolon => {
                 const range = tree.nodeData(node).extra_range;
                 const stmts = tree.extraDataSlice(range, Ast.Node.Index);
-                const span = self.nodeSpanBytes(node);
+                const span = self.blockSpanBytes(scope, node);
                 const bscope = try self.pushScope(.{
                     .parent = scope.toOptional(),
                     .kind = .block,

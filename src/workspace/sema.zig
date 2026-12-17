@@ -278,6 +278,9 @@ fn resolveExprTypeUncached(
                     } };
                 }
             }
+            if (std.mem.eql(u8, bname, "@typeInfo")) {
+                return try resolveStdBuiltinType(self);
+            }
             var bbuf: [2]Ast.Node.Index = undefined;
             const params = tree.builtinCallParams(&bbuf, expr_node) orelse return .unknown;
             if (std.mem.eql(u8, bname, "@as") and params.len >= 1) {
@@ -695,6 +698,28 @@ fn resolveExprTypeUncached(
             return .unknown;
         },
     }
+}
+
+/// Resolves `@typeInfo(...)`'s return type (`std.builtin.Type`, defined in `std/lang.zig` in Zig 0.17,
+/// with fallback to `std/builtin.zig` for older stdlib layouts).
+fn resolveStdBuiltinType(self: *Store) Allocator.Error!ResolvedType {
+    const std_dir = self.std_dir orelse return .unknown;
+    for ([_][]const u8{ "lang.zig", "builtin.zig" }) |rel_name| {
+        const path = try std.Io.Dir.path.join(self.gpa, &.{ std_dir, rel_name });
+        defer self.gpa.free(path);
+        const doc_id = (try self.loadFileFromDisk(path)) orelse continue;
+        const idx = try self.ensureIndex(doc_id);
+        const type_decl = lookupMember(idx, .root, "Type") orelse continue;
+        const decl = idx.decls[@backingInt(type_decl)];
+        if (decl.body_scope.unwrap()) |body_scope| {
+            return .{ .container = .{
+                .doc_id = doc_id,
+                .scope = body_scope,
+                .name = "std.builtin.Type",
+            } };
+        }
+    }
+    return .unknown;
 }
 
 pub fn resolveContainerBackingInt(self: *Store, ct: ContainerTarget, depth: u8) Allocator.Error!ResolvedType {
@@ -1124,8 +1149,8 @@ fn resolveSwitchPayloadType(
             if (sc.ast.values.len == 1) {
                 const val = sc.ast.values[0];
                 const maybe_tag_name: ?[]const u8 = switch (tree.nodeTag(val)) {
-                    .enum_literal => tree.tokenSlice(tree.nodeMainToken(val)),
-                    .field_access => tree.tokenSlice(tree.nodeData(val).node_and_token[1]),
+                    .enum_literal => stripQuotedIdent(tree.tokenSlice(tree.nodeMainToken(val))),
+                    .field_access => stripQuotedIdent(tree.tokenSlice(tree.nodeData(val).node_and_token[1])),
                     else => null,
                 };
                 if (maybe_tag_name) |tag_name| {
@@ -2670,6 +2695,13 @@ fn resolveExprTypeBeforeTokenWithEnv(
                                 }
                             }
                         }
+                    }
+                    break;
+                }
+                if (std.mem.eql(u8, bname, "@typeInfo")) {
+                    const ti_ty = try resolveStdBuiltinType(self);
+                    if (ti_ty != .unknown) {
+                        builtin_base = .{ .ty = ti_ty, .is_namespace_or_type = false };
                     }
                     break;
                 }

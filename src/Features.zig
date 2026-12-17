@@ -2356,3 +2356,307 @@ test "R7: workspaceSymbols ranking, formatting, OOM resilience on semanticTokens
         },
     });
 }
+
+test "@typeInfo std.builtin.Type resolution, quoted-ident completion, hover, and definition" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    // Register a minimal Zig 0.17 std/lang.zig in memory under a synthetic std_dir.
+    try ws.setStdDir("/virtual/zig/std");
+    _ = try ws.openDocument("file:///virtual/zig/std/lang.zig", 1,
+        \\pub const Type = union(enum) {
+        \\    pointer: Pointer,
+        \\    @"struct": Struct,
+        \\    @"enum": Enum,
+        \\
+        \\    pub const Pointer = struct {
+        \\        child: type,
+        \\    };
+        \\
+        \\    pub const Struct = struct {
+        \\        is_tuple: bool,
+        \\        field_names: []const [:0]const u8,
+        \\        field_types: []const type,
+        \\        decl_names: []const [:0]const u8,
+        \\    };
+        \\
+        \\    pub const Enum = struct {
+        \\        tag_type: type,
+        \\    };
+        \\};
+        \\
+    );
+
+    const src =
+        \\fn findApiDocsField(comptime State: type) []const u8 {
+        \\    comptime {
+        \\        const info = @typeInfo(State);
+        \\        if (info != .@"struct") {
+        \\            @compileError("expected struct");
+        \\        }
+        \\        var found: ?[]const u8 = null;
+        \\        for (info.@"struct".field_names, info.@"struct".field_types) |name, FT| {
+        \\            _ = name;
+        \\            _ = FT;
+        \\            found = "";
+        \\        }
+        \\        switch (info) {
+        \\            .@"struct" => |s| _ = s.decl_names,
+        \\            else => {},
+        \\        }
+        \\        _ = @typeInfo(State).@"struct".is_tuple;
+        \\        return found orelse "";
+        \\    }
+        \\}
+        \\
+    ;
+
+    const id = try ws.openDocument("file:///tmp/typeinfo_serve.zig", 1, src);
+    const doc = ws.getDoc(id);
+
+    // 1. Hover on `info` resolves to `std.builtin.Type`.
+    const info_off: u32 = @intCast(std.mem.find(u8, src, "const info =").? + "const ".len);
+    const info_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, info_off))).?;
+    try std.testing.expect(std.mem.find(u8, info_hov.contents.value, "std.builtin.Type") != null);
+
+    // 2. Hover & definition on `info.@"struct"`, `.field_names`, `.field_types`, `|name, FT|`,
+    //    `if (info != .@"struct")`, `switch (info) { .@"struct" => |s| s.decl_names }`,
+    //    and direct `@typeInfo(State).@"struct".is_tuple`.
+    const struct_off: u32 = @intCast(std.mem.find(u8, src, "info.@\"struct\".field_names").? + "info.".len);
+    const struct_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, struct_off))).?;
+    try std.testing.expect(std.mem.find(u8, struct_hov.contents.value, "@\"struct\": Struct") != null);
+    try std.testing.expect(std.mem.find(u8, struct_hov.contents.value, "*Resolved*: `Struct`") != null);
+    const struct_def = (try definition(&ws, id, doc.line_index.byteOffsetToPosition(src, struct_off))).?;
+    try std.testing.expect(std.mem.endsWith(u8, struct_def.uri, "/lang.zig"));
+
+    const fnames_off: u32 = @intCast(std.mem.find(u8, src, ".field_names").? + 1);
+    const fnames_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, fnames_off))).?;
+    try std.testing.expect(std.mem.find(u8, fnames_hov.contents.value, "field_names: []const [:0]const u8") != null);
+    const fnames_def = (try definition(&ws, id, doc.line_index.byteOffsetToPosition(src, fnames_off))).?;
+    try std.testing.expect(std.mem.endsWith(u8, fnames_def.uri, "/lang.zig"));
+
+    const ftypes_off: u32 = @intCast(std.mem.find(u8, src, ".field_types").? + 1);
+    const ftypes_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, ftypes_off))).?;
+    try std.testing.expect(std.mem.find(u8, ftypes_hov.contents.value, "field_types: []const type") != null);
+
+    const name_off: u32 = @intCast(std.mem.find(u8, src, "_ = name;").? + "_ = ".len);
+    const name_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, name_off))).?;
+    try std.testing.expect(std.mem.find(u8, name_hov.contents.value, "[:0]const u8") != null);
+
+    const ft_off: u32 = @intCast(std.mem.find(u8, src, "_ = FT;").? + "_ = ".len);
+    const ft_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, ft_off))).?;
+    try std.testing.expect(std.mem.find(u8, ft_hov.contents.value, "*Resolved*: `type`") != null);
+
+    const cmp_struct_off: u32 = @intCast(std.mem.find(u8, src, "!= .@\"struct\"").? + "!= .".len);
+    const cmp_struct_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, cmp_struct_off))).?;
+    try std.testing.expect(std.mem.find(u8, cmp_struct_hov.contents.value, "@\"struct\": Struct") != null);
+
+    const sw_dnames_off: u32 = @intCast(std.mem.find(u8, src, "s.decl_names").? + 2);
+    const sw_dnames_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, sw_dnames_off))).?;
+    try std.testing.expect(std.mem.find(u8, sw_dnames_hov.contents.value, "decl_names: []const [:0]const u8") != null);
+
+    const direct_off: u32 = @intCast(std.mem.find(u8, src, ".is_tuple").? + 1);
+    const direct_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, direct_off))).?;
+    try std.testing.expect(std.mem.find(u8, direct_hov.contents.value, "is_tuple: bool") != null);
+
+    // 3. Completion after `info.@"struct".` for BOTH first and second expressions on the SAME line!
+    //    Verifies `isCursorInCommentOrString` does NOT mistake `@"struct"`'s closing `"` for opening a string.
+    const comp_line_src =
+        \\fn f(comptime State: type) void {
+        \\    const info = @typeInfo(State);
+        \\    for (info.@"struct".field_names, info.@"struct".field_types) |a, b| {
+        \\        _ = a; _ = b;
+        \\    }
+        \\}
+        \\
+    ;
+    const cid = try ws.openDocument("file:///tmp/typeinfo_comp_line.zig", 1, comp_line_src);
+    const cdoc = ws.getDoc(cid);
+
+    const first_dot_after: u32 = @intCast(std.mem.find(u8, comp_line_src, ".field_names").? + 1);
+    const second_dot_after: u32 = @intCast(std.mem.find(u8, comp_line_src, ".field_types").? + 1);
+    for ([_]u32{ first_dot_after, second_dot_after }) |off| {
+        const list = try completion(arena, &ws, cid, cdoc.line_index.byteOffsetToPosition(comp_line_src, off), .{});
+        var has_field_names = false;
+        var has_field_types = false;
+        for (list.items) |it| {
+            if (std.mem.eql(u8, it.label, "field_names")) has_field_names = true;
+            if (std.mem.eql(u8, it.label, "field_types")) has_field_types = true;
+        }
+        try std.testing.expect(has_field_names);
+        try std.testing.expect(has_field_types);
+    }
+
+    // 4. Quoted-identifier completion variants: `info.`, `info.@`, `info.@"st`, `info.@"st"`, and `if (info != .@"st)`.
+    const q_cases = [_]struct {
+        src: []const u8,
+        marker: []const u8,
+        expect_replace_text: []const u8,
+    }{
+        .{
+            .src =
+            \\fn f(comptime T: type) void {
+            \\    const info = @typeInfo(T);
+            \\    _ = info.
+            \\}
+            \\
+            ,
+            .marker = "info.",
+            .expect_replace_text = "",
+        },
+        .{
+            .src =
+            \\fn f(comptime T: type) void {
+            \\    const info = @typeInfo(T);
+            \\    _ = info.@
+            \\}
+            \\
+            ,
+            .marker = "info.@",
+            .expect_replace_text = "@",
+        },
+        .{
+            .src =
+            \\fn f(comptime T: type) void {
+            \\    const info = @typeInfo(T);
+            \\    _ = info.@"st
+            \\}
+            \\
+            ,
+            .marker = "info.@\"st",
+            .expect_replace_text = "@\"st",
+        },
+        .{
+            .src =
+            \\fn f(comptime T: type) void {
+            \\    const info = @typeInfo(T);
+            \\    _ = info.@"st"
+            \\}
+            \\
+            ,
+            .marker = "info.@\"st",
+            .expect_replace_text = "@\"st\"",
+        },
+        .{
+            .src =
+            \\fn f(comptime T: type) void {
+            \\    const info = @typeInfo(T);
+            \\    if (info != .@"st
+            \\    ) {}
+            \\}
+            \\
+            ,
+            .marker = "!= .@\"st",
+            .expect_replace_text = "@\"st",
+        },
+    };
+
+    for (q_cases, 0..) |qc, ci| {
+        const uri = try arena.print("file:///tmp/typeinfo_q_{d}.zig", .{ci});
+        const qid = try ws.openDocument(uri, 1, qc.src);
+        const qdoc = ws.getDoc(qid);
+        const off: u32 = @intCast(std.mem.find(u8, qc.src, qc.marker).? + qc.marker.len);
+        const list = try completion(arena, &ws, qid, qdoc.line_index.byteOffsetToPosition(qc.src, off), .{ .enable_snippets = true });
+
+        var found_struct: ?Transport.CompletionItem = null;
+        for (list.items) |it| {
+            if (std.mem.eql(u8, it.label, "@\"struct\"")) {
+                found_struct = it;
+                break;
+            }
+        }
+        const item = found_struct orelse return error.TestUnexpectedResult;
+        const te = item.textEdit orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("@\"struct\"", te.newText);
+        const rs = qdoc.line_index.positionToByteOffset(qc.src, te.range.start);
+        const re = qdoc.line_index.positionToByteOffset(qc.src, te.range.end);
+        try std.testing.expectEqualStrings(qc.expect_replace_text, qc.src[rs..re]);
+    }
+
+    // 5. Regression checks: real string/comment suppression and `0..@as` builtin completion stay intact.
+    const guard_src =
+        \\fn g() void {
+        \\    const s = "hello @\"world\" ";
+        \\    // @"struct" comment
+        \\    for (0..@as) |_| {}
+        \\}
+        \\
+    ;
+    const gid = try ws.openDocument("file:///tmp/typeinfo_guard.zig", 1, guard_src);
+    const gdoc = ws.getDoc(gid);
+    const in_str_off: u32 = @intCast(std.mem.find(u8, guard_src, "\"hello @\\\"world\\\" ").? + "\"hello @\\\"world\\\" ".len);
+    const str_comp = try completion(arena, &ws, gid, gdoc.line_index.byteOffsetToPosition(guard_src, in_str_off), .{});
+    try std.testing.expectEqual(@as(usize, 0), str_comp.items.len);
+
+    const in_cmt_off: u32 = @intCast(std.mem.find(u8, guard_src, "// @\"struct\" ").? + "// @\"struct\" ".len);
+    const cmt_comp = try completion(arena, &ws, gid, gdoc.line_index.byteOffsetToPosition(guard_src, in_cmt_off), .{});
+    try std.testing.expectEqual(@as(usize, 0), cmt_comp.items.len);
+
+    const range_builtin_off: u32 = @intCast(std.mem.find(u8, guard_src, "0..@as").? + "0..@as".len);
+    const range_comp = try completion(arena, &ws, gid, gdoc.line_index.byteOffsetToPosition(guard_src, range_builtin_off), .{});
+    var has_as = false;
+    for (range_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "@as")) has_as = true;
+    }
+    try std.testing.expect(has_as);
+}
+
+test "@typeInfo integration against real Zig 0.17 stdlib (std/lang.zig)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env = BuildHost.discoverZigEnv(gpa, io, null) catch return error.SkipZigTest;
+    defer env.deinit(gpa);
+
+    var ws = Workspace.init(gpa, io);
+    defer ws.deinit();
+    try ws.setStdDir(env.std_dir);
+
+    const src =
+        \\fn findApiDocsField(comptime State: type) []const u8 {
+        \\    comptime {
+        \\        const info = @typeInfo(State);
+        \\        if (info != .@"struct") {
+        \\            @compileError("expected struct");
+        \\        }
+        \\        var found: ?[]const u8 = null;
+        \\        for (info.@"struct".field_names, info.@"struct".field_types) |name, FT| {
+        \\            _ = name;
+        \\            _ = FT;
+        \\            found = "";
+        \\        }
+        \\        return found orelse "";
+        \\    }
+        \\}
+        \\
+    ;
+    const id = try ws.openDocument("file:///tmp/real_std_typeinfo.zig", 1, src);
+    const doc = ws.getDoc(id);
+
+    const fnames_dot: u32 = @intCast(std.mem.find(u8, src, ".field_names").? + 1);
+    const ftypes_dot: u32 = @intCast(std.mem.find(u8, src, ".field_types").? + 1);
+    const comp1 = try completion(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, fnames_dot), .{});
+    const comp2 = try completion(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, ftypes_dot), .{});
+
+    var ok1 = false;
+    for (comp1.items) |it| {
+        if (std.mem.eql(u8, it.label, "field_names")) ok1 = true;
+    }
+    var ok2 = false;
+    for (comp2.items) |it| {
+        if (std.mem.eql(u8, it.label, "field_types")) ok2 = true;
+    }
+    try std.testing.expect(ok1);
+    try std.testing.expect(ok2);
+
+    const ftypes_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, ftypes_dot))).?;
+    try std.testing.expect(std.mem.find(u8, ftypes_hov.contents.value, "field_types: []const type") != null);
+}
