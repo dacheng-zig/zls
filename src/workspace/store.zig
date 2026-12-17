@@ -122,10 +122,6 @@ pub const StructInitContext = struct {
     /// True when cursor sits in field-name position (after `{`, `,`, or leading `.`), false after `=`.
     in_field_name_pos: bool = false,
 
-    pub fn assignedFields(self: *const StructInitContext) []const []const u8 {
-        return self.assigned_buf[0..self.assigned_len];
-    }
-
     pub fn isFieldAssigned(self: *const StructInitContext, field_name: []const u8) bool {
         for (self.assigned_buf[0..self.assigned_len]) |f| {
             if (std.mem.eql(u8, f, field_name)) return true;
@@ -163,10 +159,6 @@ pub const SwitchContext = struct {
     /// True when cursor sits at depth 0 on the LHS pattern side of a switch arm (for pruned `.tag` completion).
     in_case_pattern: bool = false,
 
-    pub fn coveredTags(self: *const SwitchContext) []const []const u8 {
-        return self.covered_buf[0..self.covered_len];
-    }
-
     pub fn isTagCovered(self: *const SwitchContext, tag_name: []const u8) bool {
         for (self.covered_buf[0..self.covered_len]) |t| {
             if (std.mem.eql(u8, t, tag_name)) return true;
@@ -184,7 +176,6 @@ pub const SwitchContext = struct {
 };
 
 pub const SwitchTokens = struct {
-    switch_tok: Ast.TokenIndex,
     lparen: Ast.TokenIndex,
     rparen: Ast.TokenIndex,
     lbrace: Ast.TokenIndex,
@@ -204,7 +195,6 @@ pub const FnSignatureInfo = struct {
     /// Single-line normalized function prototype (e.g. `pub fn add(a: i32, b: i32) i32`).
     label: []const u8,
     params: []ParamInfo,
-    return_type: []const u8,
     /// True if invoked as a method (`obj.method(...)`) where param 0 is the receiver.
     is_method_call: bool = false,
 };
@@ -372,7 +362,6 @@ pub const Decl = struct {
 
 pub const ImportRef = struct {
     specifier: []const u8,
-    node: Ast.Node.Index,
     token: Ast.TokenIndex,
 };
 
@@ -397,10 +386,6 @@ pub const DocumentIndex = struct {
         gpa.free(self.scope_children);
         gpa.free(self.decl_hash_table);
         self.* = .{};
-    }
-
-    pub fn scope(self: *const DocumentIndex, idx: ScopeIndex) *const Scope {
-        return &self.scopes[@backingInt(idx)];
     }
 
     pub fn scopeDecls(self: *const DocumentIndex, idx: ScopeIndex) []const Decl {
@@ -1736,27 +1721,6 @@ fn upsertScopedEdge(
         .is_file_scope = is_file,
     });
     return true;
-}
-
-/// Clears all registered per-module scoped import edges and per-root BSP graphs.
-pub fn clearModuleImportEdges(self: *Store) void {
-    const had_any = self.scoped_imports.items.len > 0 or self.manual_scoped_imports.items.len > 0 or self.build_graphs.items.len > 0;
-    self.scoped_import_head.clearRetainingCapacity();
-    for (self.scoped_imports.items) |edge| {
-        self.gpa.free(edge.owner_scope);
-        self.gpa.free(edge.import_name);
-        self.gpa.free(edge.target_root_path);
-    }
-    self.scoped_imports.clearRetainingCapacity();
-    for (self.manual_scoped_imports.items) |edge| {
-        self.gpa.free(edge.owner_scope);
-        self.gpa.free(edge.import_name);
-        self.gpa.free(edge.target_root_path);
-    }
-    self.manual_scoped_imports.clearRetainingCapacity();
-    for (self.build_graphs.items) |*bg| bg.deinit(self.gpa);
-    self.build_graphs.clearRetainingCapacity();
-    if (had_any) self.bumpRevision();
 }
 
 /// Atomically updates the BSP module graph for `build_root` (decoupled from BSP process LRU eviction).
@@ -3211,7 +3175,6 @@ const IndexBuilder = struct {
                 if (extractImportSpecifier(tree, node)) |imp| {
                     try self.imports.append(self.gpa, .{
                         .specifier = imp.specifier,
-                        .node = node,
                         .token = imp.token,
                     });
                 }
@@ -3914,16 +3877,6 @@ pub fn hasNamedImport(self: *const Store, from_doc_id: DocId, name: []const u8) 
     return self.module_roots.contains(name);
 }
 
-/// Lists all named module roots (for auto-import quickfix suggestions).
-pub fn listNamedModuleNames(self: *const Store, arena: Allocator) ![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    var it = self.module_roots.keyIterator();
-    while (it.next()) |k| {
-        try out.append(arena, k.*);
-    }
-    return out.items;
-}
-
 fn matchesPrefixCI(text: []const u8, prefix: []const u8) bool {
     if (prefix.len == 0) return true;
     if (text.len < prefix.len) return false;
@@ -4052,7 +4005,6 @@ pub fn isInsideFunctionScope(index: *const DocumentIndex, start_scope: ScopeInde
     return false;
 }
 
-/// Resolves the explicit backing integer of an `enum(T)` or `packed struct(T)` / `packed union(T)` container.
 pub fn stripQuotedIdent(raw: []const u8) []const u8 {
     if (raw.len >= 3 and raw[0] == '@' and raw[1] == '"' and raw[raw.len - 1] == '"') {
         return raw[2 .. raw.len - 1];
@@ -4112,8 +4064,6 @@ pub fn wrapPrimitivePtr(prim: []const u8, is_const: bool) ?[]const u8 {
     return null;
 }
 
-/// Returns true if AST `node` denotes a type/module namespace (e.g. `std.mem`, `Point`, `ArrayList(u8)`)
-/// rather than a value receiver (`allocator`, `list`, `mal.slice()`).
 pub fn firstBoundContainerInEnv(self: *const Store, env_id: TypeEnvId) ?ResolvedType {
     if (env_id == .none or env_id.generation() != self.env_generation) return null;
     const idx = env_id.index();
@@ -4150,7 +4100,6 @@ pub fn findScopeByNode(tree: *const Ast, index: *const DocumentIndex, node: Ast.
     return null;
 }
 
-/// Finds the result type of a labeled block expression `blk: { ... break :blk expr; }`.
 pub fn containerName(self: *const Store, doc_id: DocId, scope: ScopeIndex) ?[]const u8 {
     const doc = self.getDoc(doc_id);
     const index = &(doc.index orelse return null);
@@ -4241,7 +4190,6 @@ pub fn findEnclosingSwitchTokens(tree: *const Ast, byte_offset: u32) ?SwitchToke
                     if (findMatchingLParen(tree, scan - 1)) |lp| {
                         if (lp > 0 and tree.tokenTag(lp - 1) == .keyword_switch) {
                             return .{
-                                .switch_tok = lp - 1,
                                 .lparen = lp,
                                 .rparen = scan - 1,
                                 .lbrace = scan,
@@ -4268,7 +4216,6 @@ fn switchTokensFromKeyword(tree: *const Ast, sw_tok: Ast.TokenIndex) ?SwitchToke
     if (tree.tokenTag(rp) != .r_paren) return null;
     if (after_rp >= tree.tokens.len or tree.tokenTag(after_rp) != .l_brace) return null;
     return .{
-        .switch_tok = sw_tok,
         .lparen = lp,
         .rparen = rp,
         .lbrace = after_rp,
@@ -4284,29 +4231,6 @@ pub fn declFnProto(tree: *const Ast, decl: Decl, buf: *[1]Ast.Node.Index) ?Ast.f
     else
         decl.node;
     return tree.fullFnProto(buf, proto_node);
-}
-
-pub fn isMethodDecl(tree: *const Ast, decl: Decl) bool {
-    var pbuf: [1]Ast.Node.Index = undefined;
-    const proto = declFnProto(tree, decl, &pbuf) orelse return false;
-    var it = proto.iterate(tree);
-    const first = it.next() orelse return false;
-    if (first.name_token) |nt| {
-        if (std.mem.eql(u8, tree.tokenSlice(nt), "self")) return true;
-    }
-    if (first.type_expr) |te| {
-        const raw = std.mem.trim(u8, tree.getNodeSource(te), " \t\r\n");
-        if (std.mem.eql(u8, raw, "Self") or
-            std.mem.eql(u8, raw, "*Self") or
-            std.mem.eql(u8, raw, "*const Self") or
-            std.mem.eql(u8, raw, "@This()") or
-            std.mem.eql(u8, raw, "*@This()") or
-            std.mem.eql(u8, raw, "*const @This()"))
-        {
-            return true;
-        }
-    }
-    return false;
 }
 
 /// Walks backward from `dot_tok` across balanced `()`, `[]`, `.field`, `.*`, `.?`,
@@ -4477,15 +4401,6 @@ fn isCallCalleeEnd(tree: *const Ast, tok: Ast.TokenIndex) bool {
     };
 }
 
-/// Resolves the expected enum or tagged-union container for a contextual `.tag` literal
-/// at `byte_offset` (works on complete code for hover/definition and incomplete `.` while typing).
-///
-/// Supported contexts:
-/// - `var x: MyEnum = .foo` / `const x: ?MyEnum = .foo` / `x = .foo`
-/// - `switch (x) { .foo => ... }` / `switch (x) { .a, .b => ... }`
-/// - `x == .foo` / `x != .foo` / `.foo == x`
-/// - Struct field initializer `MyStruct{ .f = .tag }` and nested `.{ .f = .tag }`
-/// - `return .foo`, `fnCall(.foo)`, and `if (c) .a else .b`
 pub fn findMatchingLParen(tree: *const Ast, rparen_tok: Ast.TokenIndex) ?Ast.TokenIndex {
     var depth: i32 = 1;
     var scan = rparen_tok;

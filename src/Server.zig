@@ -2061,7 +2061,7 @@ const BspSessionPool = struct {
         }
 
         var res = session.run(.check) catch |err| blk: {
-            if (err == error.NoCheckStep or err == error.NoTestStep or err == error.StepNotFound) {
+            if (err == error.NoCheckStep) {
                 const snap = snapshotFromSession(gpa, spec.build_root, session, false, &.{}, spec.config_epoch, spec.root_epoch) catch return null;
                 return .{ .build_snapshot = snap };
             }

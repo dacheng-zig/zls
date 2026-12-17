@@ -3,7 +3,7 @@
 //! Architecture (strict acyclic DAG, zero external dependencies, 5 deep modules):
 //!   Server -> Transport, Features, BuildHost, Workspace
 //!   Features -> Transport, Workspace, BuildHost
-//!   Workspace -> Transport, workspace/{store,comptime_eval,sema,error_sets,layout}
+//!   Workspace -> Transport, workspace/{store,sema,error_sets,layout}
 //!   BuildHost -> std.zig.Client / Server + std.Build.Configuration (zero internal deps)
 //!   Transport -> JSON-RPC 2.0 + LSP wire types over std.Io.Reader / Writer (zero internal deps)
 

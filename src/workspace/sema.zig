@@ -12,18 +12,12 @@ const sema = @This();
 
 const DocId = Store.DocId;
 const ScopeIndex = Store.ScopeIndex;
-const OptionalScope = Store.OptionalScope;
 const DeclIndex = Store.DeclIndex;
-const ScopeKind = Store.ScopeKind;
-const Scope = Store.Scope;
-const DeclKind = Store.DeclKind;
-const CaptureKind = Store.CaptureKind;
 const Decl = Store.Decl;
 const DocumentIndex = Store.DocumentIndex;
 const TypeEnvId = Store.TypeEnvId;
 const SymbolRef = Store.SymbolRef;
 const ContainerTarget = Store.ContainerTarget;
-const ExpectedEnumKind = Store.ExpectedEnumKind;
 const ExpectedEnumTarget = Store.ExpectedEnumTarget;
 const StructLiteralRef = Store.StructLiteralRef;
 const ResolvedType = Store.ResolvedType;
@@ -31,13 +25,11 @@ const BindingValue = Store.BindingValue;
 const TypeEnv = Store.TypeEnv;
 const TokenRange = Store.TokenRange;
 const CursorTarget = Store.CursorTarget;
-const ByteSpan = Store.ByteSpan;
 const StructInitContext = Store.StructInitContext;
 const ParamInfo = Store.ParamInfo;
 const FnSignatureInfo = Store.FnSignatureInfo;
 const CallSiteInfo = Store.CallSiteInfo;
 const BuiltinCallSite = Store.BuiltinCallSite;
-const DotReceiverKind = Store.DotReceiverKind;
 const DotReceiverInfo = Store.DotReceiverInfo;
 const ResolvedCallee = Store.ResolvedCallee;
 const ComptimeValue = Store.ComptimeValue;
@@ -75,23 +67,18 @@ const enclosingContainerScope = Store.enclosingContainerScope;
 const extractStringLiteral = Store.extractStringLiteral;
 const isInsideFunctionScope = Store.isInsideFunctionScope;
 const stripQuotedIdent = Store.stripQuotedIdent;
-const stripTypeQualifiers = Store.stripTypeQualifiers;
 const cleanContainerDisplayName = Store.cleanContainerDisplayName;
 const wrapPrimitiveSlice = Store.wrapPrimitiveSlice;
 const wrapPrimitivePtr = Store.wrapPrimitivePtr;
 const compactNodeSource = Store.compactNodeSource;
 const findScopeByNode = Store.findScopeByNode;
 const findDeclOwningScope = Store.findDeclOwningScope;
-const isMethodDecl = Store.isMethodDecl;
-const findDotReceiverSpan = Store.findDotReceiverSpan;
-const findMatchingLBrace = Store.findMatchingLBrace;
 const findMatchingLParen = Store.findMatchingLParen;
 const findMatchingLBracket = Store.findMatchingLBracket;
 const findEnclosingIfToken = Store.findEnclosingIfToken;
 const findEnclosingSwitchToken = Store.findEnclosingSwitchToken;
 const skipBalancedParensForward = Store.skipBalancedParensForward;
 const findTokenAtOffset = Store.findTokenAtOffset;
-const extractDocComment = Store.extractDocComment;
 
 pub const evalComptimeValue = comptime_eval.eval;
 
@@ -700,24 +687,21 @@ fn resolveExprTypeUncached(
     }
 }
 
-/// Resolves `@typeInfo(...)`'s return type (`std.builtin.Type`, defined in `std/lang.zig` in Zig 0.17,
-/// with fallback to `std/builtin.zig` for older stdlib layouts).
+/// Resolves `@typeInfo(...)`'s return type (`Type` defined in `std/lang.zig` in Zig 0.17).
 fn resolveStdBuiltinType(self: *Store) Allocator.Error!ResolvedType {
     const std_dir = self.std_dir orelse return .unknown;
-    for ([_][]const u8{ "lang.zig", "builtin.zig" }) |rel_name| {
-        const path = try std.Io.Dir.path.join(self.gpa, &.{ std_dir, rel_name });
-        defer self.gpa.free(path);
-        const doc_id = (try self.loadFileFromDisk(path)) orelse continue;
-        const idx = try self.ensureIndex(doc_id);
-        const type_decl = lookupMember(idx, .root, "Type") orelse continue;
-        const decl = idx.decls[@backingInt(type_decl)];
-        if (decl.body_scope.unwrap()) |body_scope| {
-            return .{ .container = .{
-                .doc_id = doc_id,
-                .scope = body_scope,
-                .name = "std.builtin.Type",
-            } };
-        }
+    const path = try std.Io.Dir.path.join(self.gpa, &.{ std_dir, "lang.zig" });
+    defer self.gpa.free(path);
+    const doc_id = (try self.loadFileFromDisk(path)) orelse return .unknown;
+    const idx = try self.ensureIndex(doc_id);
+    const type_decl = lookupMember(idx, .root, "Type") orelse return .unknown;
+    const decl = idx.decls[@backingInt(type_decl)];
+    if (decl.body_scope.unwrap()) |body_scope| {
+        return .{ .container = .{
+            .doc_id = doc_id,
+            .scope = body_scope,
+            .name = "std.builtin.Type",
+        } };
     }
     return .unknown;
 }
@@ -1803,9 +1787,6 @@ fn isCursorInStructFieldNamePos(tree: *const Ast, lbrace_tok: Ast.TokenIndex, by
     };
 }
 
-/// Resolves the enclosing `switch (expr) { ... }` context at `byte_offset`, returning its
-/// enum / tagged-union container target, already-covered tags, `has_else`, `insert_offset`,
-/// and whether the cursor sits on a case pattern LHS.
 pub fn evalDeclComptimeValue(self: *Store, doc_id: DocId, decl_idx: DeclIndex) !?BindingValue {
     const index = try self.ensureIndex(doc_id);
     const decl = index.decls[@backingInt(decl_idx)];
@@ -1827,11 +1808,6 @@ pub fn containerSummaryDecls(self: *Store, doc_id: DocId, scope: ScopeIndex) ![]
     const idx = try self.ensureIndex(doc_id);
     const sc = idx.scopes[@backingInt(scope)];
     return idx.decls[sc.decls_start..][0..sc.decls_len];
-}
-
-pub fn resolveExpectedEnumContainer(self: *Store, doc_id: DocId, byte_offset: u32) !?ContainerTarget {
-    const target = (try resolveExpectedEnumTargetDepth(self, doc_id, byte_offset, 0)) orelse return null;
-    return .{ .doc_id = target.doc_id, .scope = target.scope, .env_id = target.env_id };
 }
 
 pub fn resolveExpectedEnumTarget(self: *Store, doc_id: DocId, byte_offset: u32) !?ExpectedEnumTarget {
@@ -3128,10 +3104,6 @@ pub fn getFnSignatureInfo(
     }
 
     const label = try collapseWhitespace(arena, tree.getNodeSource(proto_node));
-    const ret_text = if (proto.ast.return_type.unwrap()) |rt|
-        try collapseWhitespace(arena, tree.getNodeSource(rt))
-    else
-        "";
 
     return .{
         .doc_id = sym.doc_id,
@@ -3139,7 +3111,6 @@ pub fn getFnSignatureInfo(
         .name = try arena.dupe(u8, decl.name),
         .label = label,
         .params = params.items,
-        .return_type = ret_text,
         .is_method_call = is_method_call and params.items.len > 0,
     };
 }

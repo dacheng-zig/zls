@@ -211,7 +211,6 @@ pub fn references(
         .file_root => return &.{},
     };
 
-    const tdoc = ws.getDoc(sym.doc_id);
     const tidx = try ws.ensureIndex(sym.doc_id);
     const target_decl = tidx.decls[@backingInt(sym.decl_index)];
     const target_name = target_decl.name;
@@ -259,7 +258,6 @@ pub fn references(
         }
     }
 
-    _ = tdoc;
     return out.items;
 }
 

@@ -12,7 +12,7 @@ const Writer = std.Io.Writer;
 const Transport = @This();
 
 /// Hard cap to prevent OOM from corrupted or hostile Content-Length headers (64 MiB).
-pub const max_message_bytes: usize = 64 * 1024 * 1024;
+const max_message_bytes: usize = 64 * 1024 * 1024;
 /// Maximum HTTP header lines (including stray blank lines) tolerated per frame.
 const max_header_lines: usize = 64;
 /// High-water mark above which reusable read/write buffers shrink back to avoid permanent pinning.
@@ -126,7 +126,7 @@ fn finishScratchWrite(self: *Transport) Writer.Error!void {
 }
 
 /// Writes a pre-serialized JSON payload with LSP `Content-Length` framing.
-pub fn writeRawMessage(self: *Transport, payload: []const u8) Writer.Error!void {
+fn writeRawMessage(self: *Transport, payload: []const u8) Writer.Error!void {
     try self.out.print("Content-Length: {d}\r\n\r\n", .{payload.len});
     try self.out.writeAll(payload);
     try self.out.flush();
@@ -236,33 +236,6 @@ pub const RequestId = union(enum) {
             .string => |s| .{ .string = s },
             else => null,
         };
-    }
-
-    pub fn eql(a: RequestId, b: RequestId) bool {
-        return switch (a) {
-            .integer => |x| switch (b) {
-                .integer => |y| x == y,
-                .string => false,
-            },
-            .string => |x| switch (b) {
-                .string => |y| std.mem.eql(u8, x, y),
-                .integer => false,
-            },
-        };
-    }
-
-    pub fn dupe(self: RequestId, gpa: Allocator) Allocator.Error!RequestId {
-        return switch (self) {
-            .integer => |n| .{ .integer = n },
-            .string => |s| .{ .string = try gpa.dupe(u8, s) },
-        };
-    }
-
-    pub fn deinit(self: RequestId, gpa: Allocator) void {
-        switch (self) {
-            .integer => {},
-            .string => |s| gpa.free(s),
-        }
     }
 };
 
@@ -845,11 +818,6 @@ test "Transport serializes WorkspaceEdit, CodeAction, InlayHint, DocumentHighlig
     try transport.writeResponse(.{ .string = "req-1" }, &actions);
     try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"changes\":{\"file:///tmp/a.zig\"") != null);
     try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"isPreferred\":true") != null);
-
-    const rid = try (RequestId{ .string = "abc" }).dupe(gpa);
-    defer rid.deinit(gpa);
-    try std.testing.expect(rid.eql(.{ .string = "abc" }));
-    try std.testing.expect(!rid.eql(.{ .integer = 1 }));
 
     // Verify recursive SelectionRange & CallHierarchy serialization
     out_buf.clearRetainingCapacity();

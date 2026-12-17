@@ -1,5 +1,5 @@
 //! Shared feature options, formatting helpers, and AST/LSP utilities.
-//! Strict leaf under `src/features/` (imports ONLY `std`, `Transport`, `Workspace`, `BuildHost`).
+//! Strict leaf under `src/features/` (imports ONLY `std`, `Transport`, `Workspace`).
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -7,7 +7,6 @@ const Allocator = std.mem.Allocator;
 
 const Transport = @import("../Transport.zig");
 const Workspace = @import("../Workspace.zig");
-const BuildHost = @import("../BuildHost.zig");
 
 pub const FeatureOptions = struct {
     enable_snippets: bool = false,
@@ -124,7 +123,7 @@ pub fn declKindToSymbolKind(kind: Workspace.DeclKind) Transport.SymbolKind {
     };
 }
 
-pub fn isPlainZigIdent(name: []const u8) bool {
+fn isPlainZigIdent(name: []const u8) bool {
     if (name.len == 0 or std.mem.eql(u8, name, "_")) return false;
     if (std.zig.Token.keywords.get(name) != null) return false;
     if (!(std.ascii.isAlphabetic(name[0]) or name[0] == '_')) return false;

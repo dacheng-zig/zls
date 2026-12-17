@@ -92,13 +92,11 @@ pub const ModuleInfo = struct {
 /// without colliding in a flat global map.
 pub const ScopedModuleImport = struct {
     owner_root_path: []u8,
-    owner_dir: []u8,
     import_name: []u8,
     target_root_path: []u8,
 
     pub fn deinit(self: *ScopedModuleImport, gpa: Allocator) void {
         gpa.free(self.owner_root_path);
-        gpa.free(self.owner_dir);
         gpa.free(self.import_name);
         gpa.free(self.target_root_path);
     }
@@ -114,14 +112,11 @@ pub const ScopedModuleImport = struct {
         for (src, 0..) |s, i| {
             const owner_root = try gpa.dupe(u8, s.owner_root_path);
             errdefer gpa.free(owner_root);
-            const owner_dir = try gpa.dupe(u8, s.owner_dir);
-            errdefer gpa.free(owner_dir);
             const import_name = try gpa.dupe(u8, s.import_name);
             errdefer gpa.free(import_name);
             const target_root = try gpa.dupe(u8, s.target_root_path);
             out[i] = .{
                 .owner_root_path = owner_root,
-                .owner_dir = owner_dir,
                 .import_name = import_name,
                 .target_root_path = target_root,
             };
@@ -219,15 +214,11 @@ pub const InMemoryModule = struct {
     name: []u8,
     virtual_path: []u8,
     source: []u8,
-    /// Optional owning file path when this generated module was discovered as a
-    /// scoped import (e.g. two packages with distinct `build_options`).
-    owner_root_path: ?[]u8 = null,
 
     pub fn deinit(self: *InMemoryModule, gpa: Allocator) void {
         gpa.free(self.name);
         gpa.free(self.virtual_path);
         gpa.free(self.source);
-        if (self.owner_root_path) |p| gpa.free(p);
     }
 
     pub fn cloneSlice(gpa: Allocator, src: []const InMemoryModule) Allocator.Error![]InMemoryModule {
@@ -244,13 +235,10 @@ pub const InMemoryModule = struct {
             const vp_dup = try gpa.dupe(u8, m.virtual_path);
             errdefer gpa.free(vp_dup);
             const src_dup = try gpa.dupe(u8, m.source);
-            errdefer gpa.free(src_dup);
-            const owner_dup: ?[]u8 = if (m.owner_root_path) |o| try gpa.dupe(u8, o) else null;
             out[i] = .{
                 .name = name_dup,
                 .virtual_path = vp_dup,
                 .source = src_dup,
-                .owner_root_path = owner_dup,
             };
             filled = i + 1;
         }
@@ -277,8 +265,6 @@ pub const AvailableOptionInfo = struct {
 pub const Snapshot = struct {
     configured: bool = true,
     watch_supported: bool = false,
-    default_step: ?Configuration.Step.Index = null,
-    check_step: ?Configuration.Step.Index = null,
     test_step: ?Configuration.Step.Index = null,
     steps: []StepInfo = &.{},
     modules: []ModuleInfo = &.{},
@@ -363,22 +349,15 @@ pub const RunTarget = union(enum) {
     check,
     @"test",
     named: []const u8,
-    steps: []const Configuration.Step.Index,
 };
 
 /// Target selector for `PersistentSession.startWatch` (excludes illegal `.inspect_only` at compile time).
 pub const WatchTarget = union(enum) {
     check,
-    @"test",
-    named: []const u8,
-    steps: []const Configuration.Step.Index,
 
     fn toRunTarget(self: WatchTarget) RunTarget {
         return switch (self) {
             .check => .check,
-            .@"test" => .@"test",
-            .named => |n| .{ .named = n },
-            .steps => |s| .{ .steps = s },
         };
     }
 };
@@ -853,7 +832,6 @@ const GeneratedModuleSpec = struct {
 
 const GeneratedScopedImportSpec = struct {
     owner_root_path: []u8,
-    owner_dir: []u8,
     import_name: []u8,
     index: Configuration.GeneratedFileIndex,
     up: u24,
@@ -861,7 +839,6 @@ const GeneratedScopedImportSpec = struct {
 
     fn deinit(self: *GeneratedScopedImportSpec, gpa: Allocator) void {
         gpa.free(self.owner_root_path);
-        gpa.free(self.owner_dir);
         gpa.free(self.import_name);
         gpa.free(self.sub_path);
     }
@@ -1202,10 +1179,6 @@ pub const PersistentSession = struct {
         return self.impl.findStep(name);
     }
 
-    pub fn stepName(self: *const PersistentSession, index: Configuration.Step.Index) []const u8 {
-        return self.impl.stepName(index);
-    }
-
     pub fn run(self: *PersistentSession, target: RunTarget) !RunResult {
         return self.impl.run(target);
     }
@@ -1479,7 +1452,6 @@ const SessionImpl = struct {
                 single_buf[0] = idx;
                 return single_buf[0..1];
             },
-            .steps => |slice| return slice,
         }
     }
 
@@ -2006,7 +1978,6 @@ const SessionImpl = struct {
                     .name = name_copy,
                     .virtual_path = vpath,
                     .source = src_copy,
-                    .owner_root_path = null,
                 });
             } else {
                 self.gpa.free(vpath);
@@ -2023,15 +1994,13 @@ const SessionImpl = struct {
             // Wire the scoped edge immediately to the virtual path; later `bsp_step_completed`
             // will transparently upgrade it to the on-disk cache path if a build runs.
             const scoped_target = try self.gpa.dupe(u8, vpath);
-            _ = try self.upsertScopedImport(spec.owner_root_path, spec.owner_dir, spec.import_name, scoped_target);
+            _ = try self.upsertScopedImport(spec.owner_root_path, spec.import_name, scoped_target);
 
             if (!seen_virtual_paths.contains(vpath)) {
                 const name_copy = try self.gpa.dupe(u8, spec.import_name);
                 errdefer self.gpa.free(name_copy);
                 const src_copy = try self.gpa.dupe(u8, contents);
                 errdefer self.gpa.free(src_copy);
-                const owner_copy = try self.gpa.dupe(u8, spec.owner_root_path);
-                errdefer self.gpa.free(owner_copy);
 
                 try self.in_memory_modules.ensureUnusedCapacity(self.gpa, 1);
                 try seen_virtual_paths.put(arena, vpath, {});
@@ -2039,7 +2008,6 @@ const SessionImpl = struct {
                     .name = name_copy,
                     .virtual_path = vpath,
                     .source = src_copy,
-                    .owner_root_path = owner_copy,
                 });
             } else {
                 self.gpa.free(vpath);
@@ -2116,11 +2084,11 @@ const SessionImpl = struct {
                 if (pkg_by_prefix.get(parent_prefix)) |parent_pkg| {
                     const parent_build_zig = try std.Io.Dir.path.resolve(arena, &.{ parent_pkg.abs_root, "build.zig" });
                     const target_copy = try self.gpa.dupe(u8, target_build_zig);
-                    _ = try self.upsertScopedImport(parent_build_zig, parent_pkg.abs_root, dep_name, target_copy);
+                    _ = try self.upsertScopedImport(parent_build_zig, dep_name, target_copy);
                 }
             } else {
                 const target_copy = try self.gpa.dupe(u8, target_build_zig);
-                _ = try self.upsertScopedImport(root_build_zig, self.project_dir, trimmed, target_copy);
+                _ = try self.upsertScopedImport(root_build_zig, trimmed, target_copy);
             }
         }
 
@@ -2170,7 +2138,7 @@ const SessionImpl = struct {
                 const target_build_zig = try std.Io.Dir.path.resolve(arena, &.{ pkg_dir, "build.zig" });
                 if (fileExists(self.io, target_build_zig)) {
                     const target_copy = try self.gpa.dupe(u8, target_build_zig);
-                    _ = try self.upsertScopedImport(root_build_zig, self.project_dir, dep.name, target_copy);
+                    _ = try self.upsertScopedImport(root_build_zig, dep.name, target_copy);
                 }
             }
         }
@@ -2208,9 +2176,8 @@ const SessionImpl = struct {
                         if (import_alias) |mod_name| {
                             if (mod_name.len > 0) {
                                 if (parent_root_path) |owner_root| {
-                                    const owner_dir = std.Io.Dir.path.dirname(owner_root) orelse self.project_dir;
                                     const scoped_target = try self.gpa.dupe(u8, abs_path);
-                                    _ = try self.upsertScopedImport(owner_root, owner_dir, mod_name, scoped_target);
+                                    _ = try self.upsertScopedImport(owner_root, mod_name, scoped_target);
                                 }
                                 if (!self.module_indices.contains(mod_name)) {
                                     abs_owned = false;
@@ -2258,11 +2225,8 @@ const SessionImpl = struct {
                                     .import_name = mod_name,
                                 };
                                 if (!seen_gen_scoped.contains(skey)) {
-                                    const owner_dir = std.Io.Dir.path.dirname(owner_root) orelse self.project_dir;
                                     const owner_root_copy = try self.gpa.dupe(u8, owner_root);
                                     errdefer self.gpa.free(owner_root_copy);
-                                    const owner_dir_copy = try self.gpa.dupe(u8, owner_dir);
-                                    errdefer self.gpa.free(owner_dir_copy);
                                     const name_copy = try self.gpa.dupe(u8, mod_name);
                                     errdefer self.gpa.free(name_copy);
                                     const sub_copy = try self.gpa.dupe(u8, gen_sub);
@@ -2275,7 +2239,6 @@ const SessionImpl = struct {
                                     }, {});
                                     self.generated_scoped_imports.appendAssumeCapacity(.{
                                         .owner_root_path = owner_root_copy,
-                                        .owner_dir = owner_dir_copy,
                                         .import_name = name_copy,
                                         .index = gen.index,
                                         .up = gen.flags.up,
@@ -2286,8 +2249,7 @@ const SessionImpl = struct {
                             if (resolved_gen_arena) |resolved| {
                                 _ = try self.upsertModule(mod_name, try self.gpa.dupe(u8, resolved));
                                 if (parent_root_path) |owner_root| {
-                                    const owner_dir = std.Io.Dir.path.dirname(owner_root) orelse self.project_dir;
-                                    _ = try self.upsertScopedImport(owner_root, owner_dir, mod_name, try self.gpa.dupe(u8, resolved));
+                                    _ = try self.upsertScopedImport(owner_root, mod_name, try self.gpa.dupe(u8, resolved));
                                 }
                             }
                         }
@@ -2392,7 +2354,6 @@ const SessionImpl = struct {
     fn upsertScopedImport(
         self: *SessionImpl,
         owner_root_path: []const u8,
-        owner_dir: []const u8,
         import_name: []const u8,
         target_root_path: []u8,
     ) !bool {
@@ -2414,15 +2375,12 @@ const SessionImpl = struct {
 
         const owner_root_copy = try self.gpa.dupe(u8, owner_root_path);
         errdefer self.gpa.free(owner_root_copy);
-        const owner_dir_copy = try self.gpa.dupe(u8, owner_dir);
-        errdefer self.gpa.free(owner_dir_copy);
         const name_copy = try self.gpa.dupe(u8, import_name);
         errdefer self.gpa.free(name_copy);
 
         const new_idx = self.scoped_imports.items.len;
         try self.scoped_imports.append(self.gpa, .{
             .owner_root_path = owner_root_copy,
-            .owner_dir = owner_dir_copy,
             .import_name = name_copy,
             .target_root_path = target_root_path,
         });
@@ -2463,7 +2421,7 @@ const SessionImpl = struct {
         for (self.generated_scoped_imports.items) |spec| {
             if (spec.index != index) continue;
             const resolved = (try applyGeneratedLazyPath(self.gpa, base_abs, spec.up, spec.sub_path)) orelse continue;
-            if (try self.upsertScopedImport(spec.owner_root_path, spec.owner_dir, spec.import_name, resolved)) {
+            if (try self.upsertScopedImport(spec.owner_root_path, spec.import_name, resolved)) {
                 updated = true;
             }
         }
@@ -2791,8 +2749,6 @@ pub fn runOnce(
     var snap: Snapshot = .{
         .configured = session.isConfigured(),
         .watch_supported = session.watchSupported(),
-        .default_step = session.impl.default_step,
-        .check_step = session.impl.check_step,
         .test_step = session.impl.test_step,
     };
     errdefer snap.deinit(gpa);

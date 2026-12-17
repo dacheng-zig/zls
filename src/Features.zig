@@ -6,16 +6,15 @@
 //!
 //! Strict acyclic internal layering (zero cycles, zero `*Internal` public escapes):
 //!   features/common.zig          (leaf: shared types & pure formatting helpers)
-//!   features/diagnostics.zig     (-> common)
+//!   features/diagnostics.zig     (leaf: AST/ZIR/BSP diagnostic merging)
 //!   features/hover.zig           (-> common)
 //!   features/completion.zig      (-> common)
 //!   features/code_action.zig     (-> common, diagnostics)
-//!   features/semantic_tokens.zig (-> common)
+//!   features/semantic_tokens.zig (leaf: full & viewport semantic token encoding)
 //!   features/navigation.zig      (-> common)
 //!   Features.zig                 (thin public facade -> features/*)
 
 const std = @import("std");
-const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
 
 const Transport = @import("Transport.zig");
@@ -33,7 +32,6 @@ const navigation_mod = @import("features/navigation.zig");
 const Features = @This();
 
 pub const FeatureOptions = common_mod.FeatureOptions;
-pub const CodeActionContext = common_mod.CodeActionContext;
 
 pub const diagnostics = diagnostics_mod.diagnostics;
 pub const hover = hover_mod.hover;
@@ -397,7 +395,7 @@ test "Features: signatureHelp, inlayHint, prepareRename, documentHighlight, fold
     try std.testing.expectEqual(@as(usize, 1), enriched[0].relatedInformation.?.len);
     try std.testing.expectEqualStrings("declared here", enriched[0].relatedInformation.?[0].message);
 
-    // 14. Contextual `.enum_tag` completion via `Workspace.resolveExpectedEnumContainer`
+    // 14. Contextual `.enum_tag` completion via `Workspace.resolveExpectedEnumTarget`
     const enum_src =
         \\pub const Color = enum {
         \\    /// Warm red.

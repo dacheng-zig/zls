@@ -13,7 +13,7 @@ const ScopeIndex = Store.ScopeIndex;
 const TypeEnvId = Store.TypeEnvId;
 const ContainerTarget = Store.ContainerTarget;
 const ResolvedType = Store.ResolvedType;
-pub const TypeLayout = Store.TypeLayout;
+const TypeLayout = Store.TypeLayout;
 
 const LayoutVisited = struct {
     items: [16]ContainerTarget = undefined,

@@ -1,7 +1,6 @@
 //! LSP diagnostics: AST parse errors, ZIR checks, and BSP compiler diagnostics.
 
 const std = @import("std");
-const Ast = std.zig.Ast;
 const Allocator = std.mem.Allocator;
 
 const Transport = @import("../Transport.zig");

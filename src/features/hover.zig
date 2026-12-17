@@ -51,7 +51,6 @@ pub fn hover(
             return .{ .contents = .{ .value = md } };
         },
         .decl => |sym| {
-            const tdoc = ws.getDoc(sym.doc_id);
             const ttree = try ws.ensureAst(sym.doc_id);
             const tidx = try ws.ensureIndex(sym.doc_id);
             const decl = tidx.decls[@backingInt(sym.decl_index)];
@@ -106,7 +105,6 @@ pub fn hover(
                 try md.appendSlice(arena, "\n\n---\n\n");
                 try md.appendSlice(arena, dc);
             }
-            _ = tdoc;
 
             const range = if (Workspace.findTokenAtOffset(tree, offset)) |t| doc.tokenRange(t) else null;
             return .{

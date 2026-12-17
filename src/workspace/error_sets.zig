@@ -15,10 +15,9 @@ const ScopeIndex = Store.ScopeIndex;
 const DeclIndex = Store.DeclIndex;
 const TypeEnvId = Store.TypeEnvId;
 const SymbolRef = Store.SymbolRef;
-const ContainerTarget = Store.ContainerTarget;
 const DocumentIndex = Store.DocumentIndex;
 const SwitchContext = Store.SwitchContext;
-pub const ErrorSetResult = Store.ErrorSetResult;
+const ErrorSetResult = Store.ErrorSetResult;
 
 /// Resolves the error set of the enclosing function's return type at `byte_offset`
 /// (supports explicit `MyErr!T`, merged `A || B`, `error{ ... }!T`, and inferred `!T` body scan).
@@ -378,7 +377,8 @@ pub fn resolveErrorDeclAt(
     return null;
 }
 
-/// enum / tagged-union container target, already-covered tags, `has_else`, `insert_offset`,
+/// Resolves the enclosing `switch (expr) { ... }` context at `byte_offset`, returning its
+/// enum / tagged-union / error-set target, already-covered tags, `has_else`, `insert_offset`,
 /// and whether the cursor sits on a case pattern LHS.
 pub fn resolveSwitchContext(self: *Store, doc_id: DocId, byte_offset: u32) !?SwitchContext {
     const tree = try self.ensureAst(doc_id);

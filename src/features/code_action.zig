@@ -6,7 +6,6 @@ const Allocator = std.mem.Allocator;
 
 const Transport = @import("../Transport.zig");
 const Workspace = @import("../Workspace.zig");
-const BuildHost = @import("../BuildHost.zig");
 const common = @import("common.zig");
 const diagnostics_mod = @import("diagnostics.zig");
 const CodeActionContext = common.CodeActionContext;

@@ -31,13 +31,11 @@ pub const ScopeKind = store_mod.ScopeKind;
 pub const Scope = store_mod.Scope;
 pub const DeclKind = store_mod.DeclKind;
 pub const Decl = store_mod.Decl;
-pub const ImportRef = store_mod.ImportRef;
 pub const DocumentIndex = store_mod.DocumentIndex;
 pub const LineIndex = store_mod.LineIndex;
 pub const TextChange = store_mod.TextChange;
 pub const Document = store_mod.Document;
 pub const TypeEnvId = store_mod.TypeEnvId;
-pub const ContainerRef = store_mod.ContainerRef;
 pub const SymbolRef = store_mod.SymbolRef;
 pub const ContainerTarget = store_mod.ContainerTarget;
 pub const ExpectedEnumKind = store_mod.ExpectedEnumKind;
@@ -51,7 +49,6 @@ pub const ScopedImportInput = store_mod.ScopedImportInput;
 pub const CursorTarget = store_mod.CursorTarget;
 pub const ByteSpan = store_mod.ByteSpan;
 pub const StructInitContext = store_mod.StructInitContext;
-pub const SwitchTarget = store_mod.SwitchTarget;
 pub const SwitchContext = store_mod.SwitchContext;
 pub const ErrorSetResult = store_mod.ErrorSetResult;
 pub const TypeLayout = store_mod.TypeLayout;
@@ -64,7 +61,6 @@ pub const DotReceiverInfo = store_mod.DotReceiverInfo;
 pub const WarmQueryBenchStats = store_mod.WarmQueryBenchStats;
 pub const ZirDiagnostic = store_mod.ZirDiagnostic;
 pub const ImportCandidate = store_mod.ImportCandidate;
-pub const ImportCandidateKind = store_mod.ImportCandidateKind;
 
 // Pure AST/Index/UTF-16 utility functions
 pub const utf8ToUtf16Len = store_mod.utf8ToUtf16Len;
@@ -777,7 +773,7 @@ test "Expected-type contextual enum literal resolution (complete & incomplete)" 
     const color_decl = lookupInScopeChain(idx, .root, "Color").?;
     const color_scope = idx.decls[@backingInt(color_decl)].body_scope.unwrap().?;
 
-    // Check every contextual `.tag` resolves both `resolveExpectedEnumContainer` AND `resolveSymbolAt`!
+    // Check every contextual `.tag` resolves both `resolveExpectedEnumTarget` AND `resolveSymbolAt`!
     const checks = [_]struct { needle: []const u8, delta: usize, tag: []const u8 }{
         .{ .needle = "return .red;", .delta = 8, .tag = "red" },
         .{ .needle = "var c: Color = .red;", .delta = 16, .tag = "red" },
@@ -795,7 +791,7 @@ test "Expected-type contextual enum literal resolution (complete & incomplete)" 
 
     for (checks) |chk| {
         const off: u32 = @intCast(std.mem.find(u8, src, chk.needle).? + chk.delta);
-        const ct = (try sema_mod.resolveExpectedEnumContainer(&ws.store, id, off)).?;
+        const ct = (try ws.resolveExpectedEnumTarget(id, off)).?;
         try std.testing.expectEqual(color_scope, ct.scope);
 
         const sym = (try ws.resolveSymbolAt(id, off)).?;
@@ -816,13 +812,13 @@ test "Expected-type contextual enum literal resolution (complete & incomplete)" 
     const inc_color_scope = inc_idx.decls[@backingInt(lookupInScopeChain(inc_idx, .root, "Color").?)].body_scope.unwrap().?;
 
     const off1: u32 = @intCast(std.mem.find(u8, incomplete, "var a: Color = .").? + "var a: Color = .".len);
-    try std.testing.expectEqual(inc_color_scope, (try sema_mod.resolveExpectedEnumContainer(&ws.store, inc_id, off1)).?.scope);
+    try std.testing.expectEqual(inc_color_scope, (try ws.resolveExpectedEnumTarget(inc_id, off1)).?.scope);
 
     const off2: u32 = @intCast(std.mem.find(u8, incomplete, "c == .").? + "c == .".len - 1);
-    try std.testing.expectEqual(inc_color_scope, (try sema_mod.resolveExpectedEnumContainer(&ws.store, inc_id, off2)).?.scope);
+    try std.testing.expectEqual(inc_color_scope, (try ws.resolveExpectedEnumTarget(inc_id, off2)).?.scope);
 
     const off3: u32 = @intCast(std.mem.find(u8, incomplete, "switch (c) { .").? + "switch (c) { .".len - 1);
-    try std.testing.expectEqual(inc_color_scope, (try sema_mod.resolveExpectedEnumContainer(&ws.store, inc_id, off3)).?.scope);
+    try std.testing.expectEqual(inc_color_scope, (try ws.resolveExpectedEnumTarget(inc_id, off3)).?.scope);
 }
 
 test "Richer expression types, typeDefinition, fn signature info, and call site resolution" {
@@ -1364,11 +1360,6 @@ test "Wave 2: Per-module scoped import isolation and build.zig dependency import
     const bld_src = ws.getDoc(root_build).source;
     const bld_sym = (try ws.resolveSymbolAt(root_build, @intCast(std.mem.find(u8, bld_src, "dep.build_helper").? + 4))).?;
     try std.testing.expectEqual(dep_build, bld_sym.decl.doc_id);
-
-    const rev_before = ws.currentRevision();
-    ws.store.clearModuleImportEdges();
-    try std.testing.expect(ws.currentRevision() > rev_before);
-    try std.testing.expectEqual(@as(?DocId, null), try ws.resolveImport(mod_a, "config"));
 }
 
 test "Wave 2: indexWorkspaceDir walks .zig files, skips caches, respects max_files, preserves open docs" {
@@ -1587,7 +1578,7 @@ test "Wave 3: resolveSwitchContext handles enums, tagged unions, block arms, els
     try std.testing.expect(sw_v.has_trailing_comma);
 }
 
-test "Wave 3: evalDeclComptimeValue, isMethodDecl, and containerSummaryDecls" {
+test "Wave 3: evalDeclComptimeValue and containerSummaryDecls" {
     const gpa = std.testing.allocator;
     var ws = Workspace.init(gpa, null);
     defer ws.deinit();
@@ -1610,7 +1601,6 @@ test "Wave 3: evalDeclComptimeValue, isMethodDecl, and containerSummaryDecls" {
     ;
 
     const id = try ws.openDocument("file:///tmp/comptime_val_w3.zig", 1, src);
-    const tree = try ws.ensureAst(id);
     const idx = try ws.ensureIndex(id);
 
     const bs_val = (try ws.evalDeclComptimeValue(id, lookupInScopeChain(idx, .root, "buf_size").?)).?;
@@ -1627,15 +1617,10 @@ test "Wave 3: evalDeclComptimeValue, isMethodDecl, and containerSummaryDecls" {
     const failed_val = (try ws.evalDeclComptimeValue(id, failed_decl)).?;
     try std.testing.expectEqual(@as(i64, 7), failed_val.int_val);
 
-    // `containerSummaryDecls` & `isMethodDecl`
+    // `containerSummaryDecls`
     const pt_scope = idx.decls[@backingInt(lookupInScopeChain(idx, .root, "Point").?)].body_scope.unwrap().?;
     const summary = try ws.containerSummaryDecls(id, pt_scope);
     try std.testing.expectEqual(@as(usize, 4), summary.len);
-
-    const origin_decl = idx.decls[@backingInt(lookupMember(idx, pt_scope, "origin").?)];
-    const scale_decl = idx.decls[@backingInt(lookupMember(idx, pt_scope, "scale").?)];
-    try std.testing.expect(!store_mod.isMethodDecl(tree, origin_decl));
-    try std.testing.expect(store_mod.isMethodDecl(tree, scale_decl));
 }
 
 test "Wave 3: findDotReceiverSpan extracts exact postfix receiver spans and rejects leading dots" {
@@ -2829,11 +2814,8 @@ test "R5: closeDocument disk reload/eviction, per-root module graphs, quoted ide
         .{ .name = "mod_b", .root_source_path = "/proj/b/src/b.zig" },
     }, &.{});
     try std.testing.expect(try ws.removeBuildRootModuleGraph("/proj/a"));
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const names = try ws.store.listNamedModuleNames(arena_state.allocator());
-    try std.testing.expectEqual(@as(usize, 1), names.len);
-    try std.testing.expectEqualStrings("mod_b", names[0]);
+    try std.testing.expectEqual(@as(usize, 1), ws.store.module_roots.count());
+    try std.testing.expect(ws.store.module_roots.contains("mod_b"));
 
     // 4. Quoted identifiers `@"type"` normalize cleanly and `@import("foo.zig").Foo` records import.
     const q_src =
