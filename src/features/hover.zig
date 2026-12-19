@@ -43,7 +43,36 @@ pub fn hover(
         }
     }
 
-    const target = (try ws.resolveSymbolAt(doc_id, offset)) orelse return null;
+    const target = (try ws.resolveSymbolAt(doc_id, offset)) orelse {
+        // Fallback for ad-hoc `error.<Name>` literals (e.g. in inferred `!T` functions without
+        // a named `error{ Name }` declaration): still show exact Zig type and ABI layout.
+        if (Workspace.findTokenAtOffset(tree, offset)) |tok| {
+            if (tok >= 2 and
+                tree.tokenTag(tok) == .identifier and
+                tree.tokenTag(tok - 1) == .period and
+                tree.tokenTag(tok - 2) == .keyword_error)
+            {
+                const err_name = Workspace.stripQuotedIdent(tree.tokenSlice(tok));
+                const fmt_name = try common.formatZigIdent(arena, err_name);
+                var md: std.ArrayList(u8) = .empty;
+                try md.appendSlice(arena, try arena.print(
+                    "```zig\nerror.{s}\n```\n\n*Resolved*: `error{{{s}}}`",
+                    .{ fmt_name, fmt_name },
+                ));
+                if (try ws.computeTypeLayout(.{ .primitive = "anyerror" })) |layout| {
+                    try md.appendSlice(arena, try arena.print(
+                        "\n\n*Layout*: `size = {d}, align = {d}`",
+                        .{ layout.size, layout.alignment },
+                    ));
+                }
+                return .{
+                    .contents = .{ .value = md.items },
+                    .range = doc.tokenRange(tok),
+                };
+            }
+        }
+        return null;
+    };
     switch (target) {
         .file_root => |target_doc_id| {
             const tdoc = ws.getDoc(target_doc_id);
@@ -54,11 +83,18 @@ pub fn hover(
             const ttree = try ws.ensureAst(sym.doc_id);
             const tidx = try ws.ensureIndex(sym.doc_id);
             const decl = tidx.decls[@backingInt(sym.decl_index)];
+            const is_err_member = Workspace.isErrorSetMember(ttree, decl);
 
             const sig = try formatHoverSignature(arena, ws, ttree, tidx, sym.doc_id, decl, sym.env_id);
-            const doc_comment = try Workspace.extractDocComment(arena, ttree, ttree.firstToken(decl.node));
+            const doc_comment = try Workspace.extractDeclDocComment(arena, ttree, decl);
             const resolved_ty = try ws.resolveDeclTypeWithEnv(sym.doc_id, sym.decl_index, sym.env_id);
-            const ty_note = if (resolved_ty.formatBrief(arena)) |raw| try common.formatCleanTypeDisplay(arena, raw) else null;
+            const ty_note: ?[]const u8 = if (is_err_member)
+                try arena.print("error{{{s}}}", .{try common.formatZigIdent(arena, decl.name)})
+            else if (resolved_ty.formatBrief(arena)) |raw|
+                try common.formatCleanTypeDisplay(arena, raw)
+            else
+                null;
+            const layout_ty: Workspace.ResolvedType = if (is_err_member) .{ .primitive = "anyerror" } else resolved_ty;
 
             var md: std.ArrayList(u8) = .empty;
             try md.appendSlice(arena, "```zig\n");
@@ -70,10 +106,10 @@ pub fn hover(
                 try md.appendSlice(arena, "`");
             }
             if (decl.kind != .function and decl.kind != .import_alias and decl.kind != .test_block and
-                resolved_ty != .unknown and resolved_ty != .function and
-                !(try isNamespaceOnlyContainer(ws, resolved_ty)))
+                layout_ty != .unknown and layout_ty != .function and
+                !(try isNamespaceOnlyContainer(ws, layout_ty)))
             {
-                if (try ws.computeTypeLayout(resolved_ty)) |layout| {
+                if (try ws.computeTypeLayout(layout_ty)) |layout| {
                     const approx = if (!layout.is_exact) " (auto estimate)" else "";
                     if (layout.padding > 0) {
                         try md.appendSlice(arena, try arena.print(
@@ -125,33 +161,50 @@ fn formatHoverSignature(
     env_id: Workspace.TypeEnvId,
 ) ![]const u8 {
     switch (decl.kind) {
-        .type_struct, .type_enum, .type_union => {
+        .enum_field => {
+            if (Workspace.isErrorSetMember(tree, decl)) {
+                const member_name = try common.formatZigIdent(arena, decl.name);
+                if (Workspace.findDeclOwningScope(index, decl.scope)) |owner_idx| {
+                    const owner_name = try common.formatZigIdent(arena, index.decls[@backingInt(owner_idx)].name);
+                    return try arena.print("{s}.{s}", .{ owner_name, member_name });
+                }
+                return try arena.print("error.{s}", .{member_name});
+            }
+            return try formatDeclSignatureWithEnv(arena, ws, tree, index, doc_id, decl, env_id);
+        },
+        .constant, .type_struct, .type_enum, .type_union => {
             const bs = decl.body_scope.unwrap() orelse return try formatDeclSignatureWithEnv(arena, ws, tree, index, doc_id, decl, env_id);
             const s = index.scopes[@backingInt(bs)];
+            const is_error_set = s.kind == .error_set;
+            if (decl.kind == .constant and !is_error_set) {
+                return try formatDeclSignatureWithEnv(arena, ws, tree, index, doc_id, decl, env_id);
+            }
             const members = index.decls[s.decls_start..][0..s.decls_len];
 
-            const kw: []const u8 = switch (decl.kind) {
+            const kw: []const u8 = if (is_error_set) "error" else switch (decl.kind) {
                 .type_struct => "struct",
                 .type_enum => "enum",
                 .type_union => "union",
                 else => unreachable,
             };
             var header_kw: []const u8 = kw;
-            if (s.node.unwrap()) |cnode| {
-                var cbuf: [2]Ast.Node.Index = undefined;
-                if (tree.fullContainerDecl(&cbuf, cnode)) |cd| {
-                    const layout_prefix: []const u8 = if (cd.layout_token) |lt| switch (tree.tokenTag(lt)) {
-                        .keyword_extern => "extern ",
-                        .keyword_packed => "packed ",
-                        else => "",
-                    } else "";
-                    if (cd.ast.arg.unwrap()) |arg_n| {
-                        const arg_src = std.mem.trim(u8, tree.getNodeSource(arg_n), " \t\r\n");
-                        header_kw = try arena.print("{s}{s}({s})", .{ layout_prefix, kw, arg_src });
-                    } else if (cd.ast.enum_token != null) {
-                        header_kw = try arena.print("{s}{s}(enum)", .{ layout_prefix, kw });
-                    } else if (layout_prefix.len > 0) {
-                        header_kw = try arena.print("{s}{s}", .{ layout_prefix, kw });
+            if (!is_error_set) {
+                if (s.node.unwrap()) |cnode| {
+                    var cbuf: [2]Ast.Node.Index = undefined;
+                    if (tree.fullContainerDecl(&cbuf, cnode)) |cd| {
+                        const layout_prefix: []const u8 = if (cd.layout_token) |lt| switch (tree.tokenTag(lt)) {
+                            .keyword_extern => "extern ",
+                            .keyword_packed => "packed ",
+                            else => "",
+                        } else "";
+                        if (cd.ast.arg.unwrap()) |arg_n| {
+                            const arg_src = std.mem.trim(u8, tree.getNodeSource(arg_n), " \t\r\n");
+                            header_kw = try arena.print("{s}{s}({s})", .{ layout_prefix, kw, arg_src });
+                        } else if (cd.ast.enum_token != null) {
+                            header_kw = try arena.print("{s}{s}(enum)", .{ layout_prefix, kw });
+                        } else if (layout_prefix.len > 0) {
+                            header_kw = try arena.print("{s}{s}", .{ layout_prefix, kw });
+                        }
                     }
                 }
             }
@@ -164,24 +217,30 @@ fn formatHoverSignature(
             if (total_fields == 0) return try formatDeclSignatureWithEnv(arena, ws, tree, index, doc_id, decl, env_id);
 
             var out: std.ArrayList(u8) = .empty;
-            try out.appendSlice(arena, try arena.print("{s}const {s} = {s} {{\n", .{
+            const brace_sep: []const u8 = if (is_error_set) "" else " ";
+            try out.appendSlice(arena, try arena.print("{s}const {s} = {s}{s}{{\n", .{
                 if (decl.is_pub) "pub " else "",
                 try common.formatZigIdent(arena, decl.name),
                 header_kw,
+                brace_sep,
             }));
             const max_preview: usize = 8;
             for (members) |m| {
                 if (m.kind != .container_field and m.kind != .enum_field) continue;
                 if (preview_count >= max_preview) break;
-                const raw_field = if (env_id != .none)
-                    try expandNodeSourceWithEnv(arena, ws, tree, index, doc_id, m, env_id, m.node)
-                else
-                    tree.getNodeSource(m.node);
-                const line = std.mem.trim(u8, raw_field, " \t\r\n,");
-                const one_line = if (std.mem.findScalar(u8, line, '\n')) |nl|
-                    std.mem.trimEnd(u8, line[0..nl], " \t")
-                else
-                    line;
+                const one_line: []const u8 = if (is_error_set)
+                    try common.formatZigIdent(arena, m.name)
+                else blk: {
+                    const raw_field = if (env_id != .none)
+                        try expandNodeSourceWithEnv(arena, ws, tree, index, doc_id, m, env_id, m.node)
+                    else
+                        tree.getNodeSource(m.node);
+                    const line = std.mem.trim(u8, raw_field, " \t\r\n,");
+                    break :blk if (std.mem.findScalar(u8, line, '\n')) |nl|
+                        std.mem.trimEnd(u8, line[0..nl], " \t")
+                    else
+                        line;
+                };
                 try out.appendSlice(arena, try arena.print("    {s},\n", .{one_line}));
                 preview_count += 1;
             }
@@ -367,7 +426,7 @@ pub fn signatureHelp(
             const ttree = try ws.ensureAst(sig.doc_id);
             const tidx = try ws.ensureIndex(sig.doc_id);
             const decl = tidx.decls[@backingInt(sig.decl_index)];
-            const doc_comment = try Workspace.extractDocComment(arena, ttree, ttree.firstToken(decl.node));
+            const doc_comment = try Workspace.extractDeclDocComment(arena, ttree, decl);
 
             var params_list: std.ArrayList(Transport.ParameterInformation) = .empty;
             for (sig.params) |p| {

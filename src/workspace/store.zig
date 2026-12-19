@@ -326,6 +326,13 @@ pub const DeclKind = enum(u8) {
     type_opaque,
     import_alias,
     test_block,
+
+    /// Whether declarations of this kind participate in Zig lexical/container name lookup.
+    /// `test` / decltest (`test Foo {}`) blocks exist in the AST for outline, codeLens, and
+    /// call hierarchy, but are never addressable members or identifiers in Zig namespaces.
+    pub fn isLookupable(self: DeclKind) bool {
+        return self != .test_block;
+    }
 };
 
 pub const CaptureKind = enum(u8) {
@@ -2933,6 +2940,7 @@ const IndexBuilder = struct {
                 var off: u32 = 0;
                 while (off < sc.decls_len) : (off += 1) {
                     const d_idx = sc.decls_start + off;
+                    if (!flat_decls[d_idx].kind.isLookupable()) continue;
                     const name = flat_decls[d_idx].name;
                     var slot: u32 = @as(u32, @truncate(std.hash.Wyhash.hash(0, name))) & mask;
                     while (true) {
@@ -4158,6 +4166,7 @@ fn lookupInSingleScope(index: *const DocumentIndex, scope_idx: ScopeIndex, name:
     if (s.hash_mask == 0) {
         const decls = index.decls[s.decls_start..][0..s.decls_len];
         for (decls, 0..) |d, offset| {
+            if (!d.kind.isLookupable()) continue;
             if (std.mem.eql(u8, d.name, name)) {
                 return @fromBackingInt(s.decls_start + @as(u32, @intCast(offset)));
             }
@@ -4983,8 +4992,22 @@ pub fn findTokenAtOffset(tree: *const Ast, byte_offset: u32) ?Ast.TokenIndex {
     return null;
 }
 
+/// Returns `true` when `decl` is an individual error member inside an `error{ ... }` set.
+/// Unlike enum fields, Zig's AST stores no per-member node for error sets, so `decl.node`
+/// points to the enclosing `.error_set_decl` while `decl.name_token` identifies the member.
+pub fn isErrorSetMember(tree: *const Ast, decl: Decl) bool {
+    return decl.kind == .enum_field and tree.nodeTag(decl.node) == .error_set_decl;
+}
+
+/// Extracts contiguous `///` doc comments for `decl`, handling error-set members whose
+/// doc comments attach to `decl.name_token` rather than `firstToken(decl.node)`.
+pub fn extractDeclDocComment(gpa: Allocator, tree: *const Ast, decl: Decl) !?[]u8 {
+    const tok = if (isErrorSetMember(tree, decl)) decl.name_token else tree.firstToken(decl.node);
+    return try extractDocComment(gpa, tree, tok);
+}
+
 /// Extracts contiguous `///` doc comments immediately preceding `first_token`.
-pub fn extractDocComment(gpa: Allocator, tree: *const Ast, first_token: Ast.TokenIndex) !?[]u8 {
+fn extractDocComment(gpa: Allocator, tree: *const Ast, first_token: Ast.TokenIndex) !?[]u8 {
     if (first_token == 0) return null;
     var start = first_token;
     while (start > 0 and tree.tokenTag(start - 1) == .doc_comment) {

@@ -28,7 +28,7 @@ pub fn completionItemResolve(
     const index = try ws.ensureIndex(doc_id);
     if (data.declIndex >= index.decls.len) return null;
     const decl = index.decls[data.declIndex];
-    const dc = (try Workspace.extractDocComment(arena, tree, tree.firstToken(decl.node))) orelse return null;
+    const dc = (try Workspace.extractDeclDocComment(arena, tree, decl)) orelse return null;
     return .{ .value = dc };
 }
 
@@ -112,7 +112,7 @@ pub fn completion(
                 const rank: u8 = if (is_required) '0' else '1';
                 const global_decl_idx: u32 = tscope.decls_start + @as(u32, @intCast(local_idx));
                 const doc_comment = if (decls.len <= 16)
-                    try Workspace.extractDocComment(arena, ttree, ttree.firstToken(decl.node))
+                    try Workspace.extractDeclDocComment(arena, ttree, decl)
                 else
                     null;
 
@@ -166,33 +166,15 @@ pub fn completion(
                 if (try ws.resolveSwitchContext(doc_id, dot_off)) |sw| {
                     if (sw.target == .error_set and sw.target.error_set.entries().len > 0) {
                         for (sw.target.error_set.entries()) |e| {
-                            const ename = e.name;
-                            if (sw.in_case_pattern and sw.isTagCovered(ename)) continue;
-                            if (ctx.prefix.len > 0 and !matchesPrefixCI(ename, ctx.prefix)) continue;
-                            if (seen.contains(ename)) continue;
-                            try seen.put(arena, ename, {});
-                            try items.append(arena, .{
-                                .label = ename,
-                                .kind = .enum_member,
-                                .detail = "error",
-                                .sortText = try arena.print("0_{s}", .{ename}),
-                            });
+                            if (sw.in_case_pattern and sw.isTagCovered(e.name)) continue;
+                            try appendErrorCompletionItem(arena, ws, &items, &seen, ctx.prefix, e.name, e.symbol, '0');
                         }
                         return .{ .items = items.items };
                     }
                 }
                 if (try ws.resolveErrorSetForReturn(doc_id, dot_off)) |eset| {
                     for (eset.entries()) |e| {
-                        const ename = e.name;
-                        if (ctx.prefix.len > 0 and !matchesPrefixCI(ename, ctx.prefix)) continue;
-                        if (seen.contains(ename)) continue;
-                        try seen.put(arena, ename, {});
-                        try items.append(arena, .{
-                            .label = ename,
-                            .kind = .enum_member,
-                            .detail = "error",
-                            .sortText = try arena.print("0_{s}", .{ename}),
-                        });
+                        try appendErrorCompletionItem(arena, ws, &items, &seen, ctx.prefix, e.name, e.symbol, '0');
                     }
                 }
                 // Fallback for `const e: MyErr = error.|`, `if (err == error.|)`, or inferred `!void` bodies:
@@ -203,16 +185,12 @@ pub fn completion(
                         const tidx = try ws.ensureIndex(et.doc_id);
                         const tsc = tidx.scopes[@backingInt(et.scope)];
                         if (tsc.kind == .error_set) {
-                            for (tidx.scopeDecls(et.scope)) |ed| {
-                                if (ctx.prefix.len > 0 and !matchesPrefixCI(ed.name, ctx.prefix)) continue;
-                                if (seen.contains(ed.name)) continue;
-                                try seen.put(arena, ed.name, {});
-                                try items.append(arena, .{
-                                    .label = ed.name,
-                                    .kind = .enum_member,
-                                    .detail = "error",
-                                    .sortText = try arena.print("0_{s}", .{ed.name}),
-                                });
+                            for (tidx.scopeDecls(et.scope), 0..) |ed, off| {
+                                const sym: Workspace.SymbolRef = .{
+                                    .doc_id = et.doc_id,
+                                    .decl_index = @fromBackingInt(tsc.decls_start + @as(u32, @intCast(off))),
+                                };
+                                try appendErrorCompletionItem(arena, ws, &items, &seen, ctx.prefix, ed.name, sym, '0');
                             }
                         }
                     }
@@ -221,16 +199,12 @@ pub fn completion(
                     for (index.scopes, 0..) |sc, si| {
                         if (sc.kind != .error_set) continue;
                         const sidx: Workspace.ScopeIndex = @fromBackingInt(@as(u32, @intCast(si)));
-                        for (index.scopeDecls(sidx)) |ed| {
-                            if (ctx.prefix.len > 0 and !matchesPrefixCI(ed.name, ctx.prefix)) continue;
-                            if (seen.contains(ed.name)) continue;
-                            try seen.put(arena, ed.name, {});
-                            try items.append(arena, .{
-                                .label = ed.name,
-                                .kind = .enum_member,
-                                .detail = "error",
-                                .sortText = try arena.print("1_{s}", .{ed.name}),
-                            });
+                        for (index.scopeDecls(sidx), 0..) |ed, off| {
+                            const sym: Workspace.SymbolRef = .{
+                                .doc_id = doc_id,
+                                .decl_index = @fromBackingInt(sc.decls_start + @as(u32, @intCast(off))),
+                            };
+                            try appendErrorCompletionItem(arena, ws, &items, &seen, ctx.prefix, ed.name, sym, '1');
                         }
                     }
                 }
@@ -279,7 +253,7 @@ pub fn completion(
 
                     const global_decl_idx: u32 = tscope.decls_start + @as(u32, @intCast(local_idx));
                     const doc_comment = if (!lazy_docs)
-                        try Workspace.extractDocComment(arena, ttree, ttree.firstToken(decl.node))
+                        try Workspace.extractDeclDocComment(arena, ttree, decl)
                     else
                         null;
 
@@ -401,7 +375,7 @@ pub fn completion(
 
                 const global_decl_idx: u32 = tscope.decls_start + @as(u32, @intCast(local_idx));
                 const doc_comment = if (!lazy_docs)
-                    try Workspace.extractDocComment(arena, ttree, ttree.firstToken(decl.node))
+                    try Workspace.extractDeclDocComment(arena, ttree, decl)
                 else
                     null;
                 try items.append(arena, .{
@@ -983,6 +957,42 @@ fn scanCompletionContext(source: []const u8, raw_offset: u32) CompletionContext 
     return .{
         .prefix = source[start..off],
     };
+}
+
+fn appendErrorCompletionItem(
+    arena: Allocator,
+    ws: *Workspace,
+    items: *std.ArrayList(Transport.CompletionItem),
+    seen: *std.StringHashMapUnmanaged(void),
+    prefix: []const u8,
+    ename: []const u8,
+    maybe_sym: ?Workspace.SymbolRef,
+    rank: u8,
+) !void {
+    if (prefix.len > 0 and !matchesPrefixCI(ename, prefix)) return;
+    if (seen.contains(ename)) return;
+    try seen.put(arena, ename, {});
+
+    var detail: []const u8 = "error";
+    var doc_comment: ?[]u8 = null;
+    if (maybe_sym) |sym| {
+        const stree = try ws.ensureAst(sym.doc_id);
+        const sidx = try ws.ensureIndex(sym.doc_id);
+        const sdecl = sidx.decls[@backingInt(sym.decl_index)];
+        doc_comment = try Workspace.extractDeclDocComment(arena, stree, sdecl);
+        if (Workspace.findDeclOwningScope(sidx, sdecl.scope)) |owner_idx| {
+            detail = sidx.decls[@backingInt(owner_idx)].name;
+        }
+    }
+
+    const fmt_name = try common.formatZigIdent(arena, ename);
+    try items.append(arena, .{
+        .label = fmt_name,
+        .kind = .enum_member,
+        .detail = detail,
+        .documentation = if (doc_comment) |dc| .{ .value = dc } else null,
+        .sortText = try arena.print("{c}_{s}", .{ rank, ename }),
+    });
 }
 
 fn matchesPrefixCI(candidate: []const u8, prefix: []const u8) bool {

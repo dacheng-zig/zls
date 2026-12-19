@@ -75,7 +75,9 @@ pub const lookupMember = store_mod.lookupMember;
 pub const declFnProto = store_mod.declFnProto;
 pub const findDotReceiverSpan = store_mod.findDotReceiverSpan;
 pub const findTokenAtOffset = store_mod.findTokenAtOffset;
-pub const extractDocComment = store_mod.extractDocComment;
+pub const isErrorSetMember = store_mod.isErrorSetMember;
+pub const findDeclOwningScope = store_mod.findDeclOwningScope;
+pub const extractDeclDocComment = store_mod.extractDeclDocComment;
 pub const isPathUnderDir = store_mod.isPathUnderDir;
 pub const isContainerDeclTag = store_mod.isContainerDeclTag;
 
@@ -3312,4 +3314,170 @@ test "Batch 1-3 Workspace & Sema: orphan AST local recovery, 4-deep ModifiedType
         try std.testing.expect(ws.findByUri("file:///tmp/tomb_clean.zig") == null);
         try std.testing.expect(ws.findByPath("/tmp/tomb_clean.zig") == null);
     }
+}
+
+test "Error-capture type resolution: named, merged alias, inline, generic, if/while else, and fallbacks" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const src =
+        \\pub const DelimiterError = error{ ReadFailed, StreamTooLong, EndOfStream };
+        \\pub const ParseError = error{ InvalidSyntax, Overflow };
+        \\pub const CombinedError = DelimiterError || ParseError;
+        \\pub const ReadResult = DelimiterError![]u8;
+        \\pub const Reader = struct {
+        \\    pub fn takeDelimiter(self: *Reader) DelimiterError![]u8 {
+        \\        _ = self;
+        \\        return error.EndOfStream;
+        \\    }
+        \\    pub fn takeInline(self: *Reader) error{ ReadFailed, StreamTooLong }!?[]u8 {
+        \\        _ = self;
+        \\        return error.ReadFailed;
+        \\    }
+        \\    pub fn nextItem(self: *Reader) DelimiterError!?u8 {
+        \\        _ = self;
+        \\        return null;
+        \\    }
+        \\};
+        \\pub fn readAlias() ReadResult { return error.EndOfStream; }
+        \\pub fn readCombined() CombinedError!void { return error.Overflow; }
+        \\pub fn readInlineMerge() (DelimiterError || ParseError)!void { return error.Overflow; }
+        \\pub fn readInferred() !void { return error.Boom; }
+        \\pub fn readGeneric(comptime E: type) E!u8 { return 0; }
+        \\pub fn demo(r: *Reader, param_eu: DelimiterError!u8, any_eu: anyerror!u8) void {
+        \\    const line = r.takeDelimiter() catch |err_named| {
+        \\        _ = err_named;
+        \\        return;
+        \\    };
+        \\    _ = line;
+        \\    if (r.takeDelimiter()) |_| {} else |err_if| {
+        \\        _ = err_if;
+        \\    }
+        \\    while (r.nextItem()) |_| {} else |err_while| {
+        \\        _ = err_while;
+        \\    }
+        \\    const local_res = r.takeDelimiter();
+        \\    _ = local_res catch |err_local| { _ = err_local; };
+        \\    _ = param_eu catch |err_param| { _ = err_param; };
+        \\    _ = readAlias() catch |err_alias| { _ = err_alias; };
+        \\    _ = readCombined() catch |err_combined| switch (err_combined) {
+        \\        error.EndOfStream => {},
+        \\        error.Overflow => {},
+        \\        else => {},
+        \\    };
+        \\    _ = readInlineMerge() catch |err_inline_merge| { _ = err_inline_merge; };
+        \\    _ = r.takeInline() catch |err_inline| { _ = err_inline; };
+        \\    _ = readInferred() catch |err_inferred| { _ = err_inferred; };
+        \\    _ = any_eu catch |err_any| { _ = err_any; };
+        \\    _ = readGeneric(DelimiterError) catch |err_generic| { _ = err_generic; };
+        \\    const inline_var: error{ A, B } = error.A;
+        \\    _ = inline_var;
+        \\}
+    ;
+
+    const id = try ws.openDocument("file:///tmp/err_cap_types.zig", 1, src);
+    const idx = try ws.ensureIndex(id);
+
+    const resolveCapture = struct {
+        fn get(w: *Workspace, doc_id: DocId, source: []const u8, needle: []const u8) !ResolvedType {
+            const off: u32 = @intCast(std.mem.find(u8, source, needle).?);
+            const sym = (try w.resolveSymbolAt(doc_id, off)).?;
+            return try w.resolveDeclType(sym.decl.doc_id, sym.decl.decl_index);
+        }
+    }.get;
+
+    // 1. Named error set via method call (`catch`, `if ... else`, `while ... else`), local var, param, alias, generic.
+    const named_ty = try resolveCapture(&ws, id, src, "err_named;");
+    try std.testing.expect(named_ty == .container);
+    try std.testing.expectEqualStrings("DelimiterError", named_ty.formatBrief(arena).?);
+    const named_target = (try ws.resolveTypeTarget(named_ty)).?;
+    try std.testing.expectEqualStrings("DelimiterError", idx.decls[@backingInt(named_target.decl.decl_index)].name);
+
+    try std.testing.expectEqualStrings("DelimiterError", (try resolveCapture(&ws, id, src, "err_if;")).formatBrief(arena).?);
+    try std.testing.expectEqualStrings("DelimiterError", (try resolveCapture(&ws, id, src, "err_while;")).formatBrief(arena).?);
+    try std.testing.expectEqualStrings("DelimiterError", (try resolveCapture(&ws, id, src, "err_local;")).formatBrief(arena).?);
+    try std.testing.expectEqualStrings("DelimiterError", (try resolveCapture(&ws, id, src, "err_param;")).formatBrief(arena).?);
+    try std.testing.expectEqualStrings("DelimiterError", (try resolveCapture(&ws, id, src, "err_alias;")).formatBrief(arena).?);
+    try std.testing.expectEqualStrings("DelimiterError", (try resolveCapture(&ws, id, src, "err_generic;")).formatBrief(arena).?);
+
+    // 2. Named merged error set alias: displays alias name AND keeps full merged `switch (err)` resolution.
+    const combined_ty = try resolveCapture(&ws, id, src, "err_combined)");
+    try std.testing.expect(combined_ty == .primitive);
+    try std.testing.expectEqualStrings("CombinedError", combined_ty.primitive);
+    const sw_off: u32 = @intCast(std.mem.find(u8, src, "error.Overflow =>").?);
+    const sw_ctx = (try ws.resolveSwitchContext(id, sw_off)).?;
+    try std.testing.expect(sw_ctx.target == .error_set);
+    try std.testing.expect(sw_ctx.target.error_set.contains("ReadFailed"));
+    try std.testing.expect(sw_ctx.target.error_set.contains("InvalidSyntax"));
+
+    // 3. Inline merged and inline anonymous error sets (never `"container"`).
+    try std.testing.expectEqualStrings("DelimiterError || ParseError", (try resolveCapture(&ws, id, src, "err_inline_merge;")).formatBrief(arena).?);
+    try std.testing.expectEqualStrings("error{ ReadFailed, StreamTooLong }", (try resolveCapture(&ws, id, src, "err_inline;")).formatBrief(arena).?);
+    try std.testing.expectEqualStrings("error{ A, B }", (try resolveCapture(&ws, id, src, "inline_var;")).formatBrief(arena).?);
+
+    // 4. Inferred `!T` and explicit `anyerror!T` fall back cleanly to `anyerror`.
+    try std.testing.expectEqualStrings("anyerror", (try resolveCapture(&ws, id, src, "err_inferred;")).formatBrief(arena).?);
+    try std.testing.expectEqualStrings("anyerror", (try resolveCapture(&ws, id, src, "err_any;")).formatBrief(arena).?);
+
+    // 5. `CombinedError = DelimiterError || ParseError` is recognized as a type/namespace alias.
+    const comb_decl = lookupMember(idx, .root, "CombinedError").?;
+    try std.testing.expect(try ws.isDeclTypeOrNamespace(id, comb_decl));
+}
+
+test "Lookup skips decltest `test Foo {}` in both linear and hash-indexed scopes" {
+    const gpa = std.testing.allocator;
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    // 1. Small scope (linear scan, `decls_len <= 16`): `test Widget {}` precedes `pub const Widget`.
+    const small_src =
+        \\test Widget {
+        \\    var w: Widget = .{};
+        \\    w.run();
+        \\}
+        \\pub const Widget = struct {
+        \\    pub fn run(self: *Widget) void { _ = self; }
+        \\};
+    ;
+    const small_id = try ws.openDocument("file:///tmp/decltest_small.zig", 1, small_src);
+    const small_idx = try ws.ensureIndex(small_id);
+    const small_w = lookupMember(small_idx, .root, "Widget").?;
+    try std.testing.expectEqual(DeclKind.type_struct, small_idx.decls[@backingInt(small_w)].kind);
+    const small_run_off: u32 = @intCast(std.mem.find(u8, small_src, "w.run()").? + 2);
+    const small_run_sym = (try ws.resolveSymbolAt(small_id, small_run_off)).?;
+    try std.testing.expectEqualStrings("run", small_idx.decls[@backingInt(small_run_sym.decl.decl_index)].name);
+
+    // 2. Large scope (hash table, `decls_len > 16`, mirroring `std/json.zig`'s `test Stringify` + `pub const Stringify`).
+    const big_src =
+        \\test Stringify {
+        \\    var jw: Stringify = .{};
+        \\    jw.beginObject();
+        \\}
+        \\pub const d01 = 1; pub const d02 = 2; pub const d03 = 3; pub const d04 = 4;
+        \\pub const d05 = 5; pub const d06 = 6; pub const d07 = 7; pub const d08 = 8;
+        \\pub const d09 = 9; pub const d10 = 10; pub const d11 = 11; pub const d12 = 12;
+        \\pub const d13 = 13; pub const d14 = 14; pub const d15 = 15; pub const d16 = 16;
+        \\pub const d17 = 17;
+        \\pub const Stringify = struct {
+        \\    pub fn beginObject(self: *Stringify) void { _ = self; }
+        \\};
+        \\pub fn use() void {
+        \\    var jw: Stringify = .{};
+        \\    jw.beginObject();
+        \\}
+    ;
+    const big_id = try ws.openDocument("file:///tmp/decltest_big.zig", 1, big_src);
+    const big_idx = try ws.ensureIndex(big_id);
+    try std.testing.expect(big_idx.scopes[0].hash_mask != 0);
+    const big_s = lookupMember(big_idx, .root, "Stringify").?;
+    try std.testing.expectEqual(DeclKind.type_struct, big_idx.decls[@backingInt(big_s)].kind);
+
+    const use_begin_off: u32 = @intCast(std.mem.findLast(u8, big_src, "jw.beginObject()").? + 3);
+    const use_begin_sym = (try ws.resolveSymbolAt(big_id, use_begin_off)).?;
+    try std.testing.expectEqualStrings("beginObject", big_idx.decls[@backingInt(use_begin_sym.decl.decl_index)].name);
 }

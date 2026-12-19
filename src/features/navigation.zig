@@ -935,22 +935,23 @@ fn resolveCallableSymbolAt(
     doc_id: Workspace.DocId,
     byte_offset: u32,
 ) !?Workspace.SymbolRef {
-    if (try ws.resolveSymbolAt(doc_id, byte_offset)) |target| {
-        if (target == .decl) return target.decl;
-    }
-    // Support `test "..."` blocks where the cursor sits on the `test` keyword or string literal name.
+    // Match `test`, `test "..."`, and decltest `test Foo` headers directly before lexical lookup,
+    // since `test Foo` resolves lexically to `Foo` (often a struct/const rather than a callable).
     const tree = try ws.ensureAst(doc_id);
     const index = try ws.ensureIndex(doc_id);
-    const tok = Workspace.findTokenAtOffset(tree, byte_offset) orelse return null;
-    for (index.decls, 0..) |d, di| {
-        if (d.kind != .test_block) continue;
-        const first_tok = tree.firstToken(d.node);
-        if (tok == d.name_token or tok == first_tok) {
-            return .{
-                .doc_id = doc_id,
-                .decl_index = @fromBackingInt(@as(u32, @intCast(di))),
-            };
+    if (Workspace.findTokenAtOffset(tree, byte_offset)) |tok| {
+        for (index.decls, 0..) |d, di| {
+            if (d.kind != .test_block) continue;
+            if (tok == d.name_token or tok == tree.firstToken(d.node)) {
+                return .{
+                    .doc_id = doc_id,
+                    .decl_index = @fromBackingInt(@as(u32, @intCast(di))),
+                };
+            }
         }
+    }
+    if (try ws.resolveSymbolAt(doc_id, byte_offset)) |target| {
+        if (target == .decl) return target.decl;
     }
     return null;
 }

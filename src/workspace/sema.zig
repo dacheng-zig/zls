@@ -654,8 +654,12 @@ fn resolveExprTypeUncached(
                 return .{ .container = .{
                     .doc_id = doc_id,
                     .scope = sidx,
+                    .name = self.containerName(doc_id, sidx) orelse compactNodeSource(tree, expr_node) orelse "anyerror",
                     .env_id = env_id,
                 } };
+            }
+            if (compactNodeSource(tree, expr_node)) |src| {
+                return .{ .primitive = src };
             }
             return .unknown;
         },
@@ -1199,7 +1203,13 @@ fn resolveCaptureType(
 
     switch (decl.capture_kind) {
         .none => return .unknown,
-        .error_capture => return .{ .primitive = "anyerror" },
+        .error_capture => {
+            if (decl.init_node.unwrap()) |eu_node| {
+                const err_ty = try resolveErrorSetTypeFromExpr(self, doc_id, parent_scope, env_id, eu_node, depth + 1);
+                if (err_ty != .unknown) return err_ty;
+            }
+            return .{ .primitive = "anyerror" };
+        },
         .payload_unwrap, .payload_unwrap_ptr => {
             const cond_node = decl.init_node.unwrap() orelse return .unknown;
             const tree = try self.ensureAst(doc_id);
@@ -1229,6 +1239,255 @@ fn resolveCaptureType(
             return if (decl.capture_kind == .switch_payload_ptr) resolved.pointerTo(false) else resolved;
         },
     }
+}
+
+fn fnReturnTypeNode(tree: *const Ast, decl: Decl) ?Ast.Node.Index {
+    if (decl.kind == .function) return decl.type_node.unwrap();
+    const pnode = declCallableProtoNode(tree, decl) orelse return null;
+    var pbuf: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&pbuf, pnode) orelse return null;
+    return proto.ast.return_type.unwrap();
+}
+
+fn sanitizeErrorSetType(self: *Store, ty: ResolvedType) Allocator.Error!ResolvedType {
+    return switch (ty) {
+        .primitive => ty,
+        .container => |c| blk: {
+            if (c.name == null) break :blk .unknown;
+            const tidx = try self.ensureIndex(c.doc_id);
+            if (tidx.scopes[@backingInt(c.scope)].kind == .error_set) break :blk ty;
+            break :blk .unknown;
+        },
+        else => .unknown,
+    };
+}
+
+fn resolveErrorSetTypeFromExpr(
+    self: *Store,
+    doc_id: DocId,
+    scope: ScopeIndex,
+    env_id: TypeEnvId,
+    expr_node: Ast.Node.Index,
+    depth: u8,
+) Allocator.Error!ResolvedType {
+    if (depth >= max_resolve_depth) return .unknown;
+    const tree = try self.ensureAst(doc_id);
+    const index = try self.ensureIndex(doc_id);
+
+    switch (tree.nodeTag(expr_node)) {
+        .grouped_expression => {
+            return try resolveErrorSetTypeFromExpr(self, doc_id, scope, env_id, tree.nodeData(expr_node).node_and_token[0], depth + 1);
+        },
+        .call_one, .call_one_comma, .call, .call_comma => {
+            var cbuf: [1]Ast.Node.Index = undefined;
+            const call = tree.fullCall(&cbuf, expr_node) orelse return .unknown;
+            const callee_ty = try resolveExprTypeWithEnv(self, doc_id, scope, call.ast.fn_expr, env_id, depth + 1);
+            if (callee_ty != .function) return .unknown;
+            const sym = callee_ty.function;
+
+            var is_method_call = false;
+            if (tree.nodeTag(call.ast.fn_expr) == .field_access and
+                (try isFunctionDeclSymbol(self, sym)) and
+                !(try isGenericTypeConstructor(self, sym)))
+            {
+                const recv_node = tree.nodeData(call.ast.fn_expr).node_and_token[0];
+                is_method_call = !(try isNodeTypeOrNamespace(self, doc_id, scope, env_id, recv_node, depth + 1));
+            }
+            const call_env = try bindGenericCallFromAst(self, doc_id, scope, env_id, sym, call.ast.params, is_method_call, depth + 1);
+
+            const sym_tree = try self.ensureAst(sym.doc_id);
+            const sym_index = try self.ensureIndex(sym.doc_id);
+            const sym_decl = sym_index.decls[@backingInt(sym.decl_index)];
+            const ret_node = fnReturnTypeNode(sym_tree, sym_decl) orelse return .unknown;
+            const eval_scope = sym_decl.body_scope.unwrap() orelse sym_decl.scope;
+            return try resolveErrorSetTypeFromTypeNode(self, sym.doc_id, eval_scope, call_env, ret_node, depth + 1);
+        },
+        .builtin_call_two, .builtin_call_two_comma => {
+            if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(expr_node)), "@as")) {
+                var bbuf: [2]Ast.Node.Index = undefined;
+                const params = tree.builtinCallParams(&bbuf, expr_node) orelse return .unknown;
+                if (params.len >= 1) {
+                    return try resolveErrorSetTypeFromTypeNode(self, doc_id, scope, env_id, params[0], depth + 1);
+                }
+            }
+            return .unknown;
+        },
+        .identifier => {
+            const name = stripQuotedIdent(tree.tokenSlice(tree.nodeMainToken(expr_node)));
+            const didx = lookupInScopeChain(index, scope, name) orelse return .unknown;
+            return try resolveErrorSetTypeFromDecl(self, doc_id, didx, env_id, depth + 1);
+        },
+        .field_access => {
+            const pair = tree.nodeData(expr_node).node_and_token;
+            const lhs_ty = try resolveExprTypeWithEnv(self, doc_id, scope, pair[0], env_id, depth + 1);
+            const ct = lhs_ty.containerTarget() orelse return .unknown;
+            const tidx = try self.ensureIndex(ct.doc_id);
+            const mdecl = lookupMember(tidx, ct.scope, stripQuotedIdent(tree.tokenSlice(pair[1]))) orelse return .unknown;
+            return try resolveErrorSetTypeFromDecl(self, ct.doc_id, mdecl, ct.env_id, depth + 1);
+        },
+        else => return .unknown,
+    }
+}
+
+fn resolveErrorSetTypeFromDecl(
+    self: *Store,
+    doc_id: DocId,
+    decl_idx: DeclIndex,
+    env_id: TypeEnvId,
+    depth: u8,
+) Allocator.Error!ResolvedType {
+    if (depth >= max_resolve_depth) return .unknown;
+    const index = try self.ensureIndex(doc_id);
+    const decl = index.decls[@backingInt(decl_idx)];
+    if (decl.kind == .capture) return .unknown;
+
+    if (decl.type_node.unwrap()) |tn| {
+        const ty = try resolveErrorSetTypeFromTypeNode(self, doc_id, decl.scope, env_id, tn, depth + 1);
+        if (ty != .unknown) return ty;
+    }
+    if (decl.init_node.unwrap()) |init_n| {
+        return try resolveErrorSetTypeFromExpr(self, doc_id, decl.scope, env_id, init_n, depth + 1);
+    }
+    return .unknown;
+}
+
+fn resolveErrorSetTypeFromTypeNode(
+    self: *Store,
+    doc_id: DocId,
+    scope: ScopeIndex,
+    env_id: TypeEnvId,
+    type_node: Ast.Node.Index,
+    depth: u8,
+) Allocator.Error!ResolvedType {
+    if (depth >= max_resolve_depth) return .unknown;
+    const tree = try self.ensureAst(doc_id);
+    const index = try self.ensureIndex(doc_id);
+
+    switch (tree.nodeTag(type_node)) {
+        .grouped_expression => {
+            return try resolveErrorSetTypeFromTypeNode(self, doc_id, scope, env_id, tree.nodeData(type_node).node_and_token[0], depth + 1);
+        },
+        .error_union => {
+            const lhs = tree.nodeData(type_node).node_and_node[0];
+            return try resolveErrorSetLhsType(self, doc_id, scope, env_id, lhs, depth + 1);
+        },
+        .identifier => {
+            const name = stripQuotedIdent(tree.tokenSlice(tree.nodeMainToken(type_node)));
+            const didx = lookupInScopeChain(index, scope, name) orelse return .unknown;
+            const decl = index.decls[@backingInt(didx)];
+            if (decl.kind == .constant and decl.body_scope == .none) {
+                if (decl.init_node.unwrap()) |init_n| {
+                    return try resolveErrorSetTypeFromTypeNode(self, doc_id, decl.scope, env_id, init_n, depth + 1);
+                }
+            }
+            return .unknown;
+        },
+        .field_access => {
+            const pair = tree.nodeData(type_node).node_and_token;
+            const lhs_ty = try resolveExprTypeWithEnv(self, doc_id, scope, pair[0], env_id, depth + 1);
+            const ct = lhs_ty.containerTarget() orelse return .unknown;
+            const tidx = try self.ensureIndex(ct.doc_id);
+            const mdecl_idx = lookupMember(tidx, ct.scope, stripQuotedIdent(tree.tokenSlice(pair[1]))) orelse return .unknown;
+            const mdecl = tidx.decls[@backingInt(mdecl_idx)];
+            if (mdecl.kind == .constant and mdecl.body_scope == .none) {
+                if (mdecl.init_node.unwrap()) |init_n| {
+                    return try resolveErrorSetTypeFromTypeNode(self, ct.doc_id, mdecl.scope, ct.env_id, init_n, depth + 1);
+                }
+            }
+            return .unknown;
+        },
+        else => return .unknown,
+    }
+}
+
+fn resolveErrorSetLhsType(
+    self: *Store,
+    doc_id: DocId,
+    scope: ScopeIndex,
+    env_id: TypeEnvId,
+    lhs_node: Ast.Node.Index,
+    depth: u8,
+) Allocator.Error!ResolvedType {
+    if (depth >= max_resolve_depth) return .unknown;
+    const tree = try self.ensureAst(doc_id);
+    const index = try self.ensureIndex(doc_id);
+
+    switch (tree.nodeTag(lhs_node)) {
+        .grouped_expression => {
+            return try resolveErrorSetLhsType(self, doc_id, scope, env_id, tree.nodeData(lhs_node).node_and_token[0], depth + 1);
+        },
+        .identifier => {
+            const name = stripQuotedIdent(tree.tokenSlice(tree.nodeMainToken(lhs_node)));
+            if (std.mem.eql(u8, name, "anyerror")) return .{ .primitive = "anyerror" };
+            if (env_id != .none) {
+                if (self.lookupTypeEnv(env_id, name)) |bval| {
+                    if (bval == .type_val) return try sanitizeErrorSetType(self, bval.type_val);
+                }
+            }
+            const didx = lookupInScopeChain(index, scope, name) orelse return .unknown;
+            return try resolveNamedErrorSetDecl(self, doc_id, didx, env_id, depth + 1);
+        },
+        .field_access => {
+            const pair = tree.nodeData(lhs_node).node_and_token;
+            const lhs_ty = try resolveExprTypeWithEnv(self, doc_id, scope, pair[0], env_id, depth + 1);
+            const ct = lhs_ty.containerTarget() orelse return .unknown;
+            const tidx = try self.ensureIndex(ct.doc_id);
+            const mdecl_idx = lookupMember(tidx, ct.scope, stripQuotedIdent(tree.tokenSlice(pair[1]))) orelse return .unknown;
+            return try resolveNamedErrorSetDecl(self, ct.doc_id, mdecl_idx, ct.env_id, depth + 1);
+        },
+        .error_set_decl, .merge_error_sets => {
+            if (compactNodeSource(tree, lhs_node)) |src| return .{ .primitive = src };
+            return .unknown;
+        },
+        else => {
+            const ty = try resolveExprTypeWithEnv(self, doc_id, scope, lhs_node, env_id, depth + 1);
+            return try sanitizeErrorSetType(self, ty);
+        },
+    }
+}
+
+fn resolveNamedErrorSetDecl(
+    self: *Store,
+    doc_id: DocId,
+    decl_idx: DeclIndex,
+    env_id: TypeEnvId,
+    depth: u8,
+) Allocator.Error!ResolvedType {
+    if (depth >= max_resolve_depth) return .unknown;
+    const index = try self.ensureIndex(doc_id);
+    const decl = index.decls[@backingInt(decl_idx)];
+
+    if (decl.body_scope.unwrap()) |bs| {
+        if (index.scopes[@backingInt(bs)].kind == .error_set) {
+            return .{ .container = .{
+                .doc_id = doc_id,
+                .scope = bs,
+                .name = decl.name,
+                .env_id = if (isInsideFunctionScope(index, bs)) env_id else .none,
+            } };
+        }
+        return .unknown;
+    }
+
+    if (decl.kind == .parameter and env_id != .none) {
+        if (self.lookupTypeEnv(env_id, decl.name)) |bval| {
+            if (bval == .type_val) return try sanitizeErrorSetType(self, bval.type_val);
+        }
+    }
+
+    if (decl.kind == .constant) {
+        if (decl.init_node.unwrap()) |init_n| {
+            const tree = try self.ensureAst(doc_id);
+            switch (tree.nodeTag(init_n)) {
+                .merge_error_sets, .error_set_decl => return .{ .primitive = decl.name },
+                .identifier, .field_access, .grouped_expression => {
+                    return try resolveErrorSetLhsType(self, doc_id, decl.scope, env_id, init_n, depth + 1);
+                },
+                else => {},
+            }
+        }
+    }
+    return .unknown;
 }
 
 fn resolveSwitchPayloadType(
@@ -1486,14 +1745,7 @@ pub fn resolveFnCallReturnTypeWithEnv(
     const tree = try self.ensureAst(doc_id);
     const index = try self.ensureIndex(doc_id);
     const decl = index.decls[@backingInt(fn_decl_idx)];
-    const ret_node: Ast.Node.Index = if (decl.kind == .function)
-        (decl.type_node.unwrap() orelse return .unknown)
-    else blk: {
-        const pnode = declCallableProtoNode(tree, decl) orelse return .unknown;
-        var pbuf: [1]Ast.Node.Index = undefined;
-        const proto = tree.fullFnProto(&pbuf, pnode) orelse return .unknown;
-        break :blk proto.ast.return_type.unwrap() orelse return .unknown;
-    };
+    const ret_node = fnReturnTypeNode(tree, decl) orelse return .unknown;
     const eval_scope = decl.body_scope.unwrap() orelse decl.scope;
 
     // Generic type constructor: `fn Foo(...) type { ... return ...; }`
@@ -3138,6 +3390,7 @@ fn isTypeOrNamespaceInitNode(
         .array_type,
         .array_type_sentinel,
         .error_set_decl,
+        .merge_error_sets,
         => return true,
         .grouped_expression => {
             return try isTypeOrNamespaceInitNode(self, doc_id, scope, tree.nodeData(node).node_and_token[0], depth + 1);

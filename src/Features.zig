@@ -2960,3 +2960,248 @@ test "Batch 1-3 Features: auto-import completion, quoted struct-init field edit,
         try std.testing.expect(saw_count_hint);
     }
 }
+
+test "Features: error-capture concrete inlay hints (clickable named, merged alias, inline, fallback) and Transport.zig:L63 DelimiterError" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Synthetic coverage: clickable named error set, merged alias, inline error set, inferred fallback, hover & typeDefinition.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+
+        const src =
+            \\pub const DelimiterError = error{ ReadFailed, StreamTooLong, EndOfStream };
+            \\pub const ParseError = error{ InvalidSyntax };
+            \\pub const CombinedError = DelimiterError || ParseError;
+            \\pub fn take() DelimiterError![]u8 { return error.EndOfStream; }
+            \\pub fn parse() CombinedError!void { return error.InvalidSyntax; }
+            \\pub fn inlineErr() error{ ReadFailed, StreamTooLong }!?[]u8 { return null; }
+            \\pub fn inferredErr() !void { return error.Boom; }
+            \\pub fn handle() void {
+            \\    _ = take() catch |e_named| { _ = e_named; };
+            \\    _ = parse() catch |e_merged| { _ = e_merged; };
+            \\    _ = inlineErr() catch |e_inline| { _ = e_inline; };
+            \\    _ = inferredErr() catch |e_inf| { _ = e_inf; };
+            \\}
+        ;
+        const id = try ws.openDocument("file:///tmp/err_hints.zig", 1, src);
+        const doc = ws.getDoc(id);
+
+        const hints = try inlayHint(arena, &ws, id, .{
+            .start = .{ .line = 0, .character = 0 },
+            .end = .{ .line = 13, .character = 0 },
+        }, .{});
+
+        var saw_named_clickable = false;
+        var saw_merged = false;
+        var saw_inline = false;
+        var saw_inferred = false;
+        var saw_combined_alias_hint = false;
+        for (hints) |h| {
+            const txt = try testInlayLabelText(arena, h.label);
+            if (h.position.line == 2) saw_combined_alias_hint = true;
+            if (h.position.line == 8 and h.kind == .type) {
+                switch (h.label) {
+                    .parts => |parts| {
+                        try std.testing.expectEqual(@as(usize, 2), parts.len);
+                        try std.testing.expectEqualStrings("DelimiterError", parts[1].value);
+                        try std.testing.expect(parts[1].location != null);
+                        try std.testing.expectEqual(@as(u32, 0), parts[1].location.?.range.start.line);
+                        saw_named_clickable = true;
+                    },
+                    .string => {},
+                }
+            }
+            if (h.position.line == 9 and std.mem.eql(u8, txt, ": CombinedError")) saw_merged = true;
+            if (h.position.line == 10 and std.mem.eql(u8, txt, ": error{ ReadFailed, StreamTooLong }")) saw_inline = true;
+            if (h.position.line == 11 and std.mem.eql(u8, txt, ": anyerror")) saw_inferred = true;
+        }
+        try std.testing.expect(saw_named_clickable);
+        try std.testing.expect(saw_merged);
+        try std.testing.expect(saw_inline);
+        try std.testing.expect(saw_inferred);
+        try std.testing.expect(!saw_combined_alias_hint);
+
+        // Hover and typeDefinition on `e_named` resolve to `DelimiterError`.
+        const named_off: u32 = @intCast(std.mem.find(u8, src, "_ = e_named;").? + 4);
+        const named_pos = doc.line_index.byteOffsetToPosition(src, named_off);
+        const hov = (try hover(arena, &ws, id, named_pos)).?;
+        try std.testing.expect(std.mem.find(u8, hov.contents.value, "*Resolved*: `DelimiterError`") != null);
+        try std.testing.expect(std.mem.find(u8, hov.contents.value, "*Layout*: `size =") != null);
+
+        const tdef = (try typeDefinition(&ws, id, named_pos)).?;
+        try std.testing.expectEqual(@as(u32, 0), tdef.range.start.line);
+    }
+
+    // 2. Real-world dogfooding check: `src/Transport.zig` `in.takeDelimiterInclusive('\n') catch |err|` resolves to clickable `DelimiterError` in stdlib `Reader.zig`.
+    if (BuildHost.discoverZigEnv(gpa, io, null)) |env_val| {
+        var env = env_val;
+        defer env.deinit(gpa);
+
+        const cwd = try std.process.currentPathAlloc(io, gpa);
+        defer gpa.free(cwd);
+
+        var ws = Workspace.init(gpa, io);
+        defer ws.deinit();
+        try ws.setRootPath(cwd);
+        try ws.setStdDir(env.std_dir);
+
+        const transport_path = try std.Io.Dir.path.resolve(gpa, &.{ cwd, "src/Transport.zig" });
+        defer gpa.free(transport_path);
+        const tid = (try ws.loadFileFromDisk(transport_path)) orelse return error.MissingTransportFile;
+        const tdoc = ws.getDoc(tid);
+
+        const catch_off: u32 = @intCast(std.mem.find(u8, tdoc.source, "in.takeDelimiterInclusive('\\n') catch |err|").?);
+        const catch_line = tdoc.line_index.byteOffsetToPosition(tdoc.source, catch_off).line;
+
+        const hints = try inlayHint(arena, &ws, tid, .{
+            .start = .{ .line = catch_line, .character = 0 },
+            .end = .{ .line = catch_line + 1, .character = 0 },
+        }, .{});
+
+        var saw_delimiter_err = false;
+        for (hints) |h| {
+            if (h.kind != .type or h.position.line != catch_line) continue;
+            switch (h.label) {
+                .parts => |parts| {
+                    if (parts.len == 2 and std.mem.eql(u8, parts[1].value, "DelimiterError")) {
+                        try std.testing.expect(parts[1].location != null);
+                        try std.testing.expect(std.mem.endsWith(u8, parts[1].location.?.uri, "/std/Io/Reader.zig"));
+                        saw_delimiter_err = true;
+                    }
+                },
+                .string => {},
+            }
+        }
+        try std.testing.expect(saw_delimiter_err);
+
+        // Hover on `error.StreamTooLong` inside `switch (err)` in `src/Transport.zig` shows
+        // `DelimiterError.StreamTooLong`, exact type/layout, and stdlib `Reader.zig` doc comment.
+        const err_tok_off: u32 = @intCast(std.mem.find(u8, tdoc.source, "error.StreamTooLong =>").? + "error.".len);
+        const err_hov = (try hover(arena, &ws, tid, tdoc.line_index.byteOffsetToPosition(tdoc.source, err_tok_off))).?;
+        try std.testing.expect(std.mem.find(u8, err_hov.contents.value, "DelimiterError.StreamTooLong") != null);
+        try std.testing.expect(std.mem.find(u8, err_hov.contents.value, "*Resolved*: `error{StreamTooLong}`") != null);
+        try std.testing.expect(std.mem.find(u8, err_hov.contents.value, "*Layout*: `size =") != null);
+        try std.testing.expect(std.mem.find(u8, err_hov.contents.value, "capacity of the `Reader`") != null);
+
+        // Regression (`Transport.zig:L139-143`): `var jw: std.json.Stringify` must resolve to
+        // `pub const Stringify = @import("json/Stringify.zig")` (NOT `test Stringify` in `std/json.zig`),
+        // and `jw.beginObject()` must jump to `std/json/Stringify.zig`.
+        const jw_ty_off: u32 = @intCast(std.mem.find(u8, tdoc.source, "var jw: std.json.Stringify").? + "var jw: std.json.".len);
+        const jw_ty_hov = (try hover(arena, &ws, tid, tdoc.line_index.byteOffsetToPosition(tdoc.source, jw_ty_off))).?;
+        try std.testing.expect(std.mem.find(u8, jw_ty_hov.contents.value, "test Stringify") == null);
+        try std.testing.expect(std.mem.find(u8, jw_ty_hov.contents.value, "Stringify") != null);
+
+        const begin_off: u32 = @intCast(std.mem.find(u8, tdoc.source, "try jw.beginObject();").? + "try jw.".len);
+        const begin_loc = (try definition(&ws, tid, tdoc.line_index.byteOffsetToPosition(tdoc.source, begin_off))).?;
+        try std.testing.expect(std.mem.endsWith(u8, begin_loc.uri, "/std/json/Stringify.zig"));
+    } else |_| {}
+}
+
+test "Features: error member hover (named + doc comment + ad-hoc fallback), error-set preview, and error. completion docs" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const src =
+        \\pub const DelimiterError = error{
+        \\    /// Underlying stream failed.
+        \\    ReadFailed,
+        \\    /// Delimiter exceeded buffer capacity.
+        \\    StreamTooLong,
+        \\    EndOfStream,
+        \\};
+        \\pub fn take() DelimiterError![]u8 { return error.EndOfStream; }
+        \\pub fn inferred() !void { return error.Boom; }
+        \\pub fn handle() void {
+        \\    _ = take() catch |err| switch (err) {
+        \\        error.StreamTooLong => {},
+        \\        error.
+        \\    };
+        \\}
+    ;
+    const id = try ws.openDocument("file:///tmp/err_hover_docs.zig", 1, src);
+    const doc = ws.getDoc(id);
+
+    // 1. Hover on `error.StreamTooLong` in `switch (err)`: exact member signature, type, layout, and `///` doc comment.
+    const sw_err_off: u32 = @intCast(std.mem.find(u8, src, "error.StreamTooLong =>").? + "error.".len);
+    const sw_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, sw_err_off))).?;
+    try std.testing.expect(std.mem.find(u8, sw_hov.contents.value, "DelimiterError.StreamTooLong") != null);
+    try std.testing.expect(std.mem.find(u8, sw_hov.contents.value, "error{ ...") == null);
+    try std.testing.expect(std.mem.find(u8, sw_hov.contents.value, "*Resolved*: `error{StreamTooLong}`") != null);
+    try std.testing.expect(std.mem.find(u8, sw_hov.contents.value, "*Layout*: `size =") != null);
+    try std.testing.expect(std.mem.find(u8, sw_hov.contents.value, "Delimiter exceeded buffer capacity.") != null);
+
+    // 2. Hover on `DelimiterError` itself previews its members cleanly.
+    const set_off: u32 = @intCast(std.mem.find(u8, src, "pub const DelimiterError").? + "pub const ".len);
+    const set_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, set_off))).?;
+    try std.testing.expect(std.mem.find(u8, set_hov.contents.value, "pub const DelimiterError = error{\n    ReadFailed,\n    StreamTooLong,\n    EndOfStream,\n}") != null);
+
+    // 3. Hover on ad-hoc `error.Boom` in inferred `!void` still shows `error.Boom`, type, and layout.
+    const boom_off: u32 = @intCast(std.mem.find(u8, src, "error.Boom").? + "error.".len);
+    const boom_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, boom_off))).?;
+    try std.testing.expect(std.mem.find(u8, boom_hov.contents.value, "error.Boom") != null);
+    try std.testing.expect(std.mem.find(u8, boom_hov.contents.value, "*Resolved*: `error{Boom}`") != null);
+    try std.testing.expect(std.mem.find(u8, boom_hov.contents.value, "*Layout*: `size =") != null);
+
+    // 4. `error.` completion inside `switch (err)` carries owning error set detail and member `///` doc comment.
+    const comp_off: u32 = @intCast(std.mem.find(u8, src, "        error.\n").? + "        error.".len);
+    const comp = try completion(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, comp_off), .{});
+    var saw_read_failed_doc = false;
+    for (comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "ReadFailed")) {
+            try std.testing.expectEqualStrings("DelimiterError", it.detail.?);
+            try std.testing.expect(it.documentation != null);
+            try std.testing.expect(std.mem.find(u8, it.documentation.?.value, "Underlying stream failed.") != null);
+            saw_read_failed_doc = true;
+        }
+    }
+    try std.testing.expect(saw_read_failed_doc);
+}
+
+test "Features: decltest `test Widget {}` preserves prepareCallHierarchy/outgoingCalls while not shadowing `Widget`" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const src =
+        \\test Widget {
+        \\    var w: Widget = .{};
+        \\    w.run();
+        \\}
+        \\pub const Widget = struct {
+        \\    pub fn run(self: *Widget) void { _ = self; }
+        \\};
+    ;
+    const id = try ws.openDocument("file:///tmp/decltest_ch.zig", 1, src);
+    const doc = ws.getDoc(id);
+
+    const decltest_name_off: u32 = @intCast(std.mem.find(u8, src, "test Widget").? + "test ".len);
+    const decltest_pos = doc.line_index.byteOffsetToPosition(src, decltest_name_off);
+
+    // 1. Go-to-definition on `Widget` in `test Widget` jumps to `pub const Widget`.
+    const def_loc = (try definition(&ws, id, decltest_pos)).?;
+    try std.testing.expectEqual(@as(u32, 4), def_loc.range.start.line);
+
+    // 2. Call hierarchy on `Widget` in `test Widget` still prepares the test block and finds `run()`.
+    const items = try prepareCallHierarchy(arena, &ws, id, decltest_pos);
+    try std.testing.expectEqual(@as(usize, 1), items.len);
+    try std.testing.expectEqualStrings("Widget", items[0].name);
+    try std.testing.expectEqual(Transport.SymbolKind.event, items[0].kind);
+
+    const outgoing = try outgoingCalls(arena, &ws, id, items[0].selectionRange.start);
+    try std.testing.expectEqual(@as(usize, 1), outgoing.len);
+    try std.testing.expectEqualStrings("run", outgoing[0].to.name);
+}

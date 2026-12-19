@@ -52,6 +52,9 @@ pub fn formatCleanTypeDisplay(arena: Allocator, raw: []const u8) ![]const u8 {
 }
 
 pub fn formatDeclSignature(arena: Allocator, tree: *const Ast, decl: Workspace.Decl) ![]const u8 {
+    if (Workspace.isErrorSetMember(tree, decl)) {
+        return try arena.print("error.{s}", .{try formatZigIdent(arena, decl.name)});
+    }
     switch (decl.kind) {
         .function => {
             const proto_node = if (tree.nodeTag(decl.node) == .fn_decl)
