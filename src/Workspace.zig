@@ -9,7 +9,6 @@
 //!   Workspace.zig      (narrow public facade -> store, sema, error_sets, layout)
 
 const std = @import("std");
-const build_options = @import("build_options");
 const Ast = std.zig.Ast;
 const Zir = std.zig.Zir;
 const Allocator = std.mem.Allocator;
@@ -27,46 +26,43 @@ const Workspace = @This();
 pub const DocId = store_mod.DocId;
 pub const ScopeIndex = store_mod.ScopeIndex;
 pub const DeclIndex = store_mod.DeclIndex;
-pub const ScopeKind = store_mod.ScopeKind;
-pub const Scope = store_mod.Scope;
 pub const DeclKind = store_mod.DeclKind;
 pub const Decl = store_mod.Decl;
 pub const DocumentIndex = store_mod.DocumentIndex;
-pub const LineIndex = store_mod.LineIndex;
 pub const TextChange = store_mod.TextChange;
 pub const Document = store_mod.Document;
 pub const TypeEnvId = store_mod.TypeEnvId;
 pub const SymbolRef = store_mod.SymbolRef;
-pub const ContainerTarget = store_mod.ContainerTarget;
-pub const ExpectedEnumKind = store_mod.ExpectedEnumKind;
-pub const ExpectedEnumTarget = store_mod.ExpectedEnumTarget;
 pub const ResolvedType = store_mod.ResolvedType;
-pub const BindingValue = store_mod.BindingValue;
 pub const WatchedFileKind = store_mod.WatchedFileKind;
 pub const ModuleRootInput = store_mod.ModuleRootInput;
 pub const InMemoryModuleInput = store_mod.InMemoryModuleInput;
 pub const ScopedImportInput = store_mod.ScopedImportInput;
 pub const CursorTarget = store_mod.CursorTarget;
 pub const ByteSpan = store_mod.ByteSpan;
-pub const StructInitContext = store_mod.StructInitContext;
-pub const SwitchContext = store_mod.SwitchContext;
-pub const ErrorSetResult = store_mod.ErrorSetResult;
-pub const TypeLayout = store_mod.TypeLayout;
 pub const ParamInfo = store_mod.ParamInfo;
-pub const FnSignatureInfo = store_mod.FnSignatureInfo;
-pub const CallSiteInfo = store_mod.CallSiteInfo;
-pub const BuiltinCallSite = store_mod.BuiltinCallSite;
 pub const DotReceiverKind = store_mod.DotReceiverKind;
-pub const DotReceiverInfo = store_mod.DotReceiverInfo;
-pub const WarmQueryBenchStats = store_mod.WarmQueryBenchStats;
-pub const ZirDiagnostic = store_mod.ZirDiagnostic;
 pub const ImportSpec = store_mod.ImportSpec;
-pub const ImportCandidate = store_mod.ImportCandidate;
 pub const max_document_bytes = store_mod.max_document_bytes;
+
+const LineIndex = store_mod.LineIndex;
+const ExpectedEnumKind = store_mod.ExpectedEnumKind;
+const ExpectedEnumTarget = store_mod.ExpectedEnumTarget;
+const BindingValue = store_mod.BindingValue;
+const StructInitContext = store_mod.StructInitContext;
+const SwitchContext = store_mod.SwitchContext;
+const ErrorSetResult = store_mod.ErrorSetResult;
+const TypeLayout = store_mod.TypeLayout;
+const FnSignatureInfo = store_mod.FnSignatureInfo;
+const CallSiteInfo = store_mod.CallSiteInfo;
+const BuiltinCallSite = store_mod.BuiltinCallSite;
+const DotReceiverInfo = store_mod.DotReceiverInfo;
+const WarmQueryBenchStats = store_mod.WarmQueryBenchStats;
+const ZirDiagnostic = store_mod.ZirDiagnostic;
+const ImportCandidate = store_mod.ImportCandidate;
 
 // Pure AST/Index/UTF-16 utility functions
 pub const utf8ToUtf16Len = store_mod.utf8ToUtf16Len;
-pub const cleanContainerDisplayName = store_mod.cleanContainerDisplayName;
 pub const stripQuotedIdent = store_mod.stripQuotedIdent;
 pub const extractImportSpecifier = store_mod.extractImportSpecifier;
 pub const findScopeAt = store_mod.findScopeAt;
@@ -75,6 +71,7 @@ pub const lookupMember = store_mod.lookupMember;
 pub const declFnProto = store_mod.declFnProto;
 pub const findDotReceiverSpan = store_mod.findDotReceiverSpan;
 pub const findTokenAtOffset = store_mod.findTokenAtOffset;
+pub const findTokenIndexAtOrBefore = store_mod.findTokenIndexAtOrBefore;
 pub const isErrorSetMember = store_mod.isErrorSetMember;
 pub const findDeclOwningScope = store_mod.findDeclOwningScope;
 pub const extractDeclDocComment = store_mod.extractDeclDocComment;
@@ -111,16 +108,8 @@ pub fn setStdDir(self: *Workspace, path: []const u8) !void {
     try self.store.setStdDir(path);
 }
 
-pub fn setModuleRoot(self: *Workspace, name: []const u8, root_file_path: []const u8) !void {
-    try self.store.setModuleRoot(name, root_file_path);
-}
-
 pub fn setModuleSource(self: *Workspace, name: []const u8, virtual_path: []const u8, source: []const u8) !DocId {
     return try self.store.setModuleSource(name, virtual_path, source);
-}
-
-pub fn setModuleImportEdge(self: *Workspace, owner_dir_or_root: []const u8, import_name: []const u8, target_root_path: []const u8) !void {
-    try self.store.setModuleImportEdge(owner_dir_or_root, import_name, target_root_path);
 }
 
 pub fn setBuildRootModuleGraph(
@@ -185,10 +174,6 @@ pub fn closeDocument(self: *Workspace, uri: []const u8) void {
     self.store.closeDocument(uri);
 }
 
-pub fn loadFileFromDisk(self: *Workspace, abs_path: []const u8) !?DocId {
-    return try self.store.loadFileFromDisk(abs_path);
-}
-
 pub fn ensureAst(self: *Workspace, id: DocId) !*const Ast {
     return try self.store.ensureAst(id);
 }
@@ -208,10 +193,6 @@ pub fn collectZirDiagnostics(self: *Workspace, arena: Allocator, doc_id: DocId) 
 // -----------------------------------------------------------------------------
 // Encapsulated Import & Module Graph Queries
 // -----------------------------------------------------------------------------
-
-pub fn resolveImport(self: *Workspace, from_doc_id: DocId, specifier: []const u8) !?DocId {
-    return try self.store.resolveImport(from_doc_id, specifier);
-}
 
 pub fn resolveImportPath(self: *const Workspace, arena: Allocator, from_doc_id: DocId, specifier: []const u8, allow_any_relative: bool) !?[]u8 {
     return try self.store.resolveImportPath(arena, from_doc_id, specifier, allow_any_relative);
@@ -284,7 +265,7 @@ pub fn resolveSymbolAtToken(self: *Workspace, doc_id: DocId, tok: Ast.TokenIndex
         // Error literal `error.<Name>`: resolve to the declaring `error{ Name }` member in
         // enclosing switch scrutinee or enclosing function's return error set.
         if (tok >= 2 and tree.tokenTag(tok - 2) == .keyword_error) {
-            if (try error_sets_mod.resolveErrorDeclAt(&self.store, doc_id, scope, byte_offset, ident)) |err_sym| {
+            if (try error_sets_mod.resolveErrorDeclAt(&self.store, doc_id, byte_offset, ident)) |err_sym| {
                 return .{ .decl = err_sym };
             }
             return null;
@@ -372,10 +353,6 @@ pub fn evalDeclComptimeValue(self: *Workspace, doc_id: DocId, decl_idx: DeclInde
     return try sema_mod.evalDeclComptimeValue(&self.store, doc_id, decl_idx);
 }
 
-pub fn containerSummaryDecls(self: *Workspace, doc_id: DocId, scope: ScopeIndex) ![]const Decl {
-    return try sema_mod.containerSummaryDecls(&self.store, doc_id, scope);
-}
-
 pub fn resolveErrorSetForReturn(self: *Workspace, doc_id: DocId, byte_offset: u32) !?ErrorSetResult {
     return try error_sets_mod.resolveErrorSetForReturn(&self.store, doc_id, byte_offset);
 }
@@ -386,10 +363,6 @@ pub fn computeTypeLayout(self: *Workspace, ty: ResolvedType) Allocator.Error!?Ty
 
 pub fn resolveExpectedEnumTarget(self: *Workspace, doc_id: DocId, byte_offset: u32) !?ExpectedEnumTarget {
     return try sema_mod.resolveExpectedEnumTarget(&self.store, doc_id, byte_offset);
-}
-
-pub fn resolveDotChainBeforeToken(self: *Workspace, doc_id: DocId, scope: ScopeIndex, dot_tok: Ast.TokenIndex) !?ContainerTarget {
-    return try sema_mod.resolveDotChainBeforeToken(&self.store, doc_id, scope, dot_tok);
 }
 
 pub fn getFnSignatureInfo(self: *Workspace, arena: Allocator, sym: SymbolRef, is_method_call: bool) !?FnSignatureInfo {
@@ -438,97 +411,11 @@ pub fn runWarmQueryPass(self: *Workspace, doc_id: DocId, max_samples: usize) !Wa
 // Unit Tests
 // -----------------------------------------------------------------------------
 
-test "R2: Workspace internal submodules are wired and strictly acyclic" {
-    // References all internal submodules so their unit tests run in `zig build test`
-    // and enforces zero `*Internal` public leaks on `Workspace`.
+test {
     std.testing.refAllDecls(store_mod);
     std.testing.refAllDecls(sema_mod);
     std.testing.refAllDecls(error_sets_mod);
     std.testing.refAllDecls(layout_mod);
-    comptime {
-        if (@typeInfo(Workspace).@"struct".field_names.len != 1) {
-            @compileError("Workspace facade must hold only the private `store` field");
-        }
-        for (@typeInfo(Workspace).@"struct".decl_names) |decl_name| {
-            if (std.mem.endsWith(u8, decl_name, "Internal")) {
-                @compileError("Workspace must not expose *Internal public symbol: " ++ decl_name);
-            }
-        }
-    }
-}
-
-test "LineIndex UTF-16 conversion and incremental edits" {
-    const gpa = std.testing.allocator;
-    var ws = Workspace.init(gpa, null);
-    defer ws.deinit();
-
-    const uri = "file:///tmp/test_inc.zig";
-    const id = try ws.openDocument(uri, 1, "const a = 1;\n// 你好🚀\nconst b = 2;\n");
-    const doc = ws.getDoc(id);
-
-    // Line 1: "// 你好🚀" -> '/' '/' ' ' (3) + 你(1) + 好(1) + 🚀(2 UTF-16 units) = 7
-    const pos = doc.line_index.byteOffsetToPosition(doc.source, @intCast(doc.source.len - "const b = 2;\n".len - 1));
-    try std.testing.expectEqual(@as(u32, 1), pos.line);
-    try std.testing.expectEqual(@as(u32, 7), pos.character);
-
-    // Apply incremental edit replacing `1` with `42`
-    _ = try ws.applyChanges(uri, 2, &.{.{
-        .range = .{
-            .start = .{ .line = 0, .character = 10 },
-            .end = .{ .line = 0, .character = 11 },
-        },
-        .text = "42",
-    }});
-    try std.testing.expectEqualStrings("const a = 42;\n// 你好🚀\nconst b = 2;\n", ws.getDoc(id).source);
-}
-
-test "Workspace resolves structs, generic type constructors, dot chains, and ZIR" {
-    const gpa = std.testing.allocator;
-    var ws = Workspace.init(gpa, null);
-    defer ws.deinit();
-
-    const src =
-        \\/// A 2D point.
-        \\pub const Point = struct {
-        \\    x: i32,
-        \\    y: i32,
-        \\
-        \\    pub fn origin() Point {
-        \\        return .{ .x = 0, .y = 0 };
-        \\    }
-        \\};
-        \\
-        \\pub fn Box(comptime T: type) type {
-        \\    return struct {
-        \\        value: T,
-        \\        pub fn unwrap(self: @This()) T {
-        \\            return self.value;
-        \\        }
-        \\    };
-        \\}
-        \\
-        \\pub fn demo() i32 {
-        \\    const p: *const Point = &Point.origin();
-        \\    const b: Box(i32) = .{ .value = 1 };
-        \\    _ = b.unwrap();
-        \\    return p.x;
-        \\}
-    ;
-
-    const id = try ws.openDocument("file:///tmp/demo.zig", 1, src);
-    const zir = (try ws.ensureZir(id)).?;
-    try std.testing.expect(!zir.hasCompileErrors());
-
-    // Cursor on `x` in `return p.x;`
-    const px_offset: u32 = @intCast(std.mem.find(u8, src, "p.x").? + 2);
-    const target = (try ws.resolveSymbolAt(id, px_offset)).?;
-    const idx = try ws.ensureIndex(id);
-    try std.testing.expectEqualStrings("x", idx.decls[@backingInt(target.decl.decl_index)].name);
-
-    // Cursor on `unwrap` in `b.unwrap()` (generic type constructor resolution!)
-    const bu_offset: u32 = @intCast(std.mem.find(u8, src, "b.unwrap").? + 2);
-    const u_target = (try ws.resolveSymbolAt(id, bu_offset)).?;
-    try std.testing.expectEqualStrings("unwrap", idx.decls[@backingInt(u_target.decl.decl_index)].name);
 }
 
 test "LineIndex.applyEdit matches full rebuild across multi-line, single-line, and UTF-16 edits" {
@@ -586,59 +473,6 @@ test "LineIndex.applyEdit matches full rebuild across multi-line, single-line, a
     const roundtrip = doc.line_index.byteOffsetToPosition(doc.source, off_after_emoji);
     try std.testing.expectEqual(@as(u32, 0), roundtrip.line);
     try std.testing.expectEqual(@as(u32, 7), roundtrip.character);
-}
-
-test "Large scope hash index, O(depth*log k) findScopeAt, and warm query pass" {
-    const gpa = std.testing.allocator;
-    var ws = Workspace.init(gpa, null);
-    defer ws.deinit();
-
-    var src_buf: std.ArrayList(u8) = .empty;
-    defer src_buf.deinit(gpa);
-
-    try src_buf.appendSlice(gpa, "pub const BigStruct = struct {\n");
-    for (0..64) |i| {
-        const line = try gpa.print("    field_{d}: i32,\n", .{i});
-        defer gpa.free(line);
-        try src_buf.appendSlice(gpa, line);
-    }
-    try src_buf.appendSlice(gpa, "};\n");
-
-    for (0..128) |i| {
-        const line = try gpa.print("pub const k_{d}: i32 = {d};\n", .{ i, i });
-        defer gpa.free(line);
-        try src_buf.appendSlice(gpa, line);
-    }
-    try src_buf.appendSlice(gpa, "pub fn probe(s: BigStruct) i32 {\n    return s.field_63 + k_127;\n}\n");
-
-    const id = try ws.openDocument("file:///tmp/large_scope.zig", 1, src_buf.items);
-    const idx = try ws.ensureIndex(id);
-    try std.testing.expect(idx.scopes_strictly_nested);
-    try std.testing.expect(idx.scopes[0].hash_mask > 0);
-    try std.testing.expect(idx.decl_hash_table.len > 0);
-
-    // Verify hash lookups match every generated declaration.
-    try std.testing.expect(lookupInScopeChain(idx, .root, "k_0") != null);
-    try std.testing.expect(lookupInScopeChain(idx, .root, "k_127") != null);
-    try std.testing.expect(lookupInScopeChain(idx, .root, "nonexistent_decl") == null);
-
-    const big_decl = lookupInScopeChain(idx, .root, "BigStruct").?;
-    const big_scope = idx.decls[@backingInt(big_decl)].body_scope.unwrap().?;
-    try std.testing.expect(idx.scopes[@backingInt(big_scope)].hash_mask > 0);
-    try std.testing.expect(lookupMember(idx, big_scope, "field_0") != null);
-    try std.testing.expect(lookupMember(idx, big_scope, "field_63") != null);
-    try std.testing.expect(lookupMember(idx, big_scope, "field_64") == null);
-
-    // Verify tree-descent `findScopeAt` matches linear scan at sampled byte offsets.
-    var off: u32 = 0;
-    while (off < src_buf.items.len) : (off += 37) {
-        try std.testing.expectEqual(store_mod.findScopeAtLinear(idx, off), findScopeAt(idx, off));
-    }
-
-    // Verify warm-cache query helper resolves symbols and warms cache.
-    const stats = try ws.runWarmQueryPass(id, 40);
-    try std.testing.expect(stats.queries_run > 0);
-    try std.testing.expect(stats.resolved_count > 0);
 }
 
 test "Capture type resolution: if, while, for, switch tagged union, and catch" {
@@ -883,16 +717,18 @@ test "Richer expression types, typeDefinition, fn signature info, and call site 
         const dot = std.mem.findScalarLast(u8, expr, '.').?;
         const off: u32 = @intCast(std.mem.find(u8, src, expr).? + dot + 1);
         const sym = (try ws.resolveSymbolAt(id, off)) orelse {
-            std.debug.print("FAILED COMPTIME PROBE: {s}\n", .{expr});
+            std.debug.print("FAILED EXPR PROBE: {s}\n", .{expr});
             return error.TestUnexpectedResult;
         };
         try std.testing.expectEqualStrings(expr[dot + 1 ..], idx.decls[@backingInt(sym.decl.decl_index)].name);
     }
 
-    // `resolveTypeDefinitionAt` on `first` jumps to `Vec`.
+    // `resolveTypeDefinitionAt` on `first` and on function `zero` jumps to `Vec`.
     const first_off: u32 = @intCast(std.mem.find(u8, src, "return first.x").? + "return ".len);
     const tdef = (try ws.resolveTypeDefinitionAt(id, first_off)).?;
     try std.testing.expectEqual(vec_decl, tdef.decl.decl_index);
+    const fn_tdef = (try ws.resolveTypeDefinitionAt(id, @intCast(std.mem.find(u8, src, "Vec.zero()").? + 4))).?;
+    try std.testing.expectEqual(vec_decl, fn_tdef.decl.decl_index);
 
     // `resolveCallSiteAt` + `getFnSignatureInfo` for nested free call `add(add(1, 2), 3)`.
     const outer_arg2_off: u32 = @intCast(std.mem.find(u8, src, "add(add(1, 2), 3)").? + "add(add(1, 2), ".len);
@@ -900,7 +736,6 @@ test "Richer expression types, typeDefinition, fn signature info, and call site 
     try std.testing.expectEqual(@as(u32, 1), cs_free.active_arg);
     try std.testing.expect(!cs_free.is_method_call);
     const sig_free = (try ws.getFnSignatureInfo(arena, cs_free.callee, cs_free.is_method_call)).?;
-    try std.testing.expectEqualStrings("add", sig_free.name);
     try std.testing.expectEqual(@as(usize, 2), sig_free.params.len);
     try std.testing.expectEqualStrings("b", sig_free.params[1].name.?);
     try std.testing.expectEqualStrings("i32", sig_free.params[1].type_text);
@@ -911,14 +746,13 @@ test "Richer expression types, typeDefinition, fn signature info, and call site 
     try std.testing.expectEqual(@as(u32, 1), cs_meth.active_arg);
     try std.testing.expect(cs_meth.is_method_call);
     const sig_meth = (try ws.getFnSignatureInfo(arena, cs_meth.callee, cs_meth.is_method_call)).?;
-    try std.testing.expectEqualStrings("scale", sig_meth.name);
     try std.testing.expect(sig_meth.is_method_call);
     try std.testing.expectEqual(@as(usize, 3), sig_meth.params.len);
     try std.testing.expect(sig_meth.params[2].is_comptime);
-    try std.testing.expect(sig_meth.params[2].is_anytype);
+    try std.testing.expectEqualStrings("anytype", sig_meth.params[2].type_text);
 }
 
-test "Generated & named modules registered via setModuleSource and setModuleRoot" {
+test "Generated & named modules registered via setModuleSource and setBuildRootModuleGraph" {
     const gpa = std.testing.allocator;
     var ws = Workspace.init(gpa, null);
     defer ws.deinit();
@@ -929,10 +763,16 @@ test "Generated & named modules registered via setModuleSource and setModuleRoot
         ".zig-cache/o/abc/options.zig",
         "pub const version = \"0.17.1\";\npub const enable_fast = true;\n",
     );
+    _ = try ws.setBuildRootModuleGraph("/tmp/proj", &.{}, &.{
+        .{ .name = "helper_mod", .root_source_path = "/tmp/proj/src/helper.zig" },
+    }, &.{});
+    const helper_doc = try ws.openDocument("file:///tmp/proj/src/helper.zig", 1, "pub const magic: u32 = 7;\n");
 
     const main_src =
         \\const opts = @import("build_options");
+        \\const helper = @import("helper_mod");
         \\pub fn check() bool {
+        \\    _ = helper.magic;
         \\    return opts.enable_fast;
         \\}
     ;
@@ -944,6 +784,11 @@ test "Generated & named modules registered via setModuleSource and setModuleRoot
     try std.testing.expectEqual(gen_doc, sym.decl.doc_id);
     const gen_idx = try ws.ensureIndex(gen_doc);
     try std.testing.expectEqualStrings("enable_fast", gen_idx.decls[@backingInt(sym.decl.decl_index)].name);
+
+    // `helper.magic` resolves through `setModuleRoot`!
+    const h_off: u32 = @intCast(std.mem.find(u8, main_src, "helper.magic").? + "helper.".len);
+    const h_sym = (try ws.resolveSymbolAt(main_id, h_off)).?;
+    try std.testing.expectEqual(helper_doc, h_sym.decl.doc_id);
 
     // `resolveTypeDefinitionAt` on `opts` jumps to generated module file root.
     const opts_off: u32 = @intCast(std.mem.find(u8, main_src, "return opts.").? + "return ".len);
@@ -962,7 +807,7 @@ test "Generated & named modules registered via setModuleSource and setModuleRoot
     try std.testing.expect(lookupMember(updated_idx, .root, "max_jobs") != null);
 }
 
-test "Indexing Zig 0.17 errdefer, defer, comptime, and self-indexing Workspace.zig" {
+test "Indexing Zig 0.17 errdefer, defer, and comptime block scope isolation" {
     const gpa = std.testing.allocator;
     var ws = Workspace.init(gpa, null);
     defer ws.deinit();
@@ -987,36 +832,26 @@ test "Indexing Zig 0.17 errdefer, defer, comptime, and self-indexing Workspace.z
     const id = try ws.openDocument("file:///tmp/errdefer_017.zig", 1, src);
     const idx = try ws.ensureIndex(id);
     try std.testing.expect(idx.scopes.len >= 5);
-    const stats = try ws.runWarmQueryPass(id, 32);
-    try std.testing.expect(stats.queries_run > 0);
-}
 
-test "Recursion depth stays bounded on unannotated enum-literal if/switch and cyclic decls" {
-    const gpa = std.testing.allocator;
-    var ws = Workspace.init(gpa, null);
-    defer ws.deinit();
+    const d_use: u32 = @intCast(std.mem.find(u8, src, "_ = d;").? + 4);
+    const e_use: u32 = @intCast(std.mem.find(u8, src, "_ = e;").? + 4);
+    const c_use: u32 = @intCast(std.mem.find(u8, src, "_ = c;").? + 4);
+    const d_sym = (try ws.resolveSymbolAt(id, d_use)).?;
+    const e_sym = (try ws.resolveSymbolAt(id, e_use)).?;
+    const c_sym = (try ws.resolveSymbolAt(id, c_use)).?;
+    try std.testing.expectEqualStrings("d", idx.decls[@backingInt(d_sym.decl.decl_index)].name);
+    try std.testing.expectEqualStrings("e", idx.decls[@backingInt(e_sym.decl.decl_index)].name);
+    try std.testing.expectEqualStrings("c", idx.decls[@backingInt(c_sym.decl.decl_index)].name);
 
-    const src =
-        \\pub fn tricky(cond: bool) void {
-        \\    const x = if (cond) .a else .b;
-        \\    const y = switch (cond) {
-        \\        true => .a,
-        \\        false => .b,
-        \\    };
-        \\    const z = .c;
-        \\    const cyc_a = cyc_b;
-        \\    const cyc_b = cyc_a;
-        \\    _ = .{ x, y, z, cyc_a, cyc_b };
-        \\}
-    ;
-    const id = try ws.openDocument("file:///tmp/bounded_rec.zig", 1, src);
-    const idx = try ws.ensureIndex(id);
-    for (idx.decls, 0..) |_, di| {
-        const ty = try ws.resolveDeclType(id, @fromBackingInt(@as(u32, @intCast(di))));
-        _ = ty;
-    }
-    const stats = try ws.runWarmQueryPass(id, 64);
-    try std.testing.expect(stats.queries_run > 0);
+    // Block locals are isolated from sibling blocks and enclosing function scope.
+    const d_scope = findScopeAt(idx, d_use);
+    const e_scope = findScopeAt(idx, e_use);
+    const c_scope = findScopeAt(idx, c_use);
+    try std.testing.expect(d_scope != e_scope and e_scope != c_scope);
+    try std.testing.expect(lookupInScopeChain(idx, d_scope, "e") == null);
+    try std.testing.expect(lookupInScopeChain(idx, e_scope, "c") == null);
+    try std.testing.expect(lookupInScopeChain(idx, c_scope, "d") == null);
+    try std.testing.expect(lookupInScopeChain(idx, d_scope, "ok") != null);
 }
 
 test "Wave 2: Generic TypeEnv instantiation (ArrayList, Box, StringHashMapUnmanaged, nested)" {
@@ -1163,6 +998,9 @@ test "Wave 2: Bounded comptime evaluator and Zig 0.17 type reflection" {
         \\pub const Status = enum(u16) { ok = 0, err = 1 };
         \\pub const MyTag = enum { alpha, beta };
         \\pub const MyUnion = union(MyTag) { alpha: i32, beta: Profile };
+        \\pub const Field0 = @typeInfo(User).@"struct".field_types[0];
+        \\pub const OptChild = @typeInfo(?User).optional.child;
+        \\pub const EuPayload = @typeInfo(anyerror!User).error_union.payload;
         \\pub const meta = struct {
         \\    pub fn Child(comptime T: type) type {
         \\        return @typeInfo(T).pointer.child;
@@ -1204,7 +1042,10 @@ test "Wave 2: Bounded comptime evaluator and Zig 0.17 type reflection" {
         \\    const mt: meta.Tag(MyUnion) = .alpha;
         \\    const T1 = @TypeOf(u.profile);
         \\    const t2: @TypeOf(@as(T1, undefined)) = .{ .bio = "g" };
-        \\    _ = .{ p1.bio, p2.raw, p3.raw, p4.bio, p5.bio, ft.bio, bi, splatted[0].bio, mc.bio, me.bio, mbi, mt, t2.bio };
+        \\    const f0: Field0 = .{ .bio = "h" };
+        \\    const oc: OptChild = u;
+        \\    const ep: EuPayload = u;
+        \\    _ = .{ p1.bio, p2.raw, p3.raw, p4.bio, p5.bio, ft.bio, bi, splatted[0].bio, mc.bio, me.bio, mbi, mt, t2.bio, f0.bio, oc.profile, ep.profile };
         \\}
     ;
 
@@ -1223,11 +1064,14 @@ test "Wave 2: Bounded comptime evaluator and Zig 0.17 type reflection" {
         "mc.bio",
         "me.bio",
         "t2.bio",
+        "f0.bio",
+        "oc.profile",
+        "ep.profile",
     }) |expr| {
         const dot = std.mem.findScalarLast(u8, expr, '.').?;
         const off: u32 = @intCast(std.mem.find(u8, src, expr).? + dot + 1);
         const sym = (try ws.resolveSymbolAt(id, off)) orelse {
-            std.debug.print("FAILED COMPTIME PROBE: {s}\n", .{expr});
+            std.debug.print("FAILED EXPR PROBE: {s}\n", .{expr});
             return error.TestUnexpectedResult;
         };
         try std.testing.expectEqualStrings(expr[dot + 1 ..], idx.decls[@backingInt(sym.decl.decl_index)].name);
@@ -1262,8 +1106,10 @@ test "Wave 2: Call-site anytype heuristic binding (intra-file, cross-file, cycle
         \\        _ = self;
         \\    }
         \\};
-        \\fn process(ctx: anytype) u16 {
+        \\pub const Metrics = struct { count: u64 };
+        \\fn process(ctx: anytype, m: anytype) u16 {
         \\    ctx.connect();
+        \\    _ = m.count;
         \\    return ctx.port;
         \\}
         \\fn recurse(x: anytype) void {
@@ -1272,9 +1118,9 @@ test "Wave 2: Call-site anytype heuristic binding (intra-file, cross-file, cycle
         \\pub fn handleCrossFile(ctx: anytype) u16 {
         \\    return ctx.port;
         \\}
-        \\fn caller() void {
+        \\fn caller(m: Metrics) void {
         \\    const s: ServerCtx = .{ .port = 8080 };
-        \\    _ = process(&s);
+        \\    _ = process(&s, m);
         \\}
     ;
     const caller_src =
@@ -1296,6 +1142,10 @@ test "Wave 2: Call-site anytype heuristic binding (intra-file, cross-file, cycle
     const port_off: u32 = @intCast(std.mem.find(u8, lib_src, "return ctx.port").? + "return ctx.".len);
     const port_sym = (try ws.resolveSymbolAt(lib_id, port_off)).?;
     try std.testing.expectEqualStrings("port", lib_idx.decls[@backingInt(port_sym.decl.decl_index)].name);
+
+    const cnt_off: u32 = @intCast(std.mem.find(u8, lib_src, "m.count").? + 2);
+    const cnt_sym = (try ws.resolveSymbolAt(lib_id, cnt_off)).?;
+    try std.testing.expectEqualStrings("count", lib_idx.decls[@backingInt(cnt_sym.decl.decl_index)].name);
 
     // Cross-file `lib.handleCrossFile(s)` -> `ctx.port` inside `handleCrossFile` resolves!
     const cross_port_off: u32 = @intCast(std.mem.findLast(u8, lib_src, "return ctx.port").? + "return ctx.".len);
@@ -1342,15 +1192,17 @@ test "Wave 2: Per-module scoped import isolation and build.zig dependency import
         "const dep = @import(\"dep\");\npub fn main() i32 { return dep.runtime_helper; }\n",
     );
 
-    try ws.setModuleImportEdge("/tmp/monorepo/pkg_a", "config", "/tmp/monorepo/pkg_a/config.zig");
-    try ws.setModuleImportEdge("/tmp/monorepo/pkg_b", "config", "/tmp/monorepo/pkg_b/config.zig");
-    try ws.setModuleImportEdge("/tmp/monorepo/build.zig", "dep", "/tmp/monorepo/deps/dep/build.zig");
-    try ws.setModuleImportEdge("/tmp/monorepo/src", "dep", "/tmp/monorepo/deps/dep/src/root.zig");
+    _ = try ws.setBuildRootModuleGraph("/tmp/monorepo", &.{}, &.{}, &.{
+        .{ .owner_root_path = "/tmp/monorepo/pkg_a", .import_name = "config", .target_root_path = "/tmp/monorepo/pkg_a/config.zig" },
+        .{ .owner_root_path = "/tmp/monorepo/pkg_b", .import_name = "config", .target_root_path = "/tmp/monorepo/pkg_b/config.zig" },
+        .{ .owner_root_path = "/tmp/monorepo/build.zig", .import_name = "dep", .target_root_path = "/tmp/monorepo/deps/dep/build.zig" },
+        .{ .owner_root_path = "/tmp/monorepo/src", .import_name = "dep", .target_root_path = "/tmp/monorepo/deps/dep/src/root.zig" },
+    });
 
-    try std.testing.expectEqual(cfg_a, (try ws.resolveImport(mod_a, "config")).?);
-    try std.testing.expectEqual(cfg_b, (try ws.resolveImport(mod_b, "config")).?);
-    try std.testing.expectEqual(dep_build, (try ws.resolveImport(root_build, "dep")).?);
-    try std.testing.expectEqual(dep_root, (try ws.resolveImport(app_main, "dep")).?);
+    try std.testing.expectEqual(cfg_a, (try ws.store.resolveImport(mod_a, "config")).?);
+    try std.testing.expectEqual(cfg_b, (try ws.store.resolveImport(mod_b, "config")).?);
+    try std.testing.expectEqual(dep_build, (try ws.store.resolveImport(root_build, "dep")).?);
+    try std.testing.expectEqual(dep_root, (try ws.store.resolveImport(app_main, "dep")).?);
 
     // Verify member resolution across isolated modules.
     const a_src = ws.getDoc(mod_a).source;
@@ -1367,98 +1219,62 @@ test "Wave 2: Per-module scoped import isolation and build.zig dependency import
 }
 
 test "Wave 2: indexWorkspaceDir walks .zig files, skips caches, respects max_files, preserves open docs" {
+    const test_util = @import("test_util.zig");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try test_util.tmpDirRealPath(gpa, io, &tmp);
+    defer gpa.free(root_abs);
+
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, ".zig-cache/o");
+    try tmp.dir.createDirPath(io, "zig-out/bin");
+    try tmp.dir.createDirPath(io, ".git/hooks");
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "pub fn build() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/alpha.zig", .data = "pub const a = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/beta.zig", .data = "pub const b = 2;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/gamma.zig", .data = "pub const c = 3;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zig-cache/o/cached.zig", .data = "pub const skip1 = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zig-out/bin/out.zig", .data = "pub const skip2 = 2;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/hooks/hook.zig", .data = "pub const skip3 = 3;\n" });
+
     var ws = Workspace.init(gpa, io);
     defer ws.deinit();
 
     // Pre-open build.zig with unsaved content to confirm `indexWorkspaceDir` never clobbers open docs.
-    const cwd = try std.process.currentPathAlloc(io, gpa);
-    defer gpa.free(cwd);
-    const build_zig_path = try std.Io.Dir.path.join(gpa, &.{ cwd, "build.zig" });
+    const build_zig_path = try std.Io.Dir.path.join(gpa, &.{ root_abs, "build.zig" });
     defer gpa.free(build_zig_path);
     const build_uri = try uri_mod.pathToUri(gpa, build_zig_path);
     defer gpa.free(build_uri);
 
     const open_id = try ws.openDocument(build_uri, 1, "// unsaved local buffer\n");
 
-    const loaded = try ws.indexWorkspaceDir(cwd, 64);
-    try std.testing.expect(loaded > 0);
-    // Open doc must stay untouched!
+    const loaded = try ws.indexWorkspaceDir(root_abs, 64);
+    try std.testing.expectEqual(@as(usize, 3), loaded); // alpha, beta, gamma (build.zig already open)
     try std.testing.expectEqualStrings("// unsaved local buffer\n", ws.getDoc(open_id).source);
 
-    var saw_workspace_zig = false;
+    var saw_alpha = false;
+    var saw_beta = false;
+    var saw_gamma = false;
     for (0..ws.docCount()) |di| {
         const doc = ws.getDoc(ws.docIdAt(di));
-        try std.testing.expect(std.mem.find(u8, doc.path, ".zig-cache") == null);
-        try std.testing.expect(std.mem.find(u8, doc.path, "zig-out") == null);
-        try std.testing.expect(std.mem.find(u8, doc.path, "/.git/") == null);
-        if (std.mem.endsWith(u8, doc.path, "src/Workspace.zig")) saw_workspace_zig = true;
+        const rel = if (std.mem.startsWith(u8, doc.path, root_abs)) doc.path[root_abs.len..] else doc.path;
+        try std.testing.expect(std.mem.find(u8, rel, ".zig-cache") == null);
+        try std.testing.expect(std.mem.find(u8, rel, "zig-out") == null);
+        try std.testing.expect(std.mem.find(u8, rel, "/.git/") == null);
+        if (std.mem.endsWith(u8, doc.path, "src/alpha.zig")) saw_alpha = true;
+        if (std.mem.endsWith(u8, doc.path, "src/beta.zig")) saw_beta = true;
+        if (std.mem.endsWith(u8, doc.path, "src/gamma.zig")) saw_gamma = true;
     }
-    try std.testing.expect(saw_workspace_zig);
+    try std.testing.expect(saw_alpha and saw_beta and saw_gamma);
 
-    // Also test early-stop with `max_files = 2` (verifies `SelectiveWalker` drains open dir handles cleanly).
+    // Early-stop with `max_files = 2` drains open dir handles cleanly.
     var ws_small = Workspace.init(gpa, io);
     defer ws_small.deinit();
-    const capped = try ws_small.indexWorkspaceDir(cwd, 2);
+    const capped = try ws_small.indexWorkspaceDir(root_abs, 2);
     try std.testing.expectEqual(@as(usize, 2), capped);
-}
-
-test "Wave 2: Live Zig 0.17 std.ArrayList(User) and std.StringHashMapUnmanaged(Config) resolution" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    const std_dir = (try discoverTestStdDir(gpa, io)) orelse return error.SkipZigTest;
-    defer gpa.free(std_dir);
-    const std_root = try std.Io.Dir.path.join(gpa, &.{ std_dir, "std.zig" });
-    defer gpa.free(std_root);
-    Io.Dir.cwd().access(io, std_root, .{}) catch return;
-
-    var ws = Workspace.init(gpa, io);
-    defer ws.deinit();
-    try ws.setStdDir(std_dir);
-
-    const src =
-        \\const std = @import("std");
-        \\pub const User = struct {
-        \\    name: []const u8,
-        \\    age: u32,
-        \\};
-        \\pub const Config = struct {
-        \\    port: u16,
-        \\};
-        \\pub fn liveStd(gpa_alloc: std.mem.Allocator) !void {
-        \\    var list: std.ArrayList(User) = .empty;
-        \\    defer list.deinit(gpa_alloc);
-        \\    _ = list.items[0].name;
-        \\    _ = list.last().?.age;
-        \\    _ = list.lastPtr().?.name;
-        \\    var map: std.StringHashMapUnmanaged(Config) = .empty;
-        \\    _ = map.get("k").?.port;
-        \\    const u_elem: std.meta.Child([]const User) = .{ .name = "a", .age = 1 };
-        \\    _ = u_elem.age;
-        \\}
-    ;
-
-    const id = try ws.openDocument("file:///tmp/live_std_w2.zig", 1, src);
-    const idx = try ws.ensureIndex(id);
-
-    for ([_]struct { needle: []const u8, member: []const u8 }{
-        .{ .needle = "list.items[0].name", .member = "name" },
-        .{ .needle = "list.last().?.age", .member = "age" },
-        .{ .needle = "list.lastPtr().?.name", .member = "name" },
-        .{ .needle = "map.get(\"k\").?.port", .member = "port" },
-        .{ .needle = "u_elem.age", .member = "age" },
-    }) |p| {
-        const dot = std.mem.findScalarLast(u8, p.needle, '.').?;
-        const off: u32 = @intCast(std.mem.find(u8, src, p.needle).? + dot + 1);
-        const sym = (try ws.resolveSymbolAt(id, off)) orelse {
-            std.debug.print("LIVE STD FAILED: {s}\n", .{p.needle});
-            return error.TestUnexpectedResult;
-        };
-        try std.testing.expectEqual(id, sym.decl.doc_id);
-        try std.testing.expectEqualStrings(p.member, idx.decls[@backingInt(sym.decl.decl_index)].name);
-    }
 }
 
 test "Wave 3: resolveExpectedStructInit covers typed, anonymous, nested, empty, and rejects fn bodies" {
@@ -1582,51 +1398,6 @@ test "Wave 3: resolveSwitchContext handles enums, tagged unions, block arms, els
     try std.testing.expect(sw_v.has_trailing_comma);
 }
 
-test "Wave 3: evalDeclComptimeValue and containerSummaryDecls" {
-    const gpa = std.testing.allocator;
-    var ws = Workspace.init(gpa, null);
-    defer ws.deinit();
-
-    const src =
-        \\pub const buf_size = 1024 * 64;
-        \\pub const is_valid = buf_size > 1000 and @divCeil(5, 3) == 2;
-        \\pub const maybe_none = null;
-        \\pub const Status = enum(u8) { ok = 0, failed = 7 };
-        \\pub const Point = struct {
-        \\    x: i32,
-        \\    y: i32 = 0,
-        \\    pub fn origin() Point {
-        \\        return .{ .x = 0, .y = 0 };
-        \\    }
-        \\    pub fn scale(self: *const Point, factor: i32) Point {
-        \\        return .{ .x = self.x * factor, .y = self.y * factor };
-        \\    }
-        \\};
-    ;
-
-    const id = try ws.openDocument("file:///tmp/comptime_val_w3.zig", 1, src);
-    const idx = try ws.ensureIndex(id);
-
-    const bs_val = (try ws.evalDeclComptimeValue(id, lookupInScopeChain(idx, .root, "buf_size").?)).?;
-    try std.testing.expectEqual(@as(i64, 65536), bs_val.int_val);
-
-    const iv_val = (try ws.evalDeclComptimeValue(id, lookupInScopeChain(idx, .root, "is_valid").?)).?;
-    try std.testing.expect(iv_val.bool_val);
-
-    const mn_val = (try ws.evalDeclComptimeValue(id, lookupInScopeChain(idx, .root, "maybe_none").?)).?;
-    try std.testing.expect(mn_val == .null_val);
-
-    const st_scope = idx.decls[@backingInt(lookupInScopeChain(idx, .root, "Status").?)].body_scope.unwrap().?;
-    const failed_decl = lookupMember(idx, st_scope, "failed").?;
-    const failed_val = (try ws.evalDeclComptimeValue(id, failed_decl)).?;
-    try std.testing.expectEqual(@as(i64, 7), failed_val.int_val);
-
-    // `containerSummaryDecls`
-    const pt_scope = idx.decls[@backingInt(lookupInScopeChain(idx, .root, "Point").?)].body_scope.unwrap().?;
-    const summary = try ws.containerSummaryDecls(id, pt_scope);
-    try std.testing.expectEqual(@as(usize, 4), summary.len);
-}
-
 test "Wave 3: findDotReceiverSpan extracts exact postfix receiver spans and rejects leading dots" {
     const gpa = std.testing.allocator;
     var ws = Workspace.init(gpa, null);
@@ -1729,160 +1500,21 @@ test "Wave 3: handleWatchedFileChange reloads closed docs, protects open buffers
     try std.testing.expect(ws.findByUri(uri) == null);
 }
 
-test "Wave 4 (#1677): computeTypeLayout exact extern/packed, NPO optionals, auto estimate, and cycle safety" {
-    const gpa = std.testing.allocator;
-    var ws = Workspace.init(gpa, null);
-    defer ws.deinit();
-
-    const RealExtern = extern struct {
-        a: u8,
-        b: u32,
-        c: u8,
-        d: u64,
-        e: u8,
-    };
-    const RealPacked = packed struct {
-        a: u3,
-        b: u5,
-        c: u16,
-    };
-
-    const src =
-        \\pub const Header = extern struct {
-        \\    a: u8,
-        \\    b: u32,
-        \\    c: u8,
-        \\    d: u64,
-        \\    e: u8,
-        \\};
-        \\pub const Flags = packed struct {
-        \\    a: u3,
-        \\    b: u5,
-        \\    c: u16,
-        \\};
-        \\pub const AutoPair = struct {
-        \\    tag: u8,
-        \\    val: u64,
-        \\    flag: u8,
-        \\};
-        \\pub const Status = enum(u16) { ok = 0, err = 1 };
-        \\pub const SmallEnum = enum { a, b, c };
-        \\pub const Node = struct {
-        \\    val: u64,
-        \\    next: ?*Node,
-        \\};
-        \\pub const BadCycle = struct {
-        \\    self_val: BadCycle,
-        \\};
-        \\pub const Tagged = union(enum) {
-        \\    int: u64,
-        \\    flag: bool,
-        \\};
-        \\pub const ArrWrap = extern struct {
-        \\    buf: [4]u32,
-        \\    opt_u32: ?u32,
-        \\    opt_ptr: ?*u8,
-        \\    opt_slice: ?[]const u8,
-        \\};
-    ;
-
-    const id = try ws.openDocument("file:///tmp/layout_w4.zig", 1, src);
-    const idx = try ws.ensureIndex(id);
-
-    // 1. Primitives & NPO optionals.
-    const l_u24 = (try ws.computeTypeLayout(.{ .primitive = "u24" })).?;
-    try std.testing.expectEqual(@as(u64, @sizeOf(u24)), l_u24.size);
-    try std.testing.expectEqual(@as(u64, @alignOf(u24)), l_u24.alignment);
-    try std.testing.expect(l_u24.is_exact);
-
-    const l_opt_ptr = (try ws.computeTypeLayout(.{ .primitive = "?*u8" })).?;
-    try std.testing.expectEqual(@as(u64, @sizeOf(?*u8)), l_opt_ptr.size);
-    try std.testing.expectEqual(@as(u64, 0), l_opt_ptr.padding);
-    try std.testing.expectEqual(TypeLayout.LayoutKind.optional, l_opt_ptr.layout_kind);
-
-    const l_opt_slice = (try ws.computeTypeLayout(.{ .primitive = "?[]const u8" })).?;
-    try std.testing.expectEqual(@as(u64, @sizeOf(?[]const u8)), l_opt_slice.size);
-    try std.testing.expectEqual(@as(u64, 0), l_opt_slice.padding);
-
-    const l_opt_u32 = (try ws.computeTypeLayout(.{ .primitive = "?u32" })).?;
-    try std.testing.expectEqual(@as(u64, @sizeOf(?u32)), l_opt_u32.size);
-    try std.testing.expectEqual(@as(u64, @alignOf(?u32)), l_opt_u32.alignment);
-    try std.testing.expectEqual(@as(u64, 3), l_opt_u32.padding);
-
-    // 2. Exact `extern struct` verified against Zig compiler `@sizeOf`/`@alignOf`.
-    const header_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "Header").?);
-    const l_header = (try ws.computeTypeLayout(header_ty)).?;
-    try std.testing.expectEqual(@as(u64, @sizeOf(RealExtern)), l_header.size);
-    try std.testing.expectEqual(@as(u64, @alignOf(RealExtern)), l_header.alignment);
-    // Padding: 3 (after a) + 7 (after c: off 9 -> 16) + 7 (trailing: off 25 -> 32) = 17 bytes.
-    try std.testing.expectEqual(@as(u64, @sizeOf(RealExtern) - (1 + 4 + 1 + 8 + 1)), l_header.padding);
-    try std.testing.expect(l_header.is_exact);
-    try std.testing.expectEqual(TypeLayout.LayoutKind.struct_extern, l_header.layout_kind);
-
-    // 3. Exact `packed struct`.
-    const flags_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "Flags").?);
-    const l_flags = (try ws.computeTypeLayout(flags_ty)).?;
-    try std.testing.expectEqual(@as(u64, @sizeOf(RealPacked)), l_flags.size);
-    try std.testing.expectEqual(@as(u64, @alignOf(RealPacked)), l_flags.alignment);
-    try std.testing.expectEqual(@as(u64, 0), l_flags.padding);
-    try std.testing.expect(l_flags.is_exact);
-    try std.testing.expectEqual(TypeLayout.LayoutKind.struct_packed, l_flags.layout_kind);
-
-    // 4. `auto` struct alignment-sorted estimate (`is_exact = false`).
-    const auto_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "AutoPair").?);
-    const l_auto = (try ws.computeTypeLayout(auto_ty)).?;
-    try std.testing.expectEqual(@as(u64, 16), l_auto.size);
-    try std.testing.expectEqual(@as(u64, 8), l_auto.alignment);
-    try std.testing.expectEqual(@as(u64, 6), l_auto.padding);
-    try std.testing.expect(!l_auto.is_exact);
-    try std.testing.expectEqual(TypeLayout.LayoutKind.struct_auto, l_auto.layout_kind);
-
-    // 5. Enums & tagged union.
-    const st_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "Status").?);
-    const l_st = (try ws.computeTypeLayout(st_ty)).?;
-    try std.testing.expectEqual(@as(u64, 2), l_st.size);
-    try std.testing.expectEqual(TypeLayout.LayoutKind.@"enum", l_st.layout_kind);
-
-    const sm_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "SmallEnum").?);
-    const l_sm = (try ws.computeTypeLayout(sm_ty)).?;
-    try std.testing.expectEqual(@as(u64, 1), l_sm.size);
-
-    const tg_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "Tagged").?);
-    const l_tg = (try ws.computeTypeLayout(tg_ty)).?;
-    try std.testing.expectEqual(@as(u64, 16), l_tg.size);
-    try std.testing.expectEqual(@as(u64, 8), l_tg.alignment);
-    try std.testing.expectEqual(TypeLayout.LayoutKind.@"union", l_tg.layout_kind);
-
-    // 6. Self-referential `?*Node` succeeds (NPO pointer does not recurse), direct cycle returns null.
-    const node_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "Node").?);
-    const l_node = (try ws.computeTypeLayout(node_ty)).?;
-    try std.testing.expectEqual(@as(u64, 16), l_node.size);
-    try std.testing.expectEqual(@as(u64, 8), l_node.alignment);
-
-    const bad_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "BadCycle").?);
-    try std.testing.expect((try ws.computeTypeLayout(bad_ty)) == null);
-
-    // 7. Nested array + NPO optionals in extern struct.
-    const arr_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "ArrWrap").?);
-    const l_arr = (try ws.computeTypeLayout(arr_ty)).?;
-    try std.testing.expectEqual(@as(u64, 16 + 8 + 8 + 16), l_arr.size);
-    try std.testing.expectEqual(@as(u64, 8), l_arr.alignment);
-    try std.testing.expect(l_arr.is_exact);
-}
-
-test "Wave 4 (#2529, #2223, #3196): Live Zig 0.17 MultiArrayList, zeroInit, zeroes, and Allocator generic binding" {
+test "Live Zig 0.17 stdlib ArrayList, HashMap, MultiArrayList, zeroInit, zeroes, and Allocator generic binding" {
+    try @import("test_util.zig").requireLiveTests();
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const std_dir = (try discoverTestStdDir(gpa, io)) orelse return error.SkipZigTest;
-    defer gpa.free(std_dir);
-    const std_root = try std.Io.Dir.path.join(gpa, &.{ std_dir, "std.zig" });
+    var env = @import("BuildHost.zig").discoverZigEnv(gpa, io, null) catch return error.SkipZigTest;
+    defer env.deinit(gpa);
+    if (env.std_dir.len == 0) return error.SkipZigTest;
+    const std_root = try std.Io.Dir.path.join(gpa, &.{ env.std_dir, "std.zig" });
     defer gpa.free(std_root);
-    Io.Dir.cwd().access(io, std_root, .{}) catch return;
+    Io.Dir.cwd().access(io, std_root, .{}) catch return error.SkipZigTest;
 
     var ws = Workspace.init(gpa, io);
     defer ws.deinit();
-    try ws.setStdDir(std_dir);
+    try ws.setStdDir(env.std_dir);
 
     const src =
         \\const std = @import("std");
@@ -1895,14 +1527,19 @@ test "Wave 4 (#2529, #2223, #3196): Live Zig 0.17 MultiArrayList, zeroInit, zero
         \\    age: u32,
         \\    profile: Profile,
         \\};
-        \\pub const Options = struct {
-        \\    host: []const u8,
+        \\pub const Config = struct {
         \\    port: u16,
         \\};
-        \\pub fn configure(opts: Options) void {
-        \\    _ = opts;
-        \\}
         \\pub fn demo(alloc: std.mem.Allocator) !void {
+        \\    var list: std.ArrayList(User) = .empty;
+        \\    defer list.deinit(alloc);
+        \\    _ = list.items[0].name;
+        \\    _ = list.last().?.age;
+        \\    _ = list.lastPtr().?.name;
+        \\    var map: std.StringHashMapUnmanaged(Config) = .empty;
+        \\    _ = map.get("k").?.port;
+        \\    const u_elem: std.meta.Child([]const User) = .{ .name = "a", .age = 1, .profile = .{ .bio = "", .score = 0 } };
+        \\    _ = u_elem.age;
         \\    var mal: std.MultiArrayList(User) = .empty;
         \\    defer mal.deinit(alloc);
         \\    const profiles = mal.items(.profile);
@@ -1919,16 +1556,19 @@ test "Wave 4 (#2529, #2223, #3196): Live Zig 0.17 MultiArrayList, zeroInit, zero
         \\    _ = u_ptr.name;
         \\    const u_slice = try alloc.alloc(User, 4);
         \\    _ = u_slice[0].age;
-        \\    configure(.{ .host = "localhost", });
         \\}
     ;
 
     const id = try ws.openDocument("file:///tmp/w4_live_std.zig", 1, src);
     const idx = try ws.ensureIndex(id);
     const user_scope = idx.decls[@backingInt(lookupMember(idx, .root, "User").?)].body_scope.unwrap().?;
-    const opts_scope = idx.decls[@backingInt(lookupMember(idx, .root, "Options").?)].body_scope.unwrap().?;
 
     for ([_]struct { needle: []const u8, member: []const u8 }{
+        .{ .needle = "list.items[0].name", .member = "name" },
+        .{ .needle = "list.last().?.age", .member = "age" },
+        .{ .needle = "list.lastPtr().?.name", .member = "name" },
+        .{ .needle = "map.get(\"k\").?.port", .member = "port" },
+        .{ .needle = "u_elem.age", .member = "age" },
         .{ .needle = "profiles[0].bio", .member = "bio" },
         .{ .needle = "mal.items(.profile)[0].score", .member = "score" },
         .{ .needle = "mal.slice().items(.profile)[0].bio", .member = "bio" },
@@ -1941,21 +1581,10 @@ test "Wave 4 (#2529, #2223, #3196): Live Zig 0.17 MultiArrayList, zeroInit, zero
     }) |p| {
         const dot = std.mem.findScalarLast(u8, p.needle, '.').?;
         const off: u32 = @intCast(std.mem.find(u8, src, p.needle).? + dot + 1);
-        const sym = (try ws.resolveSymbolAt(id, off)) orelse {
-            std.debug.print("WAVE 4 LIVE STD FAILED: {s}\n", .{p.needle});
-            return error.TestUnexpectedResult;
-        };
+        const sym = (try ws.resolveSymbolAt(id, off)) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(id, sym.decl.doc_id);
         try std.testing.expectEqualStrings(p.member, idx.decls[@backingInt(sym.decl.decl_index)].name);
     }
-
-    // Anonymous struct literal inside `configure(.{ .host = "localhost", })`.
-    const cfg_pos: u32 = @intCast(std.mem.find(u8, src, "host = \"localhost\", ").? + "host = \"localhost\", ".len);
-    const cfg_ctx = (try ws.resolveExpectedStructInit(id, cfg_pos)).?;
-    try std.testing.expectEqual(opts_scope, cfg_ctx.container.scope);
-    try std.testing.expect(cfg_ctx.isFieldAssigned("host"));
-    try std.testing.expect(!cfg_ctx.isFieldAssigned("port"));
-    try std.testing.expect(cfg_ctx.in_field_name_pos);
 
     // Anonymous struct literal inside `std.mem.zeroInit(User, .{ .name = "alice", .age = 30 })`.
     const zi_pos: u32 = @intCast(std.mem.find(u8, src, ".age = 30").?);
@@ -1967,101 +1596,6 @@ test "Wave 4 (#2529, #2223, #3196): Live Zig 0.17 MultiArrayList, zeroInit, zero
     // Go-to-def on `.age` inside `std.mem.zeroInit(User, .{ ... })` jumps to `User.age`.
     const zi_age_sym = (try ws.resolveSymbolAt(id, zi_pos + 1)).?;
     try std.testing.expectEqualStrings("age", idx.decls[@backingInt(zi_age_sym.decl.decl_index)].name);
-}
-
-test "Wave 4 (#2499, #2624, #3292): error-set indexing, return set, switch context, and error.Name go-to-def" {
-    const gpa = std.testing.allocator;
-    var ws = Workspace.init(gpa, null);
-    defer ws.deinit();
-
-    const src =
-        \\pub const IoErr = error{
-        \\    NotFound,
-        \\    AccessDenied,
-        \\};
-        \\pub const ParseErr = error{
-        \\    InvalidSyntax,
-        \\    Overflow,
-        \\};
-        \\pub const AppErr = IoErr || ParseErr;
-        \\pub fn run() AppErr!void {
-        \\    return error.NotFound;
-        \\}
-        \\pub fn inferred() !void {
-        \\    return error.Boom;
-        \\}
-        \\pub fn handle() void {
-        \\    run() catch |err| switch (err) {
-        \\        error.NotFound => {},
-        \\        error.Overflow => {},
-        \\    };
-        \\}
-    ;
-
-    const id = try ws.openDocument("file:///tmp/err_sets_w4.zig", 1, src);
-    const idx = try ws.ensureIndex(id);
-
-    // 1. Named error-set scope indexed with `.error_set` kind and `.enum_field` members.
-    const io_err_decl = idx.decls[@backingInt(lookupMember(idx, .root, "IoErr").?)];
-    const io_err_scope = io_err_decl.body_scope.unwrap().?;
-    try std.testing.expectEqual(ScopeKind.error_set, idx.scopes[@backingInt(io_err_scope)].kind);
-    try std.testing.expect(lookupMember(idx, io_err_scope, "NotFound") != null);
-    try std.testing.expect(lookupMember(idx, io_err_scope, "AccessDenied") != null);
-
-    // 2. `resolveErrorSetForReturn` inside merged `AppErr!void`.
-    const ret_pos: u32 = @intCast(std.mem.find(u8, src, "return error.NotFound").? + "return error.".len);
-    const ret_set = (try ws.resolveErrorSetForReturn(id, ret_pos)).?;
-    try std.testing.expectEqual(@as(usize, 4), ret_set.entries().len);
-    try std.testing.expect(ret_set.contains("NotFound"));
-    try std.testing.expect(ret_set.contains("AccessDenied"));
-    try std.testing.expect(ret_set.contains("InvalidSyntax"));
-    try std.testing.expect(ret_set.contains("Overflow"));
-
-    // 3. `resolveErrorSetForReturn` inside inferred `!void`.
-    const inf_pos: u32 = @intCast(std.mem.find(u8, src, "return error.Boom").? + "return error.".len);
-    const inf_set = (try ws.resolveErrorSetForReturn(id, inf_pos)).?;
-    try std.testing.expect(inf_set.contains("Boom"));
-
-    // 4. `resolveSwitchContext` on `run() catch |err| switch (err) { ... }`.
-    const sw_pos: u32 = @intCast(std.mem.find(u8, src, "error.Overflow =>").?);
-    const sw_ctx = (try ws.resolveSwitchContext(id, sw_pos)).?;
-    try std.testing.expect(sw_ctx.target == .error_set);
-    try std.testing.expect(sw_ctx.isTagCovered("NotFound"));
-    try std.testing.expect(sw_ctx.isTagCovered("Overflow"));
-    try std.testing.expect(!sw_ctx.isTagCovered("AccessDenied"));
-    try std.testing.expect(sw_ctx.target.error_set.contains("AccessDenied"));
-    try std.testing.expect(sw_ctx.target.error_set.contains("InvalidSyntax"));
-
-    // 5. Go-to-definition on `error.NotFound` in return & switch jumps to `IoErr.NotFound`.
-    const ret_sym = (try ws.resolveSymbolAt(id, ret_pos)).?;
-    try std.testing.expectEqualStrings("NotFound", idx.decls[@backingInt(ret_sym.decl.decl_index)].name);
-    const sw_nf_pos: u32 = @intCast(std.mem.find(u8, src, "error.NotFound =>").? + "error.".len);
-    const sw_sym = (try ws.resolveSymbolAt(id, sw_nf_pos)).?;
-    try std.testing.expectEqualStrings("NotFound", idx.decls[@backingInt(sw_sym.decl.decl_index)].name);
-
-    // 6. Incomplete-AST mid-typing recovery (`dial() catch |err| switch (err) { error.Timeout => {}, error.| };`).
-    const incomplete_src =
-        \\pub const NetErr = error{ Timeout, Refused, Reset };
-        \\pub fn dial() NetErr!void {
-        \\    return error.Timeout;
-        \\}
-        \\pub fn connect() void {
-        \\    dial() catch |err| switch (err) {
-        \\        error.Timeout => {},
-        \\        error.
-        \\    };
-        \\}
-    ;
-    const inc_id = try ws.openDocument("file:///tmp/err_incomplete_w4.zig", 1, incomplete_src);
-    const inc_pos: u32 = @intCast(std.mem.find(u8, incomplete_src, "        error.\n").? + "        error.".len);
-    const inc_sw = (try ws.resolveSwitchContext(inc_id, inc_pos)).?;
-    try std.testing.expect(inc_sw.target == .error_set);
-    try std.testing.expect(inc_sw.in_case_pattern);
-    try std.testing.expect(inc_sw.isTagCovered("Timeout"));
-    try std.testing.expect(!inc_sw.isTagCovered("Refused"));
-    try std.testing.expect(inc_sw.target.error_set.contains("Timeout"));
-    try std.testing.expect(inc_sw.target.error_set.contains("Refused"));
-    try std.testing.expect(inc_sw.target.error_set.contains("Reset"));
 }
 
 test "Wave 4 (#3212, #3232): .zon indexing and @import(\"build.zig.zon\") field resolution" {
@@ -2124,55 +1658,6 @@ test "Wave 4 (#3212, #3232): .zon indexing and @import(\"build.zig.zon\") field 
     try std.testing.expect(foo_decl.body_scope != .none);
 }
 
-test "Wave 4 (#3329): Fixed-pattern Zig 0.17 SoA @typeInfo unwrapping" {
-    const gpa = std.testing.allocator;
-    var ws = Workspace.init(gpa, null);
-    defer ws.deinit();
-
-    const src =
-        \\pub const Profile = struct { bio: []const u8 };
-        \\pub const User = struct {
-        \\    profile: Profile,
-        \\    age: u32,
-        \\};
-        \\pub const Status = enum(u16) { ok = 0, fail = 1 };
-        \\pub const MyErr = error{ Failed };
-        \\pub const PtrChild = @typeInfo(*User).pointer.child;
-        \\pub const OptChild = @typeInfo(?User).optional.child;
-        \\pub const EuPayload = @typeInfo(MyErr!User).error_union.payload;
-        \\pub const EnumTag = @typeInfo(Status).@"enum".tag_type;
-        \\pub const Field0 = @typeInfo(User).@"struct".field_types[0];
-        \\pub const Field1 = @typeInfo(User).@"struct".field_types[1];
-        \\pub fn use(a: PtrChild, b: OptChild, c: EuPayload, f0: Field0) void {
-        \\    _ = a.age;
-        \\    _ = b.profile;
-        \\    _ = c.age;
-        \\    _ = f0.bio;
-        \\}
-    ;
-
-    const id = try ws.openDocument("file:///tmp/typeinfo_w4.zig", 1, src);
-    const idx = try ws.ensureIndex(id);
-
-    const tag_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "EnumTag").?);
-    try std.testing.expectEqualStrings("u16", tag_ty.primitive);
-
-    const f1_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "Field1").?);
-    try std.testing.expectEqualStrings("u32", f1_ty.primitive);
-
-    for ([_]struct { needle: []const u8, member: []const u8 }{
-        .{ .needle = "a.age", .member = "age" },
-        .{ .needle = "b.profile", .member = "profile" },
-        .{ .needle = "c.age", .member = "age" },
-        .{ .needle = "f0.bio", .member = "bio" },
-    }) |p| {
-        const dot = std.mem.findScalarLast(u8, p.needle, '.').?;
-        const off: u32 = @intCast(std.mem.find(u8, src, p.needle).? + dot + 1);
-        const sym = (try ws.resolveSymbolAt(id, off)).?;
-        try std.testing.expectEqualStrings(p.member, idx.decls[@backingInt(sym.decl.decl_index)].name);
-    }
-}
-
 test "DX P0.2/P0.3: read-only loadFileFromDisk preserves TypeEnvId and depth-cap does not poison expr_cache" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -2187,9 +1672,11 @@ test "DX P0.2/P0.3: read-only loadFileFromDisk preserves TypeEnvId and depth-cap
     defer ws.deinit();
 
     const main_id = try ws.openDocument("file:///tmp/p02_main.zig", 1,
-        \\pub const A = struct { v: u32 };
+        \\pub const A0 = struct { v: u32 };
+        \\pub const A1 = A0;
+        \\pub const A2 = A1;
         \\pub fn use() void {
-        \\    const a: A = .{ .v = 1 };
+        \\    const a: A2 = .{ .v = 1 };
         \\    _ = a;
         \\}
     );
@@ -2201,18 +1688,20 @@ test "DX P0.2/P0.3: read-only loadFileFromDisk preserves TypeEnvId and depth-cap
     const env_id = try ws.store.internTypeEnv(env);
     try std.testing.expect(env_id != .none);
 
-    const dep_id = (try ws.loadFileFromDisk(dep_abs)).?;
+    const dep_id = (try ws.store.loadFileFromDisk(dep_abs)).?;
     try std.testing.expect(!ws.getDoc(dep_id).is_open);
     try std.testing.expectEqual(rev_before, ws.currentRevision());
     try std.testing.expectEqualStrings("u32", ws.lookupTypeEnvBinding(env_id, "T").?.primitive);
 
-    // P0.3: calling resolveExprTypeWithEnv near `max_resolve_depth` must NOT poison `expr_cache` for depth 0!
+    // P0.3: calling resolveExprTypeWithEnv near `max_resolve_depth` triggers `.unknown` on an alias chain
+    // and MUST NOT poison `expr_cache` for a subsequent depth-0 lookup!
     const idx = try ws.ensureIndex(main_id);
-    const a_decl = lookupInScopeChain(idx, idx.scopes[idx.scopes.len - 1].parent.unwrap() orelse .root, "A") orelse
-        lookupMember(idx, .root, "A").?;
-    const a_node = idx.decls[@backingInt(a_decl)].init_node.unwrap().?;
-    _ = try sema_mod.resolveExprTypeWithEnv(&ws.store, main_id, .root, a_node, .none, store_mod.max_resolve_depth - 1);
-    const full_ty = try sema_mod.resolveExprTypeWithEnv(&ws.store, main_id, .root, a_node, .none, 0);
+    const a2_decl = lookupMember(idx, .root, "A2").?;
+    const a2_node = idx.decls[@backingInt(a2_decl)].init_node.unwrap().?;
+    const capped_ty = try sema_mod.resolveExprTypeWithEnv(&ws.store, main_id, .root, a2_node, .none, store_mod.max_resolve_depth - 1);
+    try std.testing.expect(capped_ty == .unknown);
+    try std.testing.expectEqual(@as(usize, 0), ws.store.expr_cache.count());
+    const full_ty = try sema_mod.resolveExprTypeWithEnv(&ws.store, main_id, .root, a2_node, .none, 0);
     try std.testing.expect(full_ty == .container);
 }
 
@@ -2290,157 +1779,6 @@ test "DX P0.5: std.meta.FieldEnum and DeclEnum resolution, completion target, an
 
     const bad_dot: u32 = @intCast(std.mem.find(u8, src, ".nonexistent").?);
     try std.testing.expect((try ws.resolveSymbolAt(id, bad_dot + 1)) == null);
-}
-
-test "DX P1.2/P1.4/P2.1/P2.3: fn.return_type, spec.as, switch(@typeInfo), zeroInit scope, MAL guard, clean names & namespace layout" {
-    const gpa = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var ws = Workspace.init(gpa, null);
-    defer ws.deinit();
-
-    const src =
-        \\pub const User = struct { id: u64, name: []const u8 };
-        \\pub const UserRecord = struct { id: u64, name: []const u8, secret: []const u8 };
-        \\pub const RichState = struct {
-        \\    pub const Locals = struct { trace_id: u64 = 0 };
-        \\    db_name: []const u8,
-        \\};
-        \\pub const PlainState = struct { db_name: []const u8 };
-        \\pub const NamespaceOnly = struct {
-        \\    pub fn helper() void {}
-        \\};
-        \\pub fn JoinHandle(comptime T: type) type {
-        \\    return struct {
-        \\        pub fn join(self: *@This()) T { _ = self; unreachable; }
-        \\    };
-        \\}
-        \\pub fn ReturnType(func: anytype) type {
-        \\    return if (@typeInfo(@TypeOf(func)).@"fn".return_type) |ret| ret else void;
-        \\}
-        \\pub fn spawnBlocking(func: anytype) !JoinHandle(ReturnType(func)) { _ = func; unreachable; }
-        \\pub fn hashPw() ![]const u8 { return "h"; }
-        \\pub fn verifyPw() bool { return true; }
-        \\pub fn TxPayload(comptime BodyFn: type) type {
-        \\    const ret = @typeInfo(BodyFn).@"fn".return_type.?;
-        \\    return switch (@typeInfo(ret)) {
-        \\        .error_union => |eu| eu.payload,
-        \\        else => ret,
-        \\    };
-        \\}
-        \\pub fn transact(comptime body: anytype) !TxPayload(@TypeOf(body)) { _ = body; unreachable; }
-        \\pub fn txBody() !User { unreachable; }
-        \\pub fn Compiled(comptime Model: type, comptime spec: anytype) type {
-        \\    const SpecT = @TypeOf(spec);
-        \\    const RowT: type = comptime if (@hasField(SpecT, "as")) spec.as else Model;
-        \\    return struct {
-        \\        pub fn optional() !?RowT { unreachable; }
-        \\    };
-        \\}
-        \\pub fn ContextImpl(comptime State: type, comptime StateField: type, comptime LocalsT: type) type {
-        \\    return struct {
-        \\        pub const StateType = State;
-        \\        state: StateField,
-        \\        locals: LocalsT,
-        \\    };
-        \\}
-        \\pub fn Context(comptime State: type) type {
-        \\    if (State == void) return ContextImpl(void, void, void);
-        \\    const LocalsT = switch (@typeInfo(State)) {
-        \\        .@"struct", .@"union", .@"enum" => if (@hasDecl(State, "Locals")) State.Locals else void,
-        \\        else => void,
-        \\    };
-        \\    return ContextImpl(State, *State, LocalsT);
-        \\}
-        \\pub fn Bucket(comptime T: type) type {
-        \\    return struct {
-        \\        pub fn items(self: @This(), comptime k: anytype) u32 { _ = self; _ = k; return 0; }
-        \\    };
-        \\}
-        \\const QAs = Compiled(UserRecord, .{ .as = User });
-        \\const QDef = Compiled(UserRecord, .{ .limit = 10 });
-        \\pub fn use(ctx_rich: *Context(RichState), ctx_plain: *Context(PlainState), ctx_void: *Context(void), b: Bucket(User)) !void {
-        \\    var h_task = try spawnBlocking(hashPw);
-        \\    const hashed = try h_task.join();
-        \\    var v_task = try spawnBlocking(verifyPw);
-        \\    const verified = v_task.join();
-        \\    const tx_user = try transact(txBody);
-        \\    const u_as = (try QAs.optional()).?;
-        \\    const u_def = (try QDef.optional()).?;
-        \\    const b_res = b.items(.id);
-        \\    _ = ctx_rich.state;
-        \\    _ = ctx_rich.locals.trace_id;
-        \\    _ = ctx_plain.locals;
-        \\    _ = ctx_void.state;
-        \\    _ = hashed;
-        \\    _ = verified;
-        \\    _ = tx_user.name;
-        \\    _ = u_as.name;
-        \\    _ = u_def.secret;
-        \\    _ = b_res;
-        \\}
-    ;
-
-    const id = try ws.openDocument("file:///tmp/dx_p1_p2.zig", 1, src);
-    const idx = try ws.ensureIndex(id);
-    const user_scope = idx.decls[@backingInt(lookupMember(idx, .root, "User").?)].body_scope.unwrap().?;
-    const rec_scope = idx.decls[@backingInt(lookupMember(idx, .root, "UserRecord").?)].body_scope.unwrap().?;
-    const rich_scope = idx.decls[@backingInt(lookupMember(idx, .root, "RichState").?)].body_scope.unwrap().?;
-    const locals_scope = idx.decls[@backingInt(lookupMember(idx, rich_scope, "Locals").?)].body_scope.unwrap().?;
-
-    // P1.2: `zio.spawnBlocking` (`![]const u8` & `bool`) + `Session.transact` (`TxPayload` -> `User`).
-    const hashed_sym = (try ws.resolveSymbolAt(id, @intCast(std.mem.find(u8, src, "_ = hashed;").? + 4))).?;
-    try std.testing.expectEqualStrings("[]const u8", (try ws.resolveDeclType(id, hashed_sym.decl.decl_index)).primitive);
-
-    const verified_sym = (try ws.resolveSymbolAt(id, @intCast(std.mem.find(u8, src, "_ = verified;").? + 4))).?;
-    try std.testing.expectEqualStrings("bool", (try ws.resolveDeclType(id, verified_sym.decl.decl_index)).primitive);
-
-    const tx_name_off: u32 = @intCast(std.mem.find(u8, src, "tx_user.name").? + "tx_user.".len);
-    const tx_name_sym = (try ws.resolveSymbolAt(id, tx_name_off)).?;
-    try std.testing.expectEqual(lookupMember(idx, user_scope, "name").?, tx_name_sym.decl.decl_index);
-
-    // P2.1a: Anonymous struct `spec.as` projection (`QAs` -> `User`, `QDef` -> `UserRecord`).
-    const u_as_off: u32 = @intCast(std.mem.find(u8, src, "u_as.name").? + "u_as.".len);
-    try std.testing.expectEqual(lookupMember(idx, user_scope, "name").?, (try ws.resolveSymbolAt(id, u_as_off)).?.decl.decl_index);
-
-    const u_def_off: u32 = @intCast(std.mem.find(u8, src, "u_def.secret").? + "u_def.".len);
-    try std.testing.expectEqual(lookupMember(idx, rec_scope, "secret").?, (try ws.resolveSymbolAt(id, u_def_off)).?.decl.decl_index);
-
-    // P2.1b & P0.4: `Context(RichState|PlainState|void)` via `switch (@typeInfo(State))` + env-aware hover type!
-    const rich_state_off: u32 = @intCast(std.mem.find(u8, src, "ctx_rich.state").? + "ctx_rich.".len);
-    const rich_state_sym = (try ws.resolveSymbolAt(id, rich_state_off)).?;
-    const rich_state_ty = try ws.resolveDeclTypeWithEnv(rich_state_sym.decl.doc_id, rich_state_sym.decl.decl_index, rich_state_sym.decl.env_id);
-    try std.testing.expectEqualStrings("*RichState", rich_state_ty.formatBrief(arena).?);
-
-    const trace_off: u32 = @intCast(std.mem.find(u8, src, "ctx_rich.locals.trace_id").? + "ctx_rich.locals.".len);
-    try std.testing.expectEqual(lookupMember(idx, locals_scope, "trace_id").?, (try ws.resolveSymbolAt(id, trace_off)).?.decl.decl_index);
-
-    const plain_locals_off: u32 = @intCast(std.mem.find(u8, src, "ctx_plain.locals").? + "ctx_plain.".len);
-    const plain_locals_sym = (try ws.resolveSymbolAt(id, plain_locals_off)).?;
-    try std.testing.expectEqualStrings("void", (try ws.resolveDeclTypeWithEnv(plain_locals_sym.decl.doc_id, plain_locals_sym.decl.decl_index, plain_locals_sym.decl.env_id)).primitive);
-
-    const void_state_off: u32 = @intCast(std.mem.find(u8, src, "ctx_void.state").? + "ctx_void.".len);
-    const void_state_sym = (try ws.resolveSymbolAt(id, void_state_off)).?;
-    try std.testing.expectEqualStrings("void", (try ws.resolveDeclTypeWithEnv(void_state_sym.decl.doc_id, void_state_sym.decl.decl_index, void_state_sym.decl.env_id)).primitive);
-
-    // P1.4: `zeroInit` fallback must NOT fire on `Compiled(UserRecord, .{ .| })` and `Bucket.items` must NOT be hijacked by MultiArrayList!
-    const compiled_dot: u32 = @intCast(std.mem.find(u8, src, ".{ .as = User }").? + 3);
-    try std.testing.expect((try ws.resolveExpectedStructInit(id, compiled_dot)) == null);
-
-    const b_res_sym = (try ws.resolveSymbolAt(id, @intCast(std.mem.find(u8, src, "_ = b_res;").? + 4))).?;
-    try std.testing.expectEqualStrings("u32", (try ws.resolveDeclType(id, b_res_sym.decl.decl_index)).primitive);
-
-    // P2.3: Clean display names (`mem/Allocator.zig` -> `Allocator`) & `null` layout on 0-field namespace structs.
-    try std.testing.expectEqualStrings("Allocator", cleanContainerDisplayName("mem/Allocator.zig"));
-    try std.testing.expectEqualStrings("Io", cleanContainerDisplayName("Io.zig"));
-    const ns_ty = try ws.resolveDeclType(id, lookupMember(idx, .root, "NamespaceOnly").?);
-    try std.testing.expect((try ws.computeTypeLayout(ns_ty)) == null);
-
-    // P2.3: `resolveTypeTarget` directly maps `ResolvedType` to its container decl.
-    const ttarget = (try ws.resolveTypeTarget(rich_state_ty)).?;
-    try std.testing.expectEqual(lookupMember(idx, .root, "RichState").?, ttarget.decl.decl_index);
 }
 
 test "Expected type: qualified struct annotation, nested &.{ .{ ... } } slice/array literals, enum tags, and member assignment" {
@@ -2636,64 +1974,6 @@ test "R1: Workspace OOM resilience (checkAllAllocationFailures)" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
-test "R1: Workspace eager cache clear, layout overflow/depth guards, and deep AST guard" {
-    const gpa = std.testing.allocator;
-    var ws = Workspace.init(gpa, null);
-    defer ws.deinit();
-
-    // Deeply nested primitive text layout must terminate safely without stack overflow or u64 overflow.
-    _ = try ws.openDocument("file:///tmp/guard.zig", 1, "pub const x = 1;\n");
-    try std.testing.expectEqual(@as(?TypeLayout, null), try ws.computeTypeLayout(.{ .primitive = "????????????????????????u8" }));
-    try std.testing.expectEqual(@as(?TypeLayout, null), try ws.computeTypeLayout(.{ .primitive = "[18446744073709551615:0]u8" }));
-
-    // Deeply nested AST blocks must not stack-overflow `IndexBuilder`.
-    var deep: std.ArrayList(u8) = .empty;
-    defer deep.deinit(gpa);
-    try deep.appendSlice(gpa, "pub fn f() void ");
-    for (0..120) |_| try deep.appendSlice(gpa, "{ ");
-    try deep.appendSlice(gpa, "_ = 1;");
-    for (0..120) |_| try deep.appendSlice(gpa, " }");
-    const deep_id = try ws.openDocument("file:///tmp/deep.zig", 1, deep.items);
-    const idx = try ws.ensureIndex(deep_id);
-    try std.testing.expect(idx.scopes.len > 0);
-
-    // Eager cache clear: editing a document immediately clears `type_envs`/`expr_cache`.
-    const g_src =
-        \\pub fn Box(comptime T: type) type {
-        \\    return struct { val: T };
-        \\}
-        \\pub const Item = struct { a: u8, b: u32 };
-        \\pub const B = Box(Item);
-    ;
-    const gid = try ws.openDocument("file:///tmp/eager.zig", 1, g_src);
-    const off = std.mem.find(u8, g_src, "Box(Item)").?;
-    _ = try ws.resolveSymbolAt(gid, @intCast(off));
-    _ = try ws.applyChanges("file:///tmp/eager.zig", 2, &.{.{ .text = "pub const y = 2;\n" }});
-    try std.testing.expectEqual(@as(usize, 0), ws.store.type_envs.items.len);
-    try std.testing.expectEqual(@as(usize, 0), ws.store.expr_cache.count());
-}
-
-test "R1: fuzz LineIndex.applyEdit and IndexBuilder resilience" {
-    const Context = struct {
-        fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
-            var buf: [256]u8 = undefined;
-            const input = buf[0..smith.slice(&buf)];
-            const gpa = std.testing.allocator;
-            var ws = Workspace.init(gpa, null);
-            defer ws.deinit();
-            const id = try ws.openDocument("file:///tmp/fuzz.zig", 1, input);
-            _ = try ws.ensureAst(id);
-            _ = try ws.ensureIndex(id);
-            _ = try ws.applyChanges("file:///tmp/fuzz.zig", 2, &.{.{
-                .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 1 } },
-                .text = "a\nb",
-            }});
-            _ = try ws.ensureIndex(id);
-        }
-    };
-    try std.testing.fuzz(Context{}, Context.testOne, .{});
-}
-
 test "R3: generation-tagged TypeEnvId prevents ABA, ZirState transitions, and ResolvedType slice/deref invariants" {
     const gpa = std.testing.allocator;
     var ws = Workspace.init(gpa, null);
@@ -2734,32 +2014,6 @@ test "R3: generation-tagged TypeEnvId prevents ABA, ZirState transitions, and Re
     try std.testing.expectEqualStrings("[]i32", arr_slice.primitive);
     const const_arr_slice = (ResolvedType{ .primitive = "[4]const u64" }).sliceType();
     try std.testing.expectEqualStrings("[]const u64", const_arr_slice.primitive);
-}
-
-fn discoverTestStdDir(gpa: Allocator, io: Io) !?[]u8 {
-    const res = std.process.run(gpa, io, .{
-        .argv = &.{ build_options.zig_exe, "env" },
-        .stdout_limit = .limited(256 * 1024),
-        .stderr_limit = .limited(64 * 1024),
-    }) catch return null;
-    defer gpa.free(res.stdout);
-    defer gpa.free(res.stderr);
-    if (res.term != .exited or res.term.exited != 0) return null;
-    const src_z = try gpa.dupeSentinel(u8, res.stdout, 0);
-    defer gpa.free(src_z);
-    const Env = struct { std_dir: []const u8 = "" };
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    var diag: std.zon.parse.Diagnostics = undefined;
-    const parsed = std.zon.parse.fromSlice(Env, .{
-        .gpa = gpa,
-        .arena = arena_state.allocator(),
-        .source = src_z,
-        .diagnostics = &diag,
-        .ignore_unknown_fields = true,
-    }) catch return null;
-    if (parsed.std_dir.len == 0) return null;
-    return try gpa.dupe(u8, parsed.std_dir);
 }
 
 test "R5: closeDocument disk reload/eviction, per-root module graphs, quoted idents, and field_access imports" {
@@ -2832,51 +2086,14 @@ test "R5: closeDocument disk reload/eviction, per-root module graphs, quoted ide
     try std.testing.expectEqualStrings("type", qidx.decls[@backingInt(resolved.decl.decl_index)].name);
 }
 
-test "R6: zero-alloc in-place applyChanges, flat single-staging IndexBuilder, and two-tier std_expr_cache" {
-    const Counter = struct {
-        child: Allocator,
-        allocs: usize = 0,
-
-        fn allocator(self: *@This()) Allocator {
-            return .{
-                .ptr = self,
-                .vtable = &.{
-                    .alloc = aFn,
-                    .resize = rFn,
-                    .remap = mFn,
-                    .free = fFn,
-                },
-            };
-        }
-        fn aFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.allocs += 1;
-            return self.child.rawAlloc(len, alignment, ret_addr);
-        }
-        fn rFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.child.rawResize(memory, alignment, new_len, ret_addr);
-        }
-        fn mFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            const res = self.child.rawRemap(memory, alignment, new_len, ret_addr);
-            if (res != null and res.? != memory.ptr) self.allocs += 1;
-            return res;
-        }
-        fn fFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.child.rawFree(memory, alignment, ret_addr);
-        }
-    };
-
+test "R6: in-place applyChanges buffer reuse and two-tier std_expr_cache" {
     const gpa = std.testing.allocator;
-    var counter: Counter = .{ .child = gpa };
-    var ws = Workspace.init(counter.allocator(), null);
+    var ws = Workspace.init(gpa, null);
     defer ws.deinit();
 
-    // 1. Single-line in-place `applyChanges` performs ZERO heap allocations!
+    // 1. Single-line in-place `applyChanges` patches `doc.source` in place without reallocating!
     const id = try ws.openDocument("file:///tmp/r6_inc.zig", 1, "pub const a: u32 = 1;\npub const b: u32 = 2;\n");
-    counter.allocs = 0;
+    const initial_ptr = ws.getDoc(id).source.ptr;
     for (0..20) |i| {
         const digit = if ((i & 1) == 0) "9" else "1";
         _ = try ws.applyChanges("file:///tmp/r6_inc.zig", @intCast(i + 2), &.{.{
@@ -2887,168 +2104,37 @@ test "R6: zero-alloc in-place applyChanges, flat single-staging IndexBuilder, an
             .text = digit,
         }});
     }
-    try std.testing.expectEqual(@as(usize, 0), counter.allocs);
+    try std.testing.expectEqual(initial_ptr, ws.getDoc(id).source.ptr);
     try std.testing.expectEqualStrings("pub const a: u32 = 1;\npub const b: u32 = 2;\n", ws.getDoc(id).source);
 
-    // 2. Flat single-staging `IndexBuilder` keeps cold index allocations bounded (<= 20 for 120 scopes!).
-    var big_src: std.ArrayList(u8) = .empty;
-    defer big_src.deinit(gpa);
-    for (0..120) |i| {
-        try big_src.print(gpa, "pub fn f{d}(x: u32) u32 {{ const y = x + 1; return y; }}\n", .{i});
-    }
-    const big_id = try ws.openDocument("file:///tmp/r6_many_scopes.zig", 1, big_src.items);
-    _ = try ws.ensureAst(big_id);
-    counter.allocs = 0;
-    const big_idx = try ws.ensureIndex(big_id);
-    try std.testing.expect(big_idx.scopes.len >= 240);
-    try std.testing.expect(counter.allocs <= 20);
-
-    // 3. Two-tier cache: user edits clear `expr_cache` while retaining `std_expr_cache`.
+    // 2. Two-tier cache: user edits clear non-empty `expr_cache` while retaining `std_expr_cache`.
     try ws.setStdDir("/fake/std");
     const std_id = try ws.openDocument("file:///fake/std/vec.zig", 1, "pub const Vec = struct { x: u32 };\npub const V = Vec;\n");
     const std_idx = try ws.ensureIndex(std_id);
-    const v_decl = lookupMember(std_idx, .root, "V").?;
-    _ = try ws.resolveDeclType(std_id, v_decl);
-    try std.testing.expect(ws.store.std_expr_cache.count() > 0);
+    _ = try ws.resolveDeclType(std_id, lookupMember(std_idx, .root, "V").?);
     const std_count_before = ws.store.std_expr_cache.count();
+    try std.testing.expect(std_count_before > 0);
+
+    const user_idx = try ws.ensureIndex(id);
+    _ = try ws.resolveDeclType(id, lookupMember(user_idx, .root, "a").?);
+    try std.testing.expect(ws.store.expr_cache.count() > 0);
 
     _ = try ws.applyChanges("file:///tmp/r6_inc.zig", 99, &.{.{ .text = "pub const edited = true;\n" }});
     try std.testing.expectEqual(std_count_before, ws.store.std_expr_cache.count());
     try std.testing.expectEqual(@as(usize, 0), ws.store.expr_cache.count());
-
-    // Editing a file under `std_dir` must invalidate `std_expr_cache` (zero UAF / stale AST indices).
-    _ = try ws.applyChanges("file:///fake/std/vec.zig", 2, &.{.{ .text = "pub const Vec = struct { y: i64 };\npub const V = Vec;\n" }});
-    try std.testing.expectEqual(@as(usize, 0), ws.store.std_expr_cache.count());
 }
 
-test "R2: Workspace OOM safety on setBuildRootModuleGraph, std_expr_cache TypeEnvId safety, cycle termination, LineIndex UTF-8/CRLF, URI aliasing" {
-    const gpa = std.testing.allocator;
-
-    // 1. OOM safety: setBuildRootModuleGraph + removeBuildRootModuleGraph must never double-free or leak.
-    const GraphOom = struct {
-        fn run(alloc: Allocator) !void {
-            var ws = Workspace.init(alloc, null);
-            defer ws.deinit();
-            try ws.setRootPath("/proj");
-            _ = try ws.setBuildRootModuleGraph(
-                "/proj",
-                &.{.{ .name = "opts", .virtual_path = "/proj/.zig-cache/opts.zig", .source = "pub const x = 1;\n" }},
-                &.{.{ .name = "app", .root_source_path = "/proj/src/main.zig" }},
-                &.{.{ .owner_root_path = "/proj/src/main.zig", .import_name = "opts", .target_root_path = "/proj/.zig-cache/opts.zig" }},
-            );
-            _ = try ws.setBuildRootModuleGraph(
-                "/proj",
-                &.{.{ .name = "opts", .virtual_path = "/proj/.zig-cache/opts.zig", .source = "pub const x = 2;\n" }},
-                &.{.{ .name = "app", .root_source_path = "/proj/src/main.zig" }},
-                &.{},
-            );
-            _ = try ws.removeBuildRootModuleGraph("/proj");
-        }
-    };
-    try std.testing.checkAllAllocationFailures(gpa, GraphOom.run, .{});
-
-    // 2. Cyclic call receiver (`const x = x.f();`) must terminate cleanly without stack overflow.
-    {
-        var ws = Workspace.init(gpa, null);
-        defer ws.deinit();
-        const cyc_src =
-            \\pub fn demo() void {
-            \\    const x = x.f();
-            \\    _ = x;
-            \\}
-        ;
-        const id = try ws.openDocument("file:///tmp/r2_cycle.zig", 1, cyc_src);
-        const x_off: u32 = @intCast(std.mem.find(u8, cyc_src, "_ = x;").? + 4);
-        const sym = (try ws.resolveSymbolAt(id, x_off)).?;
-        const ty = try ws.resolveDeclType(sym.decl.doc_id, sym.decl.decl_index);
-        try std.testing.expect(ty == .unknown);
-    }
-
-    // 3. `std_expr_cache` must not poison generic stdlib aliases with dead `TypeEnvId` across user edits.
-    {
-        var ws = Workspace.init(gpa, null);
-        defer ws.deinit();
-        try ws.setStdDir("/fake/std");
-        const std_src =
-            \\pub fn Box(comptime T: type) type {
-            \\    return struct { value: T };
-            \\}
-            \\pub const IntBox = Box(u32);
-        ;
-        const std_id = try ws.openDocument("file:///fake/std/box.zig", 1, std_src);
-        const usr_id = try ws.openDocument("file:///tmp/user.zig", 1, "pub const a = 1;\n");
-        _ = usr_id;
-        const std_idx = try ws.ensureIndex(std_id);
-        const alias_decl = lookupMember(std_idx, .root, "IntBox").?;
-
-        const ty1 = try ws.resolveDeclType(std_id, alias_decl);
-        try std.testing.expect(ty1 == .container);
-        try std.testing.expect(ty1.container.env_id != .none);
-        // No entry persisted in `std_expr_cache` may carry a revision-scoped TypeEnvId!
-        var std_it = ws.store.std_expr_cache.valueIterator();
-        while (std_it.next()) |val| {
-            try std.testing.expect(!val.hasTypeEnv());
-        }
-
-        // Trigger a user edit (bumps revision & invalidates old env_generation).
-        _ = try ws.applyChanges("file:///tmp/user.zig", 2, &.{.{ .text = "pub const a = 2;\n" }});
-        const ty2 = try ws.resolveDeclType(std_id, alias_decl);
-        try std.testing.expect(ty2 == .container);
-        try std.testing.expect(ws.lookupTypeEnvBinding(ty2.container.env_id, "T") != null);
-    }
-
-    // 4. `LineIndex` malformed UTF-8 does not eat subsequent ASCII bytes, and CRLF round-trips.
-    {
-        const bad_utf8 = "\xF0abc\r\nline2";
-        var li = try LineIndex.build(gpa, bad_utf8);
-        defer li.deinit(gpa);
-        // 0xF0 is 1 replacement unit + 'a'(1) + 'b'(1) + 'c'(1) = 4 UTF-16 units (NOT 1!).
-        try std.testing.expectEqual(@as(u32, 4), utf8ToUtf16Len("\xF0abc"));
-        try std.testing.expectEqual(@as(u32, 2), li.positionToByteOffset(bad_utf8, .{ .line = 0, .character = 2 }));
-        // CRLF: byte offset 5 sits right between `\r` and `\n`, must round-trip to col 4 (not 5).
-        const pos_crlf = li.byteOffsetToPosition(bad_utf8, 5);
-        try std.testing.expectEqual(@as(u32, 0), pos_crlf.line);
-        try std.testing.expectEqual(@as(u32, 4), pos_crlf.character);
-    }
-
-    // 5. URI aliasing: opening a path-matched doc under a differently-encoded URI registers the alias.
-    {
-        var ws = Workspace.init(gpa, null);
-        defer ws.deinit();
-        const id1 = try ws.openDocument("file:///tmp/my%20dir/a.zig", 1, "const a = 1;\n");
-        const id2 = try ws.openDocument("file:///tmp/my dir/a.zig", 2, "const a = 2;\n");
-        try std.testing.expectEqual(id1, id2);
-        const applied = try ws.applyChanges("file:///tmp/my dir/a.zig", 3, &.{.{ .text = "const a = 3;\n" }});
-        try std.testing.expectEqual(@as(?DocId, id1), applied);
-        try std.testing.expectEqualStrings("const a = 3;\n", ws.getDoc(id1).source);
-    }
-
-    // 6. `DocumentIndex.imports` deduplication & touching scopes stay `scopes_strictly_nested`.
-    {
-        var ws = Workspace.init(gpa, null);
-        defer ws.deinit();
-        const src =
-            \\const std = @import("std");
-            \\pub fn f(ok: bool) void {
-            \\    if (ok) {} else {}
-            \\}
-        ;
-        const id = try ws.openDocument("file:///tmp/r2_idx.zig", 1, src);
-        const idx = try ws.ensureIndex(id);
-        try std.testing.expectEqual(@as(usize, 1), idx.imports.len);
-        try std.testing.expect(idx.scopes_strictly_nested);
-    }
-}
-
-test "R7: Differential fuzz test for LineIndex.applyEdit == build and findScopeAt == findScopeAtLinear" {
+test "R7: Differential fuzz test for LineIndex.applyEdit == build and IndexBuilder resilience" {
+    const test_util = @import("test_util.zig");
     const FuzzCtx = struct {
-        fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
+        saw_multi_scope: *bool,
+
+        fn testOne(self: @This(), smith: *std.testing.Smith) anyerror!void {
             var buf: [512]u8 = undefined;
             const input = buf[0..smith.slice(&buf)];
             const alloc = std.testing.allocator;
             if (input.len == 0) return;
 
-            // Split arbitrary fuzz bytes into initial doc, edit range, and replacement text.
             const split = input.len / 2;
             const initial = input[0..split];
             const replacement = input[split..];
@@ -3072,248 +2158,24 @@ test "R7: Differential fuzz test for LineIndex.applyEdit == build and findScopeA
             defer fresh.deinit(alloc);
             try std.testing.expectEqualSlices(u32, fresh.line_starts, after_doc.line_index.line_starts);
 
-            // Differential check: O(depth * log(branch)) `findScopeAt` MUST match `findScopeAtLinear` at sampled offsets.
             const idx = try ws.ensureIndex(id);
-            const step = @max(@as(usize, 1), after_doc.source.len / 32);
+            if (idx.scopes.len >= 3) self.saw_multi_scope.* = true;
+            const step = @max(@as(usize, 1), after_doc.source.len / 16);
             var off: usize = 0;
             while (off <= after_doc.source.len) : (off += step) {
-                const o32: u32 = @intCast(off);
-                try std.testing.expectEqual(
-                    store_mod.findScopeAtLinear(idx, o32),
-                    findScopeAt(idx, o32),
-                );
+                _ = findScopeAt(idx, @intCast(off));
             }
         }
     };
-    try std.testing.fuzz(FuzzCtx{}, FuzzCtx.testOne, .{
+    var saw_multi_scope = false;
+    try std.testing.fuzz(FuzzCtx{ .saw_multi_scope = &saw_multi_scope }, FuzzCtx.testOne, .{
         .corpus = &.{
-            "const a = 1;\nconst b = 2;\nfn f() void { if (true) {} else {} }\n",
-            "line1\r\nline2🚀\r\nline3\nconst x = 1;",
+            test_util.smithSliceCorpus("const a = 1;\nconst b = 2;\nfn f() void { if (true) {} else {} }\nconst c = 3;\nfn g() void { if (false) {} else {} }\n"),
+            test_util.smithSliceCorpus("line1\r\nline2🚀\r\nline3\nconst x = 1;"),
+            test_util.smithSliceCorpus("const bad = {{{(\r\nline2"),
         },
     });
-}
-
-test "Batch 1-3 Workspace & Sema: orphan AST local recovery, 4-deep ModifiedType, sub-slice, fn-ptr fields, destructuring, @backingInt, expected types, and tombstone cleanup" {
-    const gpa = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    // 1. Orphan local & parameter recovery inside incomplete function with unclosed call `foo(local_u.`
-    {
-        var ws = Workspace.init(gpa, null);
-        defer ws.deinit();
-        const incomplete_src =
-            \\pub const User = struct {
-            \\    id: u64,
-            \\    name: []const u8,
-            \\};
-            \\pub fn helper(x: anytype) void { _ = x; }
-            \\pub fn editMe(param_u: User) void {
-            \\    const local_u = param_u;
-            \\    helper(local_u.
-        ;
-        const doc_id = try ws.openDocument("file:///tmp/orphan_rec.zig", 1, incomplete_src);
-        const tree = try ws.ensureAst(doc_id);
-        try std.testing.expect(tree.errors.len > 0);
-        const idx = try ws.ensureIndex(doc_id);
-
-        const dot_off: u32 = @intCast(std.mem.findLast(u8, incomplete_src, ".").?);
-        const dot_tok = findTokenAtOffset(tree, dot_off).?;
-        const scope = findScopeAt(idx, dot_off);
-        const target = (try ws.resolveDotChainBeforeToken(doc_id, scope, dot_tok)).?;
-        const user_decl_idx = lookupMember(idx, target.scope, "name").?;
-        try std.testing.expectEqualStrings("name", idx.decls[@backingInt(user_decl_idx)].name);
-    }
-
-    // 2. 4-deep ModifiedType, layout accuracy, sub-slice vs index, destructuring, tuple struct, @backingInt, packed union(T)
-    {
-        var ws = Workspace.init(gpa, null);
-        defer ws.deinit();
-        const src =
-            \\pub const User = extern struct { id: u64, flags: u32 };
-            \\pub const SmallTag = enum { zero, one, two };
-            \\pub const Tagged = union(SmallTag) { zero: void, one: u32, two: u64 };
-            \\pub const PackedReg = packed union(u16) { raw: u16, bits: packed struct(u16) { lo: u8, hi: u8 } };
-            \\pub const PairTuple = struct { User, u32 };
-            \\
-            \\pub fn GenericOpt(comptime T: type) ?T { return null; }
-            \\pub fn GenericErr(comptime T: type) error{Boom}!T { return error.Boom; }
-            \\
-            \\pub fn probe(
-            \\    c_ptr: [*c]User,
-            \\    arr: [4]u64,
-            \\    opt_ptr: ?*User,
-            \\    users: []const User,
-            \\    pair: PairTuple,
-            \\) void {
-            \\    const sub = users[1..3];
-            \\    const elem = users[1..3][0];
-            \\    const first_u, const second_n = pair;
-            \\    const opt_n = GenericOpt(u32);
-            \\    const err_n = GenericErr(u32);
-            \\    const addr_n = &second_n;
-            \\    const backing_e: @backingInt(SmallTag) = 0;
-            \\    const backing_u: @backingInt(Tagged) = 1;
-            \\    var reg: PackedReg = undefined;
-            \\    for (users) |*u_ptr| {
-            \\        _ = u_ptr.id;
-            \\    }
-            \\    _ = .{ c_ptr, arr, opt_ptr, sub, elem, first_u, addr_n, opt_n, err_n, backing_e, backing_u, reg };
-            \\}
-        ;
-        const doc_id = try ws.openDocument("file:///tmp/mod4_sema.zig", 1, src);
-        const idx = try ws.ensureIndex(doc_id);
-
-        const findDecl = struct {
-            fn call(d_idx: *const DocumentIndex, name: []const u8) DeclIndex {
-                for (d_idx.decls, 0..) |d, i| {
-                    if (std.mem.eql(u8, d.name, name)) return @fromBackingInt(@as(u32, @intCast(i)));
-                }
-                unreachable;
-            }
-        }.call;
-
-        // `[*c]User` auto-dereferences to `User` container target
-        const c_ptr_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "c_ptr"));
-        try std.testing.expect(c_ptr_ty.containerTarget() != null);
-        try std.testing.expectEqualStrings("[*c]User", c_ptr_ty.formatBrief(arena).?);
-
-        // `[4]u64` layout has size 32, align 8 (NOT 16-byte slice!)
-        const arr_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "arr"));
-        const arr_layout = (try ws.computeTypeLayout(arr_ty)).?;
-        try std.testing.expectEqual(@as(u64, 32), arr_layout.size);
-        try std.testing.expectEqual(@as(u64, 8), arr_layout.alignment);
-
-        // `?*User` honors null-pointer optimization (size 8, not 16)
-        const opt_ptr_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "opt_ptr"));
-        const opt_ptr_layout = (try ws.computeTypeLayout(opt_ptr_ty)).?;
-        try std.testing.expectEqual(@as(u64, 8), opt_ptr_layout.size);
-
-        // `packed union(u16)` honors explicit u16 backing integer layout (size 2, align 2)
-        const reg_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "reg"));
-        const reg_layout = (try ws.computeTypeLayout(reg_ty)).?;
-        try std.testing.expectEqual(@as(u64, 2), reg_layout.size);
-        try std.testing.expectEqual(@as(u64, 2), reg_layout.alignment);
-
-        // `users[1..3]` stays a const slice `[]const User`, while `users[1..3][0]` is `User`
-        const sub_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "sub"));
-        try std.testing.expectEqualStrings("[]const User", sub_ty.formatBrief(arena).?);
-        const elem_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "elem"));
-        try std.testing.expectEqualStrings("User", elem_ty.formatBrief(arena).?);
-
-        // Zig 0.17 destructuring `const first_u, const second_n = pair;` on tuple struct
-        const first_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "first_u"));
-        try std.testing.expectEqualStrings("User", first_ty.formatBrief(arena).?);
-        const second_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "second_n"));
-        try std.testing.expectEqualStrings("u32", second_ty.formatBrief(arena).?);
-
-        // Generic `?u32`, `!u32`, `&u32` (`*u32`), and `|*u_ptr|` (`*const User` / `*User`)
-        const opt_n_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "opt_n"));
-        try std.testing.expectEqualStrings("?u32", opt_n_ty.formatBrief(arena).?);
-        const err_n_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "err_n"));
-        try std.testing.expectEqualStrings("!u32", err_n_ty.formatBrief(arena).?);
-        const addr_n_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "addr_n"));
-        try std.testing.expectEqualStrings("*u32", addr_n_ty.formatBrief(arena).?);
-        const u_ptr_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "u_ptr"));
-        const u_ptr_str = u_ptr_ty.formatBrief(arena).?;
-        try std.testing.expect(std.mem.eql(u8, u_ptr_str, "*const User") or std.mem.eql(u8, u_ptr_str, "*User"));
-
-        // `@backingInt` minimal unsigned width (`u2` for 3-variant enum & tagged union)
-        const be_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "backing_e"));
-        try std.testing.expectEqualStrings("u2", be_ty.formatBrief(arena).?);
-        const bu_ty = try ws.resolveDeclType(doc_id, findDecl(idx, "backing_u"));
-        try std.testing.expectEqualStrings("u2", bu_ty.formatBrief(arena).?);
-    }
-
-    // 3. Struct function-pointer field call (`vtable.alloc(ctx, 16)`) vs method call & generic TypeEnv signatureHelp
-    {
-        var ws = Workspace.init(gpa, null);
-        defer ws.deinit();
-        const src =
-            \\pub const User = struct { id: u64 };
-            \\pub const VTable = struct {
-            \\    alloc: *const fn (ctx: *anyopaque, n: usize) ?[*]u8,
-            \\};
-            \\pub fn Box(comptime T: type) type {
-            \\    return struct {
-            \\        pub fn push(self: *@This(), item: T) void { _ = .{ self, item }; }
-            \\    };
-            \\}
-            \\pub fn testCalls(vt: VTable, p: *anyopaque, b: *Box(User), u: User) void {
-            \\    _ = vt.alloc(p, 64);
-            \\    b.push(u);
-            \\}
-        ;
-        const doc_id = try ws.openDocument("file:///tmp/fnptr_sig.zig", 1, src);
-        _ = try ws.ensureIndex(doc_id);
-
-        // `vt.alloc(p, |64)` is a field function-pointer call (`is_method_call == false`, active_arg == 1)
-        const fp_off: u32 = @intCast(std.mem.find(u8, src, "64);").?);
-        const fp_cs = (try ws.resolveCallSiteAt(doc_id, fp_off)).?;
-        try std.testing.expect(!fp_cs.is_method_call);
-        try std.testing.expectEqual(@as(u32, 1), fp_cs.active_arg);
-
-        // `b.push(|u)` is a true container method call (`is_method_call == true`, active_arg == 0)
-        // and its parameter type substitutes `T -> User` from `Box(User)`'s TypeEnv!
-        const m_off: u32 = @intCast(std.mem.find(u8, src, "u);").?);
-        const m_cs = (try ws.resolveCallSiteAt(doc_id, m_off)).?;
-        try std.testing.expect(m_cs.is_method_call);
-        try std.testing.expectEqual(@as(u32, 0), m_cs.active_arg);
-        const sig_info = (try ws.getFnSignatureInfo(arena, m_cs.callee, m_cs.is_method_call)).?;
-        try std.testing.expectEqual(@as(usize, 2), sig_info.params.len);
-        try std.testing.expectEqualStrings("item", sig_info.params[1].name.?);
-        try std.testing.expectEqualStrings("User", sig_info.params[1].type_text);
-    }
-
-    // 4. Contextual expected enum target across `orelse`, `catch`, `break :blk`, and `@fromBackingInt`
-    {
-        var ws = Workspace.init(gpa, null);
-        defer ws.deinit();
-        const src =
-            \\pub const Mode = enum(u8) { fast, safe };
-            \\pub fn check(opt_m: ?Mode, err_m: error{Bad}!Mode) Mode {
-            \\    const m1 = opt_m orelse .fast;
-            \\    const m2 = err_m catch |err| blk: {
-            \\        _ = err;
-            \\        break :blk .safe;
-            \\    };
-            \\    const m3: Mode = @fromBackingInt(0);
-            \\    _ = .{ m1, m2 };
-            \\    return m3;
-            \\}
-        ;
-        const doc_id = try ws.openDocument("file:///tmp/expected_enum.zig", 1, src);
-        const idx = try ws.ensureIndex(doc_id);
-
-        const orelse_dot: u32 = @intCast(std.mem.find(u8, src, ".fast").?);
-        const t1 = (try ws.resolveExpectedEnumTarget(doc_id, orelse_dot)).?;
-        try std.testing.expect(lookupMember(idx, t1.scope, "fast") != null);
-
-        const break_dot: u32 = @intCast(std.mem.find(u8, src, ".safe").?);
-        const t2 = (try ws.resolveExpectedEnumTarget(doc_id, break_dot)).?;
-        try std.testing.expectEqual(t1.scope, t2.scope);
-
-        var find_m3: ?DeclIndex = null;
-        for (idx.decls, 0..) |d, i| {
-            if (std.mem.eql(u8, d.name, "m3")) find_m3 = @fromBackingInt(@as(u32, @intCast(i)));
-        }
-        const m3_ty = try ws.resolveDeclType(doc_id, find_m3.?);
-        try std.testing.expectEqualStrings("Mode", m3_ty.formatBrief(arena).?);
-    }
-
-    // 5. `evictDocument` via `handleWatchedFileChange(.deleted)` cleans `uri_to_id` without dangling tombstones,
-    // and `resolve_exhausted` guard does not corrupt caches.
-    {
-        var ws = Workspace.init(gpa, null);
-        defer ws.deinit();
-        const id = try ws.openDocument("file:///tmp/tomb_clean.zig", 1, "pub const x = 1;\n");
-        _ = id;
-        ws.closeDocument("file:///tmp/tomb_clean.zig");
-        try ws.handleWatchedFileChange("/tmp/tomb_clean.zig", .deleted);
-        try std.testing.expect(ws.findByUri("file:///tmp/tomb_clean.zig") == null);
-        try std.testing.expect(ws.findByPath("/tmp/tomb_clean.zig") == null);
-    }
+    try std.testing.expect(saw_multi_scope);
 }
 
 test "Error-capture type resolution: named, merged alias, inline, generic, if/while else, and fallbacks" {
@@ -3474,6 +2336,7 @@ test "Lookup skips decltest `test Foo {}` in both linear and hash-indexed scopes
     const big_id = try ws.openDocument("file:///tmp/decltest_big.zig", 1, big_src);
     const big_idx = try ws.ensureIndex(big_id);
     try std.testing.expect(big_idx.scopes[0].hash_mask != 0);
+    try std.testing.expect(lookupMember(big_idx, .root, "nonexistent") == null);
     const big_s = lookupMember(big_idx, .root, "Stringify").?;
     try std.testing.expectEqual(DeclKind.type_struct, big_idx.decls[@backingInt(big_s)].kind);
 

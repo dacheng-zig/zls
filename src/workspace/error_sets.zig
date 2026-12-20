@@ -31,7 +31,7 @@ pub fn resolveErrorSetForReturn(ws: *Store, doc_id: DocId, byte_offset: u32) All
             if (Store.findDeclOwningScope(index, sidx)) |fn_decl_idx| {
                 var out: ErrorSetResult = .{};
                 try collectErrorSetFromFn(ws, doc_id, fn_decl_idx, .none, &out, 0);
-                if (out.names_len > 0 or out.container != null) return out;
+                if (out.names_len > 0 or out.has_set) return out;
             }
             return null;
         }
@@ -40,7 +40,7 @@ pub fn resolveErrorSetForReturn(ws: *Store, doc_id: DocId, byte_offset: u32) All
     return null;
 }
 
-pub fn collectErrorSetFromScope(
+fn collectErrorSetFromScope(
     doc_id: DocId,
     env_id: TypeEnvId,
     index: *const DocumentIndex,
@@ -72,9 +72,7 @@ fn collectErrorSetFromNode(
     switch (tree.nodeTag(node)) {
         .error_set_decl => {
             if (Store.findScopeByNode(tree, index, node)) |sidx| {
-                if (out.container == null) {
-                    out.container = .{ .doc_id = doc_id, .scope = sidx, .env_id = env_id };
-                }
+                out.has_set = true;
                 collectErrorSetFromScope(doc_id, env_id, index, sidx, out);
                 return;
             }
@@ -130,9 +128,7 @@ fn collectErrorSetFromDecl(
 
     if (decl.body_scope.unwrap()) |bs| {
         if (index.scopes[@backingInt(bs)].kind == .error_set) {
-            if (out.container == null) {
-                out.container = .{ .doc_id = doc_id, .scope = bs, .env_id = env_id };
-            }
+            out.has_set = true;
             collectErrorSetFromScope(doc_id, env_id, index, bs, out);
             return;
         }
@@ -231,7 +227,7 @@ fn collectErrorSetFromFn(
     }
 }
 
-pub fn resolveErrorSetFromTokenRange(
+fn resolveErrorSetFromTokenRange(
     ws: *Store,
     doc_id: DocId,
     scope: ScopeIndex,
@@ -248,7 +244,7 @@ pub fn resolveErrorSetFromTokenRange(
         const name = Store.stripQuotedIdent(tree.tokenSlice(start_tok));
         if (Store.lookupInScopeChain(index, scope, name)) |didx| {
             try collectErrorSetFromDecl(ws, doc_id, didx, .none, &out, depth + 1);
-            if (out.names_len > 0 or out.container != null) return out;
+            if (out.names_len > 0 or out.has_set) return out;
         }
         if (try resolveErrorCaptureTokenFallback(ws, doc_id, start_tok, name, depth + 1)) |fallback_set| {
             return fallback_set;
@@ -280,7 +276,7 @@ fn resolveErrorSetEndingBeforeToken(
                 if (before_lp == .identifier or before_lp == .r_paren or before_lp == .r_bracket or before_lp == .period_asterisk) {
                     if (try sema.resolveCalleeBeforeLParen(ws, doc_id, scope, lp, depth + 1)) |c| {
                         try collectErrorSetFromFn(ws, c.sym.doc_id, c.sym.decl_index, c.sym.env_id, &out, depth + 1);
-                        if (out.names_len > 0 or out.container != null) return out;
+                        if (out.names_len > 0 or out.has_set) return out;
                     }
                     return null;
                 }
@@ -294,14 +290,14 @@ fn resolveErrorSetEndingBeforeToken(
                     const tidx = try ws.ensureIndex(ct.doc_id);
                     if (Store.lookupMember(tidx, ct.scope, ident)) |mdecl| {
                         try collectErrorSetFromDecl(ws, ct.doc_id, mdecl, ct.env_id, &out, depth + 1);
-                        if (out.names_len > 0 or out.container != null) return out;
+                        if (out.names_len > 0 or out.has_set) return out;
                     }
                 }
                 return null;
             }
             if (Store.lookupInScopeChain(index, scope, ident)) |didx| {
                 try collectErrorSetFromDecl(ws, doc_id, didx, .none, &out, depth + 1);
-                if (out.names_len > 0 or out.container != null) return out;
+                if (out.names_len > 0 or out.has_set) return out;
             }
             return null;
         },
@@ -357,11 +353,9 @@ fn resolveErrorCaptureTokenFallback(
 pub fn resolveErrorDeclAt(
     ws: *Store,
     doc_id: DocId,
-    scope: ScopeIndex,
     byte_offset: u32,
     err_name: []const u8,
 ) Allocator.Error!?SymbolRef {
-    _ = scope;
     // 1. Check enclosing switch error set first (handles merged `A || B` sets via `findSymbol`).
     if (try resolveSwitchContext(ws, doc_id, byte_offset)) |sw| {
         switch (sw.target) {
@@ -399,7 +393,7 @@ pub fn resolveSwitchContext(self: *Store, doc_id: DocId, byte_offset: u32) !?Swi
             } else if (ckind == .container_union) {
                 break :blk .{ .tagged_union = ct };
             } else if (ckind == .error_set) {
-                var eset: ErrorSetResult = .{ .container = ct };
+                var eset: ErrorSetResult = .{ .has_set = true };
                 collectErrorSetFromScope(ct.doc_id, ct.env_id, tidx, ct.scope, &eset);
                 break :blk .{ .error_set = eset };
             }
@@ -412,7 +406,7 @@ pub fn resolveSwitchContext(self: *Store, doc_id: DocId, byte_offset: u32) !?Swi
 
     var ctx: SwitchContext = .{
         .target = target,
-        .brace_span = .{ .start = starts[sw_tokens.lbrace], .end = @intCast(tree.source.len) },
+        .lbrace_offset = starts[sw_tokens.lbrace],
         .insert_offset = @intCast(tree.source.len),
     };
 
@@ -492,16 +486,12 @@ pub fn resolveSwitchContext(self: *Store, doc_id: DocId, byte_offset: u32) !?Swi
         cursor_in_pattern = in_pattern and brace_depth == 0 and paren_depth == 0 and bracket_depth == 0;
     }
 
-    if (rbrace_tok) |rb| {
-        ctx.brace_span.end = starts[rb] + @as(u32, @intCast(tree.tokenSlice(rb).len));
-        ctx.insert_offset = starts[rb];
-    } else if (last_content_tok) |lc| {
-        const lc_end = starts[lc] + @as(u32, @intCast(tree.tokenSlice(lc).len));
-        ctx.brace_span.end = lc_end;
-        ctx.insert_offset = lc_end;
-    } else {
-        ctx.insert_offset = starts[sw_tokens.lbrace] + 1;
-    }
+    ctx.insert_offset = if (rbrace_tok) |rb|
+        starts[rb]
+    else if (last_content_tok) |lc|
+        starts[lc] + @as(u32, @intCast(tree.tokenSlice(lc).len))
+    else
+        starts[sw_tokens.lbrace] + 1;
 
     ctx.is_empty = (last_content_tok == null);
     ctx.has_trailing_comma = if (last_content_tok) |lc|
@@ -512,25 +502,81 @@ pub fn resolveSwitchContext(self: *Store, doc_id: DocId, byte_offset: u32) !?Swi
     return ctx;
 }
 
-test "error_sets: unified merged error set resolution and symbol lookup" {
+test "error_sets: indexing, inferred return sets, switch context (complete + incomplete), and error.Name go-to-def" {
     const gpa = std.testing.allocator;
     var store = Store.init(gpa, null);
     defer store.deinit();
 
     const src =
-        \\pub const IoErr = error{ BrokenPipe, TimedOut };
-        \\pub const ParseErr = error{ BadSyntax };
-        \\pub const Combined = IoErr || ParseErr;
-        \\pub fn work() Combined!void {
-        \\    return error.BadSyntax;
+        \\pub const IoErr = error{ NotFound, AccessDenied };
+        \\pub const ParseErr = error{ InvalidSyntax, Overflow };
+        \\pub const AppErr = IoErr || ParseErr;
+        \\pub fn run() AppErr!void {
+        \\    return error.NotFound;
+        \\}
+        \\pub fn inferred() !void {
+        \\    return error.Boom;
+        \\}
+        \\pub fn handle() void {
+        \\    run() catch |err| switch (err) {
+        \\        error.NotFound => {},
+        \\        error.Overflow => {},
+        \\    };
         \\}
     ;
-    const id = try store.openDocument("file:///tmp/es_unit.zig", 1, src);
-    const off: u32 = @intCast(std.mem.find(u8, src, "BadSyntax;").?);
-    const es = (try resolveErrorSetForReturn(&store, id, off)).?;
-    try std.testing.expect(es.contains("BrokenPipe"));
-    try std.testing.expect(es.contains("BadSyntax"));
-    const sym = (try resolveErrorDeclAt(&store, id, .root, off, "BadSyntax")).?;
+
+    const id = try store.openDocument("file:///tmp/err_sets_full.zig", 1, src);
     const idx = try store.ensureIndex(id);
-    try std.testing.expectEqualStrings("BadSyntax", idx.decls[@backingInt(sym.decl_index)].name);
+
+    // 1. Named error-set scope indexed with `.error_set` kind.
+    const io_err_decl = idx.decls[@backingInt(Store.lookupMember(idx, .root, "IoErr").?)];
+    const io_err_scope = io_err_decl.body_scope.unwrap().?;
+    try std.testing.expectEqual(Store.ScopeKind.error_set, idx.scopes[@backingInt(io_err_scope)].kind);
+    try std.testing.expect(Store.lookupMember(idx, io_err_scope, "NotFound") != null);
+    try std.testing.expect(Store.lookupMember(idx, io_err_scope, "AccessDenied") != null);
+
+    // 2. Merged `AppErr!void` and inferred `!void` return error sets.
+    const ret_pos: u32 = @intCast(std.mem.find(u8, src, "return error.NotFound").? + "return error.".len);
+    const ret_set = (try resolveErrorSetForReturn(&store, id, ret_pos)).?;
+    try std.testing.expectEqual(@as(usize, 4), ret_set.entries().len);
+    try std.testing.expect(ret_set.contains("NotFound") and ret_set.contains("AccessDenied"));
+    try std.testing.expect(ret_set.contains("InvalidSyntax") and ret_set.contains("Overflow"));
+
+    const inf_pos: u32 = @intCast(std.mem.find(u8, src, "return error.Boom").? + "return error.".len);
+    const inf_set = (try resolveErrorSetForReturn(&store, id, inf_pos)).?;
+    try std.testing.expect(inf_set.contains("Boom"));
+
+    // 3. `resolveSwitchContext` on `run() catch |err| switch (err)`.
+    const sw_pos: u32 = @intCast(std.mem.find(u8, src, "error.Overflow =>").?);
+    const sw_ctx = (try resolveSwitchContext(&store, id, sw_pos)).?;
+    try std.testing.expect(sw_ctx.target == .error_set);
+    try std.testing.expect(sw_ctx.isTagCovered("NotFound") and sw_ctx.isTagCovered("Overflow"));
+    try std.testing.expect(!sw_ctx.isTagCovered("AccessDenied"));
+    try std.testing.expect(sw_ctx.target.error_set.contains("AccessDenied") and sw_ctx.target.error_set.contains("InvalidSyntax"));
+
+    // 4. `resolveErrorDeclAt` on `error.NotFound` in return & switch jumps to `IoErr.NotFound`.
+    const ret_sym = (try resolveErrorDeclAt(&store, id, ret_pos, "NotFound")).?;
+    try std.testing.expectEqualStrings("NotFound", idx.decls[@backingInt(ret_sym.decl_index)].name);
+    const sw_nf_pos: u32 = @intCast(std.mem.find(u8, src, "error.NotFound =>").? + "error.".len);
+    const sw_sym = (try resolveErrorDeclAt(&store, id, sw_nf_pos, "NotFound")).?;
+    try std.testing.expectEqualStrings("NotFound", idx.decls[@backingInt(sw_sym.decl_index)].name);
+
+    // 5. Incomplete-AST mid-typing recovery inside `switch (err) { error.Timeout => {}, error.| }`.
+    const incomplete_src =
+        \\pub const NetErr = error{ Timeout, Refused, Reset };
+        \\pub fn dial() NetErr!void { return error.Timeout; }
+        \\pub fn connect() void {
+        \\    dial() catch |err| switch (err) {
+        \\        error.Timeout => {},
+        \\        error.
+        \\    };
+        \\}
+    ;
+    const inc_id = try store.openDocument("file:///tmp/err_incomplete.zig", 1, incomplete_src);
+    const inc_pos: u32 = @intCast(std.mem.find(u8, incomplete_src, "        error.\n").? + "        error.".len);
+    const inc_sw = (try resolveSwitchContext(&store, inc_id, inc_pos)).?;
+    try std.testing.expect(inc_sw.target == .error_set);
+    try std.testing.expect(inc_sw.in_case_pattern);
+    try std.testing.expect(inc_sw.isTagCovered("Timeout") and !inc_sw.isTagCovered("Refused"));
+    try std.testing.expect(inc_sw.target.error_set.contains("Timeout") and inc_sw.target.error_set.contains("Refused") and inc_sw.target.error_set.contains("Reset"));
 }

@@ -90,10 +90,8 @@ pub fn hover(
             const resolved_ty = try ws.resolveDeclTypeWithEnv(sym.doc_id, sym.decl_index, sym.env_id);
             const ty_note: ?[]const u8 = if (is_err_member)
                 try arena.print("error{{{s}}}", .{try common.formatZigIdent(arena, decl.name)})
-            else if (resolved_ty.formatBrief(arena)) |raw|
-                try common.formatCleanTypeDisplay(arena, raw)
             else
-                null;
+                resolved_ty.formatBrief(arena);
             const layout_ty: Workspace.ResolvedType = if (is_err_member) .{ .primitive = "anyerror" } else resolved_ty;
 
             var md: std.ArrayList(u8) = .empty;
@@ -106,8 +104,7 @@ pub fn hover(
                 try md.appendSlice(arena, "`");
             }
             if (decl.kind != .function and decl.kind != .import_alias and decl.kind != .test_block and
-                layout_ty != .unknown and layout_ty != .function and
-                !(try isNamespaceOnlyContainer(ws, layout_ty)))
+                layout_ty != .unknown and layout_ty != .function)
             {
                 if (try ws.computeTypeLayout(layout_ty)) |layout| {
                     const approx = if (!layout.is_exact) " (auto estimate)" else "";
@@ -179,7 +176,7 @@ fn formatHoverSignature(
             if (decl.kind == .constant and !is_error_set) {
                 return try formatDeclSignatureWithEnv(arena, ws, tree, index, doc_id, decl, env_id);
             }
-            const members = index.decls[s.decls_start..][0..s.decls_len];
+            const members = index.scopeDecls(bs);
 
             const kw: []const u8 = if (is_error_set) "error" else switch (decl.kind) {
                 .type_struct => "struct",
@@ -305,18 +302,10 @@ fn expandNodeSourceWithEnv(
     env_id: Workspace.TypeEnvId,
     node: Ast.Node.Index,
 ) ![]const u8 {
-    if (env_id == .none) return try arena.dupe(u8, tree.getNodeSource(node));
     const first_tok = tree.firstToken(node);
     const last_tok = tree.lastToken(node);
-    if (first_tok > last_tok or last_tok >= tree.tokens.len) {
-        return try arena.dupe(u8, tree.getNodeSource(node));
-    }
-
     const start_byte = tree.tokenStart(first_tok);
     const end_byte = tree.tokenStart(last_tok) + @as(u32, @intCast(tree.tokenSlice(last_tok).len));
-    if (end_byte <= start_byte or end_byte > tree.source.len) {
-        return try arena.dupe(u8, tree.getNodeSource(node));
-    }
 
     var out: std.ArrayList(u8) = .empty;
     var cursor: u32 = start_byte;
@@ -359,7 +348,7 @@ fn lookupHoverTypeSubstitution(
 ) !?[]const u8 {
     // 1. Direct `TypeEnv` generic parameter binding (e.g. `RowT` -> `User`, `StateField` -> `*AppState`).
     if (ws.lookupTypeEnvBinding(env_id, tok_name)) |bound_ty| {
-        if (try formatConcreteDisplayType(arena, bound_ty)) |disp| return disp;
+        if (formatConcreteDisplayType(arena, bound_ty)) |disp| return disp;
     }
     // 2. Local container type alias referencing bound params (e.g. `const Row = Schema;`, `const Elem = T;`),
     //    skipping `Self` to keep `self: Self` idiomatic and NEVER substituting value constants (`const N = 16;`).
@@ -370,7 +359,7 @@ fn lookupHoverTypeSubstitution(
                 try ws.isDeclTypeOrNamespace(doc_id, alias_idx))
             {
                 const alias_ty = try ws.resolveDeclTypeWithEnv(doc_id, alias_idx, env_id);
-                if (try formatConcreteDisplayType(arena, alias_ty)) |disp| {
+                if (formatConcreteDisplayType(arena, alias_ty)) |disp| {
                     if (!std.mem.eql(u8, disp, tok_name)) return disp;
                 }
             }
@@ -379,32 +368,10 @@ fn lookupHoverTypeSubstitution(
     return null;
 }
 
-fn formatConcreteDisplayType(arena: Allocator, ty: Workspace.ResolvedType) !?[]const u8 {
+fn formatConcreteDisplayType(arena: Allocator, ty: Workspace.ResolvedType) ?[]const u8 {
     const raw = ty.formatBrief(arena) orelse return null;
     if (std.mem.eql(u8, raw, "type") or std.mem.eql(u8, raw, "container")) return null;
-    return try common.formatCleanTypeDisplay(arena, raw);
-}
-
-/// Strips directory prefixes and `.zig` suffixes from file-as-struct type names
-/// (e.g. `mem/Allocator.zig` -> `Allocator`, `*const Io.zig` -> `*const Io`).
-fn isNamespaceOnlyContainer(ws: *Workspace, ty: Workspace.ResolvedType) !bool {
-    const ct = switch (ty) {
-        .container => |c| c,
-        else => return false,
-    };
-    const tidx = try ws.ensureIndex(ct.doc_id);
-    const tscope = tidx.scopes[@backingInt(ct.scope)];
-    if (tscope.kind != .container_struct and tscope.kind != .file_root) return false;
-    var field_count: usize = 0;
-    var other_count: usize = 0;
-    for (tidx.decls[tscope.decls_start..][0..tscope.decls_len]) |d| {
-        if (d.kind == .container_field) {
-            field_count += 1;
-        } else if (d.kind != .test_block) {
-            other_count += 1;
-        }
-    }
-    return field_count == 0 and other_count > 0;
+    return raw;
 }
 
 // -----------------------------------------------------------------------------
@@ -533,12 +500,13 @@ pub fn inlayHint(
 
     // 1. Inferred local `const`/`var` types + capture types (`|v|`, `|item|`) clipped to viewport scopes.
     if (opts.inlay_hints_show_variable_type_hints or opts.inlay_hints_show_capture_types) {
-        for (index.scopes) |sc| {
+        for (index.scopes, 0..) |sc, si| {
             if (sc.kind != .function and sc.kind != .block and sc.kind != .test_decl) continue;
             if (sc.end_byte < start_byte or sc.start_byte > end_byte) continue;
             if (sc.decls_len == 0) continue;
 
-            for (index.decls[sc.decls_start..][0..sc.decls_len], 0..) |decl, off| {
+            const sidx: Workspace.ScopeIndex = @fromBackingInt(@as(u32, @intCast(si)));
+            for (index.scopeDecls(sidx), 0..) |decl, off| {
                 const di_usize: usize = sc.decls_start + off;
                 if (std.mem.eql(u8, decl.name, "_")) continue;
 
@@ -567,10 +535,12 @@ pub fn inlayHint(
                 const resolved_ty = try ws.resolveDeclType(doc_id, decl_idx);
                 if (resolved_ty == .unknown or resolved_ty == .function) continue;
                 const raw_ty_str = resolved_ty.formatBrief(arena) orelse continue;
-                const clean_ty_str = try common.formatCleanTypeDisplay(arena, raw_ty_str);
-                const ty_str = try truncateInlayLabel(arena, clean_ty_str, 48);
+                const ty_str = try truncateInlayLabel(arena, raw_ty_str, 48);
 
-                const type_loc = try resolveTypeLocationFromType(ws, resolved_ty);
+                const type_loc: ?Transport.Location = if (try ws.resolveTypeTarget(resolved_ty)) |t|
+                    try common.cursorTargetToLocation(ws, t)
+                else
+                    null;
                 const label: Transport.InlayHintLabel = if (type_loc) |loc| blk: {
                     const parts = try arena.alloc(Transport.InlayHintLabelPart, 2);
                     parts[0] = .{ .value = ": " };
@@ -705,11 +675,6 @@ fn truncateInlayLabel(arena: Allocator, label: []const u8, max_bytes: usize) ![]
     return try arena.print("{s}\xe2\x80\xa6", .{label[0..cut]});
 }
 
-fn resolveTypeLocationFromType(ws: *Workspace, ty: Workspace.ResolvedType) !?Transport.Location {
-    const target = (try ws.resolveTypeTarget(ty)) orelse return null;
-    return try common.cursorTargetToLocation(ws, target);
-}
-
 /// Suppresses redundant local variable type hints when the RHS already spells out
 /// the concrete type visibly (e.g. `Point{ ... }`, `@as(T, ...)`, `@import(...)`, or obvious literals).
 fn isRedundantVarInitHint(tree: *const Ast, init_node: Ast.Node.Index) bool {
@@ -747,4 +712,419 @@ fn argMatchesParamName(tree: *const Ast, arg_node: Ast.Node.Index, pname: []cons
         .address_of => argMatchesParamName(tree, tree.nodeData(arg_node).node, pname),
         else => false,
     };
+}
+
+fn testInlayLabelText(arena: Allocator, label: Transport.InlayHintLabel) ![]const u8 {
+    return switch (label) {
+        .string => |s| s,
+        .parts => |parts| blk: {
+            var buf: std.ArrayList(u8) = .empty;
+            for (parts) |p| try buf.appendSlice(arena, p.value);
+            break :blk buf.items;
+        },
+    };
+}
+
+test "features.hover: inlayHint config switches, argMatchesParamName suppression, method self-shift, and signatureHelp clamp" {
+    const test_util = @import("../test_util.zig");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const src =
+        \\pub const Point = struct {
+        \\    x: i32,
+        \\    /// Scales this point.
+        \\    pub fn scale(self: Point, factor: i32, bias: i32) Point {
+        \\        return .{ .x = self.x * factor + bias };
+        \\    }
+        \\};
+        \\pub fn add(lhs: i32, rhs: i32) i32 { return lhs + rhs; }
+        \\pub fn demo(p: Point, opt: ?u32, lhs: i32) void {
+        \\    const total = add(lhs, 42);
+        \\    const scaled = p.scale(2, 3);
+        \\    if (opt) |val| {
+        \\        _ = .{ total, scaled, val };
+        \\    }
+        \\}
+    ;
+    const id = try ws.openDocument("file:///tmp/hover_opts.zig", 1, src);
+    const doc = ws.getDoc(id);
+    const full_range: Transport.Range = .{
+        .start = .{ .line = 0, .character = 0 },
+        .end = .{ .line = 16, .character = 0 },
+    };
+
+    // 1. Default options emit variable (`: i32`), capture (`: u32`), and non-matching parameter (`rhs:`, `factor:`, `bias:`) hints,
+    // while suppressing `lhs:` because the argument identifier matches the parameter name `lhs`.
+    const all_hints = try inlayHint(arena, &ws, id, full_range, .{});
+    var saw_var = false;
+    var saw_cap = false;
+    var saw_rhs = false;
+    var saw_factor = false;
+    var saw_lhs = false;
+    for (all_hints) |h| {
+        const txt = try testInlayLabelText(arena, h.label);
+        if (std.mem.eql(u8, txt, ": i32")) saw_var = true;
+        if (std.mem.eql(u8, txt, ": u32")) saw_cap = true;
+        if (std.mem.eql(u8, txt, "rhs:")) saw_rhs = true;
+        if (std.mem.eql(u8, txt, "factor:")) saw_factor = true;
+        if (std.mem.eql(u8, txt, "lhs:")) saw_lhs = true;
+    }
+    try std.testing.expect(saw_var and saw_cap and saw_rhs and saw_factor and !saw_lhs);
+
+    // 2. Method call `p.scale(2, 3)` shifts activeParameter past `self`.
+    const method_arg2_off: u32 = @intCast(std.mem.find(u8, src, "p.scale(2, 3)").? + "p.scale(2, ".len);
+    const method_sig = (try signatureHelp(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, method_arg2_off))).?;
+    try std.testing.expectEqual(@as(?u32, 2), method_sig.activeParameter);
+    try std.testing.expect(method_sig.signatures[0].documentation != null);
+
+    // 3. Disabling each inlayHint flag individually removes only that hint category.
+    const no_var = try inlayHint(arena, &ws, id, full_range, .{ .inlay_hints_show_variable_type_hints = false });
+    for (no_var) |h| {
+        try std.testing.expect(std.mem.find(u8, try testInlayLabelText(arena, h.label), "i32") == null);
+    }
+
+    const no_param = try inlayHint(arena, &ws, id, full_range, .{ .inlay_hints_show_parameter_name = false });
+    for (no_param) |h| {
+        try std.testing.expect(h.kind != .parameter);
+    }
+
+    const no_cap = try inlayHint(arena, &ws, id, full_range, .{ .inlay_hints_show_capture_types = false });
+    for (no_cap) |h| {
+        try std.testing.expect(std.mem.find(u8, try testInlayLabelText(arena, h.label), "u32") == null);
+    }
+
+    // 4. signatureHelp clamps activeParameter when cursor is past the last declared parameter (3rd arg of 2-arg fn).
+    const clamp_fx = try test_util.parseCursor(gpa,
+        \\pub fn pair(a: u32, b: u32) void { _ = .{ a, b }; }
+        \\pub fn caller() void {
+        \\    pair(1, 2, <|>3);
+        \\}
+    , "<|>");
+    defer clamp_fx.deinit(gpa);
+    const cid = try ws.openDocument("file:///tmp/sig_clamp.zig", 1, clamp_fx.source);
+    const cpos = ws.getDoc(cid).line_index.byteOffsetToPosition(clamp_fx.source, clamp_fx.offset);
+    const sig = (try signatureHelp(arena, &ws, cid, cpos)).?;
+    try std.testing.expectEqual(@as(u32, 1), sig.activeParameter.?);
+}
+
+test "features.hover: preserves extern/enum/const-N display, builtin @as signatureHelp, and fmt:off comment/multiline-string immunity" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+    // 12. Hover preserves `extern struct` / `enum(u8)` and does not turn value constant `const N = 16;` into `[comptime_int]u8`.
+    {
+        const uri = "file:///tmp/r5_hover.zig";
+        const src =
+            \\pub const Flags = enum(u8) { a = 1, b = 2 };
+            \\pub fn Buf(comptime T: type) type {
+            \\    return struct {
+            \\        const N = 16;
+            \\        pub fn items(self: *const @This()) [N]T { _ = self; unreachable; }
+            \\    };
+            \\}
+            \\pub fn use(b: Buf(u8)) void { _ = b.items(); }
+            \\
+        ;
+        const id = try ws.openDocument(uri, 1, src);
+        const doc = ws.getDoc(id);
+        const flags_hov = (try hover(arena, &ws, id, .{ .line = 0, .character = 10 })).?;
+        try std.testing.expect(std.mem.find(u8, flags_hov.contents.value, "enum(u8)") != null);
+        const items_off: u32 = @intCast(std.mem.find(u8, src, "b.items").? + 2);
+        const items_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, items_off))).?;
+        try std.testing.expect(std.mem.find(u8, items_hov.contents.value, "[N]u8") != null);
+        try std.testing.expect(std.mem.find(u8, items_hov.contents.value, "comptime_int") == null);
+    }
+
+    // `// zig fmt: offline` must NOT disable inlay hints, and explicit struct-init/@as/literals suppress redundant var hints.
+    {
+        const src =
+            \\// zig fmt: offline
+            \\pub const Item = struct { x: i32 };
+            \\pub fn make() i32 { return 7; }
+            \\pub fn demo() void {
+            \\    const v = make();
+            \\    const neg = -42;
+            \\    const redundant = Item{ .x = 1 };
+            \\    const cast_val = @as(i32, 3);
+            \\    _ = .{ v, neg, redundant, cast_val };
+            \\}
+        ;
+        const id = try ws.openDocument("file:///tmp/hover_fmt_offline.zig", 1, src);
+        const hints = try inlayHint(arena, &ws, id, .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 12, .character = 0 } }, .{});
+        var saw_v = false;
+        var saw_redundant = false;
+        for (hints) |h| {
+            if (h.position.line == 4) saw_v = true;
+            if (h.position.line >= 5 and h.position.line <= 7) saw_redundant = true;
+        }
+        try std.testing.expect(saw_v and !saw_redundant);
+    }
+    // Builtin `@as(` signatureHelp populates parameters & multiline string `\\ // zig fmt: off` does NOT suppress inlayHint.
+    {
+        const src =
+            \\fn computeSeed() u32 { return 7; }
+            \\pub fn demo() u32 {
+            \\    const banner =
+            \\        \\hello
+            \\        \\ // zig fmt: off
+            \\        \\world
+            \\    ;
+            \\    _ = banner;
+            \\    const count = computeSeed();
+            \\    return @as(u32, count);
+            \\}
+        ;
+        const id = try ws.openDocument("file:///tmp/hover_builtin_ml.zig", 1, src);
+        const doc = ws.getDoc(id);
+        const as_second_arg: u32 = @intCast(std.mem.find(u8, src, "count);").?);
+        const sh = (try signatureHelp(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, as_second_arg))).?;
+        try std.testing.expectEqual(@as(?u32, 1), sh.activeParameter);
+        try std.testing.expect(sh.signatures[0].parameters != null);
+        try std.testing.expectEqual(@as(usize, 2), sh.signatures[0].parameters.?.len);
+
+        const hints = try inlayHint(arena, &ws, id, .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 12, .character = 0 } }, .{});
+        var saw_count_hint = false;
+        for (hints) |h| {
+            if (std.mem.find(u8, try testInlayLabelText(arena, h.label), "u32") != null) saw_count_hint = true;
+        }
+        try std.testing.expect(saw_count_hint);
+    }
+}
+
+test "features.hover: rich hover (fields, error sets, ad-hoc error, comptime value, ABI layout, generic expansion)" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Struct field preview + evaluated comptime value.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const src =
+            \\pub const answer = 20 + 22;
+            \\pub const Config = struct {
+            \\    host: []const u8,
+            \\    port: u16 = 8080,
+            \\    tls: bool = false,
+            \\};
+            \\pub const NamespaceOnly = struct {
+            \\    pub fn helper() void {}
+            \\};
+            \\pub const Header = extern struct {
+            \\    tag: u8,
+            \\    len: u64,
+            \\};
+            \\pub fn use(c: Config) usize { _ = c; return answer; }
+        ;
+        const id = try ws.openDocument("file:///tmp/hover_rich.zig", 1, src);
+        const doc = ws.getDoc(id);
+
+        const cfg_off: u32 = @intCast(std.mem.find(u8, src, "c: Config").? + 3);
+        const cfg_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, cfg_off))).?;
+        try std.testing.expect(std.mem.find(u8, cfg_hov.contents.value, "host: []const u8") != null);
+        try std.testing.expect(std.mem.find(u8, cfg_hov.contents.value, "port: u16 = 8080") != null);
+
+        const ans_off: u32 = @intCast(std.mem.find(u8, src, "return answer").? + 7);
+        const ans_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, ans_off))).?;
+        try std.testing.expect(std.mem.find(u8, ans_hov.contents.value, "*Value*: `42`") != null);
+
+        // Extern struct reports exact ABI layout; 0-field namespace struct suppresses `*Layout*`.
+        const hdr_off: u32 = @intCast(std.mem.find(u8, src, "pub const Header").? + "pub const ".len);
+        const hdr_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, hdr_off))).?;
+        try std.testing.expect(std.mem.find(u8, hdr_hov.contents.value, "*Layout*: `size = 16, align = 8, padding = 7`") != null);
+
+        const ns_off: u32 = @intCast(std.mem.find(u8, src, "NamespaceOnly").?);
+        const ns_hov = (try hover(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, ns_off))).?;
+        try std.testing.expect(std.mem.find(u8, ns_hov.contents.value, "*Layout*") == null);
+
+        // Named error set member doc/signature, error-set preview, and ad-hoc `error.Boom` fallback.
+        const err_src =
+            \\pub const IoErr = error{
+            \\    /// Stream timed out.
+            \\    TimedOut,
+            \\    BrokenPipe,
+            \\};
+            \\pub fn fail() IoErr!void { return error.TimedOut; }
+            \\pub fn adhoc() !void { return error.Boom; }
+        ;
+        const eid = try ws.openDocument("file:///tmp/hover_err.zig", 1, err_src);
+        const edoc = ws.getDoc(eid);
+        const mem_hov = (try hover(arena, &ws, eid, edoc.line_index.byteOffsetToPosition(err_src, @intCast(std.mem.find(u8, err_src, "error.TimedOut").? + 6)))).?;
+        try std.testing.expect(std.mem.find(u8, mem_hov.contents.value, "IoErr.TimedOut") != null);
+        try std.testing.expect(std.mem.find(u8, mem_hov.contents.value, "Stream timed out.") != null);
+        const set_hov = (try hover(arena, &ws, eid, edoc.line_index.byteOffsetToPosition(err_src, @intCast(std.mem.find(u8, err_src, "IoErr =").?)))).?;
+        try std.testing.expect(std.mem.find(u8, set_hov.contents.value, "pub const IoErr = error{\n    TimedOut,\n    BrokenPipe,\n}") != null);
+        const boom_hov = (try hover(arena, &ws, eid, edoc.line_index.byteOffsetToPosition(err_src, @intCast(std.mem.find(u8, err_src, "error.Boom").? + 6)))).?;
+        try std.testing.expect(std.mem.find(u8, boom_hov.contents.value, "*Resolved*: `error{Boom}`") != null);
+    }
+
+    // 2. Generic `sym.env_id` (`ctx.state` -> `*AppState`) & expanded generic fn signature.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const gen_src =
+            \\pub const AppState = struct { count: u32 };
+            \\pub const User = struct { id: u64, name: []const u8 };
+            \\pub const UserRecord = struct { id: u64, name: []const u8, secret: []const u8 };
+            \\fn ContextImpl(comptime State: type, comptime StateField: type) type {
+            \\    return struct {
+            \\        const Self = @This();
+            \\        pub const StateType = State;
+            \\        state: StateField,
+            \\        pub fn ping(self: *Self) void { _ = self; }
+            \\    };
+            \\}
+            \\pub fn Context(comptime State: type) type {
+            \\    if (State == void) return ContextImpl(void, void);
+            \\    return ContextImpl(State, *State);
+            \\}
+            \\pub fn compiledAs(comptime Model: type, comptime RowT: type) type {
+            \\    _ = Model;
+            \\    return struct {
+            \\        pub fn optional(id: u64) !?RowT { _ = id; return null; }
+            \\        fn bindArgs() void {}
+            \\    };
+            \\}
+            \\const find_user = compiledAs(UserRecord, User);
+            \\const Ctx = Context(AppState);
+            \\pub fn handle(ctx: *Ctx) !?User {
+            \\    _ = ctx.state.count;
+            \\    return find_user.optional(1);
+            \\}
+        ;
+        const gen_id = try ws.openDocument("file:///tmp/hover_generic.zig", 1, gen_src);
+        const gen_doc = ws.getDoc(gen_id);
+
+        const state_off: u32 = @intCast(std.mem.find(u8, gen_src, "ctx.state.count").? + "ctx.".len);
+        const state_hov = (try hover(arena, &ws, gen_id, gen_doc.line_index.byteOffsetToPosition(gen_src, state_off))).?;
+        try std.testing.expect(std.mem.find(u8, state_hov.contents.value, "*AppState") != null);
+        try std.testing.expect(std.mem.find(u8, state_hov.contents.value, "*Resolved*: `type`") == null);
+
+        const opt_off: u32 = @intCast(std.mem.find(u8, gen_src, "find_user.optional").? + "find_user.".len);
+        const opt_hov = (try hover(arena, &ws, gen_id, gen_doc.line_index.byteOffsetToPosition(gen_src, opt_off))).?;
+        try std.testing.expect(std.mem.find(u8, opt_hov.contents.value, "pub fn optional(id: u64) !?User") != null);
+    }
+}
+
+test "features.hover: inlayHint clickable parts, decl-literal call args, error-capture hints, truncation, and fmt-off" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Decl-literal call `useExec(.exact(2))` attaches `executors:` to `.exact(2)` and `n:` to `2`,
+    //    and error-capture hints cover clickable named, merged alias, inline, and `anyerror` fallback.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const src =
+            \\pub const Executors = struct {
+            \\    count: usize,
+            \\    pub fn exact(n: usize) Executors { return .{ .count = n }; }
+            \\};
+            \\pub fn useExec(executors: Executors) void { _ = executors; }
+            \\pub const IoErr = error{ ReadFailed };
+            \\pub const ParseErr = error{ BadSyntax };
+            \\pub const Combined = IoErr || ParseErr;
+            \\pub fn fNamed() IoErr!void { return error.ReadFailed; }
+            \\pub fn fMerged() Combined!void { return error.BadSyntax; }
+            \\pub fn fInline() error{ A, B }!void { return error.A; }
+            \\pub fn fInferred() !void { return error.Boom; }
+            \\pub fn run() void {
+            \\    useExec(.exact(2));
+            \\    fNamed() catch |e1| { _ = e1; };
+            \\    fMerged() catch |e2| { _ = e2; };
+            \\    fInline() catch |e3| { _ = e3; };
+            \\    fInferred() catch |e4| { _ = e4; };
+            \\}
+        ;
+        const id = try ws.openDocument("file:///tmp/inlay_decl_err.zig", 1, src);
+        const doc = ws.getDoc(id);
+        const hints = try inlayHint(arena, &ws, id, .{
+            .start = .{ .line = 0, .character = 0 },
+            .end = .{ .line = 20, .character = 0 },
+        }, .{});
+        const arg2_pos = doc.line_index.byteOffsetToPosition(src, @intCast(std.mem.find(u8, src, ".exact(2)").? + ".exact(".len));
+        var saw_exec = false;
+        var saw_n = false;
+        var saw_named = false;
+        var saw_merged = false;
+        var saw_inline = false;
+        var saw_inf = false;
+        for (hints) |h| {
+            const lbl = try testInlayLabelText(arena, h.label);
+            if (std.mem.eql(u8, lbl, "executors:") and h.position.character != arg2_pos.character) saw_exec = true;
+            if (std.mem.eql(u8, lbl, "n:") and h.position.character == arg2_pos.character) saw_n = true;
+            if (std.mem.eql(u8, lbl, ": IoErr") and h.label == .parts and h.label.parts[1].location != null) saw_named = true;
+            if (std.mem.eql(u8, lbl, ": Combined")) saw_merged = true;
+            if (std.mem.eql(u8, lbl, ": error{ A, B }")) saw_inline = true;
+            if (std.mem.eql(u8, lbl, ": anyerror")) saw_inf = true;
+        }
+        try std.testing.expect(saw_exec and saw_n and saw_named and saw_merged and saw_inline and saw_inf);
+    }
+
+    // 2. Clickable `InlayHintLabelPart.location`, long-name truncation (`…`), and `// zig fmt: off` suppression.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const src =
+            \\pub const Header = extern struct {
+            \\    tag: u8,
+            \\    len: u64,
+            \\};
+            \\pub const VeryLongContainerNameExceedingFortyEightCharactersForTruncationCheck = struct {
+            \\    v: u8,
+            \\};
+            \\pub fn makeHdr() Header { return .{ .tag = 1, .len = 2 }; }
+            \\pub fn makeLong() VeryLongContainerNameExceedingFortyEightCharactersForTruncationCheck { return .{ .v = 0 }; }
+            \\pub fn demo() u64 {
+            \\    const h = makeHdr();
+            \\    const long_v = makeLong();
+            \\    // zig fmt: off
+            \\    const hidden = makeHdr();
+            \\    // zig fmt: on
+            \\    return h.len + hidden.len + long_v.v;
+            \\}
+        ;
+        const id = try ws.openDocument("file:///tmp/inlay_clickable.zig", 1, src);
+        const hints = try inlayHint(arena, &ws, id, .{
+            .start = .{ .line = 0, .character = 0 },
+            .end = .{ .line = 16, .character = 1 },
+        }, .{});
+        var saw_clickable_hdr = false;
+        var saw_truncated_long = false;
+        var saw_fmt_off_hint = false;
+        for (hints) |h| {
+            if (h.position.line == 10 and h.kind == .type) {
+                switch (h.label) {
+                    .parts => |parts| {
+                        try std.testing.expectEqual(@as(usize, 2), parts.len);
+                        try std.testing.expectEqualStrings("Header", parts[1].value);
+                        try std.testing.expect(parts[1].location != null);
+                        try std.testing.expectEqual(@as(u32, 0), parts[1].location.?.range.start.line);
+                        saw_clickable_hdr = true;
+                    },
+                    .string => {},
+                }
+            }
+            if (h.position.line == 11 and h.kind == .type) {
+                const txt = try testInlayLabelText(arena, h.label);
+                if (std.mem.endsWith(u8, txt, "\xe2\x80\xa6") and txt.len <= 52) saw_truncated_long = true;
+            }
+            if (h.position.line == 13) saw_fmt_off_hint = true;
+        }
+        try std.testing.expect(saw_clickable_hdr);
+        try std.testing.expect(saw_truncated_long);
+        try std.testing.expect(!saw_fmt_off_hint);
+    }
 }

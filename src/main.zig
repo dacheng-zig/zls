@@ -25,36 +25,39 @@ const ParseLspFlagsResult = union(enum) {
     unknown_arg: []const u8,
 };
 
+fn takeFlagValue(args: []const []const u8, idx: *usize, comptime name: []const u8, out: *?[]const u8) ?[]const u8 {
+    const arg = args[idx.*];
+    if (std.mem.eql(u8, arg, name)) {
+        if (idx.* + 1 >= args.len) return name;
+        idx.* += 1;
+        out.* = args[idx.*];
+        return null;
+    }
+    const eq_prefix = name ++ "=";
+    if (std.mem.startsWith(u8, arg, eq_prefix)) {
+        const val = arg[eq_prefix.len..];
+        if (val.len == 0) return name;
+        out.* = val;
+        return null;
+    }
+    return "";
+}
+
 fn parseLspFlags(args: []const []const u8) ParseLspFlagsResult {
     var flags: LspFlags = .{};
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--config-path")) {
-            if (i + 1 >= args.len) return .{ .missing_value = arg };
-            i += 1;
-            flags.config_path = args[i];
-        } else if (std.mem.startsWith(u8, arg, "--config-path=")) {
-            const val = arg["--config-path=".len..];
-            if (val.len == 0) return .{ .missing_value = "--config-path" };
-            flags.config_path = val;
-        } else if (std.mem.eql(u8, arg, "--log-level")) {
-            if (i + 1 >= args.len) return .{ .missing_value = arg };
-            i += 1;
-            flags.log_level = args[i];
-        } else if (std.mem.startsWith(u8, arg, "--log-level=")) {
-            const val = arg["--log-level=".len..];
-            if (val.len == 0) return .{ .missing_value = "--log-level" };
-            flags.log_level = val;
-        } else if (std.mem.eql(u8, arg, "--log-file")) {
-            if (i + 1 >= args.len) return .{ .missing_value = arg };
-            i += 1;
-            flags.log_file = args[i];
-        } else if (std.mem.startsWith(u8, arg, "--log-file=")) {
-            const val = arg["--log-file=".len..];
-            if (val.len == 0) return .{ .missing_value = "--log-file" };
-            flags.log_file = val;
-        } else if (std.mem.eql(u8, arg, "--enable-debug-log")) {
+        if (takeFlagValue(args, &i, "--config-path", &flags.config_path)) |missing| {
+            if (missing.len > 0) return .{ .missing_value = missing };
+        } else continue;
+        if (takeFlagValue(args, &i, "--log-level", &flags.log_level)) |missing| {
+            if (missing.len > 0) return .{ .missing_value = missing };
+        } else continue;
+        if (takeFlagValue(args, &i, "--log-file", &flags.log_file)) |missing| {
+            if (missing.len > 0) return .{ .missing_value = missing };
+        } else continue;
+        if (std.mem.eql(u8, arg, "--enable-debug-log")) {
             flags.enable_debug_log = true;
         } else {
             return .{ .unknown_arg = arg };
@@ -63,62 +66,100 @@ fn parseLspFlags(args: []const []const u8) ParseLspFlagsResult {
     return .{ .ok = flags };
 }
 
+const CliCommand = union(enum) {
+    version,
+    help,
+    check: []const u8,
+    @"test": []const u8,
+    watch: []const u8,
+    bench: []const u8,
+    lsp: LspFlags,
+};
+
+const ParseCliResult = union(enum) {
+    ok: CliCommand,
+    missing_value: []const u8,
+    missing_bench_file,
+    unknown_arg: []const u8,
+};
+
+fn parseCliArgs(args: []const []const u8) ParseCliResult {
+    if (args.len == 0) return .{ .ok = .{ .lsp = .{} } };
+
+    if (std.mem.eql(u8, args[0], "--version") or std.mem.eql(u8, args[0], "version")) {
+        return .{ .ok = .version };
+    }
+    if (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
+        return .{ .ok = .help };
+    }
+    if (std.mem.eql(u8, args[0], "--check")) {
+        return .{ .ok = .{ .check = if (args.len >= 2) args[1] else "." } };
+    }
+    if (std.mem.eql(u8, args[0], "--test")) {
+        return .{ .ok = .{ .@"test" = if (args.len >= 2) args[1] else "." } };
+    }
+    if (std.mem.eql(u8, args[0], "--watch")) {
+        return .{ .ok = .{ .watch = if (args.len >= 2) args[1] else "." } };
+    }
+    if (std.mem.eql(u8, args[0], "--bench")) {
+        if (args.len < 2) return .missing_bench_file;
+        return .{ .ok = .{ .bench = args[1] } };
+    }
+
+    return switch (parseLspFlags(args)) {
+        .ok => |flags| .{ .ok = .{ .lsp = flags } },
+        .missing_value => |flag| .{ .missing_value = flag },
+        .unknown_arg => |bad| .{ .unknown_arg = bad },
+    };
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const gpa = init.gpa;
     const arena = init.arena.allocator();
 
     const args = try init.minimal.args.toSlice(arena);
+    const cli_args = if (args.len >= 2) args[1..] else &.{};
 
-    if (args.len >= 2) {
-        if (std.mem.eql(u8, args[1], "--version") or std.mem.eql(u8, args[1], "version")) {
-            try runVersion(gpa, io);
-            return 0;
-        }
-        if (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
-            try printUsage(io);
-            return 0;
-        }
-        if (std.mem.eql(u8, args[1], "--check")) {
-            const dir = if (args.len >= 3) args[2] else ".";
-            return try runCheck(gpa, io, dir);
-        }
-        if (std.mem.eql(u8, args[1], "--test")) {
-            const dir = if (args.len >= 3) args[2] else ".";
-            return try runTest(gpa, io, dir);
-        }
-        if (std.mem.eql(u8, args[1], "--watch")) {
-            const dir = if (args.len >= 3) args[2] else ".";
-            return try runWatch(gpa, io, dir);
-        }
-        if (std.mem.eql(u8, args[1], "--bench")) {
-            if (args.len < 3) {
-                try Io.File.stderr().writeStreamingAll(io, "usage: zls --bench <file.zig>\n");
-                return 2;
-            }
-            try runBench(gpa, io, args[2]);
-            return 0;
-        }
-        switch (parseLspFlags(args[1..])) {
-            .ok => |flags| return try runLspServer(gpa, arena, io, flags),
-            .missing_value => |flag| {
-                var err_buf: [512]u8 = undefined;
-                var err_w = Io.File.stderr().writer(io, &err_buf);
-                try err_w.interface.print("error: option '{s}' requires a value (run 'zls --help' for usage)\n", .{flag});
-                try err_w.interface.flush();
-                return 2;
+    switch (parseCliArgs(cli_args)) {
+        .ok => |cmd| switch (cmd) {
+            .version => {
+                try runVersion(gpa, io);
+                return 0;
             },
-            .unknown_arg => |bad| {
-                var err_buf: [512]u8 = undefined;
-                var err_w = Io.File.stderr().writer(io, &err_buf);
-                try err_w.interface.print("error: unknown argument '{s}' (run 'zls --help' for usage)\n", .{bad});
-                try err_w.interface.flush();
-                return 2;
+            .help => {
+                try printUsage(io);
+                return 0;
             },
-        }
+            .check => |dir| return try runCheck(gpa, io, dir),
+            .@"test" => |dir| return try runTest(gpa, io, dir),
+            .watch => |dir| return try runWatch(gpa, io, dir),
+            .bench => |file_path| {
+                try runBench(gpa, io, file_path);
+                return 0;
+            },
+            .lsp => |flags| return try runLspServer(gpa, arena, io, flags),
+        },
+        .missing_bench_file => {
+            try Io.File.stderr().writeStreamingAll(io, "usage: zls --bench <file.zig>\n");
+            return 2;
+        },
+        .missing_value => |flag| {
+            printStderr(io, "error: option '{s}' requires a value (run 'zls --help' for usage)\n", .{flag});
+            return 2;
+        },
+        .unknown_arg => |bad| {
+            printStderr(io, "error: unknown argument '{s}' (run 'zls --help' for usage)\n", .{bad});
+            return 2;
+        },
     }
+}
 
-    return try runLspServer(gpa, arena, io, .{});
+fn printStderr(io: Io, comptime fmt: []const u8, args: anytype) void {
+    var buf: [512]u8 = undefined;
+    var w = Io.File.stderr().writer(io, &buf);
+    w.interface.print(fmt, args) catch return;
+    w.interface.flush() catch {};
 }
 
 const LspStdioState = struct {
@@ -128,6 +169,22 @@ const LspStdioState = struct {
     stdout_writer: Io.File.Writer = undefined,
 };
 
+fn writeLspFlagNotes(w: *Io.Writer, flags: LspFlags) void {
+    if (flags.log_file) |lf| {
+        w.print("zls: note: --log-file '{s}' is accepted for client compatibility; file logging is disabled (stderr only)\n", .{lf}) catch {};
+    }
+    if (flags.log_level) |lvl| {
+        const valid = std.mem.eql(u8, lvl, "err") or std.mem.eql(u8, lvl, "error") or
+            std.mem.eql(u8, lvl, "warn") or std.mem.eql(u8, lvl, "info") or
+            std.mem.eql(u8, lvl, "debug");
+        if (!valid) {
+            w.print("zls: warning: unrecognized --log-level '{s}' (expected err|warn|info|debug)\n", .{lvl}) catch {};
+        }
+    } else if (flags.enable_debug_log) {
+        w.print("zls: note: --enable-debug-log accepted for legacy client compatibility\n", .{}) catch {};
+    }
+}
+
 fn runLspServer(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, flags: LspFlags) !u8 {
     // Allocate stdio buffers in process-lifetime `init.arena` so a detached stdin reader
     // thread (when the client sends `exit` without closing its pipe) never touches popped stack memory.
@@ -135,48 +192,24 @@ fn runLspServer(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, flags:
     stdio.stdin_reader = Io.File.stdin().reader(io, &stdio.stdin_buf);
     stdio.stdout_writer = Io.File.stdout().writer(io, &stdio.stdout_buf);
 
-    var server = try zls.Server.init(gpa, io, &stdio.stdin_reader.interface, &stdio.stdout_writer.interface, .{
-        .bsp_mode = .async_worker,
-    });
+    var server = try zls.Server.init(gpa, io, &stdio.stdin_reader.interface, &stdio.stdout_writer.interface, .{});
     defer server.deinit();
 
     // Honest CLI diagnostics on stderr (never pollutes LSP stdio JSON-RPC on stdout).
-    if (flags.log_file) |lf| {
-        var note_buf: [512]u8 = undefined;
+    {
+        var note_buf: [1024]u8 = undefined;
         var note_w = Io.File.stderr().writer(io, &note_buf);
-        note_w.interface.print("zls: note: --log-file '{s}' is accepted for client compatibility; file logging is disabled (stderr only)\n", .{lf}) catch {};
-        note_w.interface.flush() catch {};
-    }
-    if (flags.log_level) |lvl| {
-        const valid = std.mem.eql(u8, lvl, "err") or std.mem.eql(u8, lvl, "error") or
-            std.mem.eql(u8, lvl, "warn") or std.mem.eql(u8, lvl, "info") or
-            std.mem.eql(u8, lvl, "debug");
-        if (!valid) {
-            var note_buf: [256]u8 = undefined;
-            var note_w = Io.File.stderr().writer(io, &note_buf);
-            note_w.interface.print("zls: warning: unrecognized --log-level '{s}' (expected err|warn|info|debug)\n", .{lvl}) catch {};
-            note_w.interface.flush() catch {};
-        }
-    } else if (flags.enable_debug_log) {
-        var note_buf: [256]u8 = undefined;
-        var note_w = Io.File.stderr().writer(io, &note_buf);
-        note_w.interface.print("zls: note: --enable-debug-log accepted for legacy client compatibility\n", .{}) catch {};
+        writeLspFlagNotes(&note_w.interface, flags);
         note_w.interface.flush() catch {};
     }
 
     if (flags.config_path) |cfg_path| {
         if (Io.Dir.cwd().readFileAlloc(io, cfg_path, arena, .limited(1024 * 1024))) |cfg_bytes| {
             server.applyConfigJsonBytes(cfg_bytes) catch |err| {
-                var warn_buf: [512]u8 = undefined;
-                var warn_w = Io.File.stderr().writer(io, &warn_buf);
-                warn_w.interface.print("warning: failed to parse config '{s}': {s}\n", .{ cfg_path, @errorName(err) }) catch {};
-                warn_w.interface.flush() catch {};
+                printStderr(io, "warning: failed to parse config '{s}': {s}\n", .{ cfg_path, @errorName(err) });
             };
         } else |err| {
-            var warn_buf: [512]u8 = undefined;
-            var warn_w = Io.File.stderr().writer(io, &warn_buf);
-            warn_w.interface.print("warning: failed to read config '{s}': {s}\n", .{ cfg_path, @errorName(err) }) catch {};
-            warn_w.interface.flush() catch {};
+            printStderr(io, "warning: failed to read config '{s}': {s}\n", .{ cfg_path, @errorName(err) });
         }
     }
 
@@ -252,17 +285,36 @@ fn writeDiagnostics(w: *Io.Writer, diagnostics: []const zls.BuildHost.CompilerDi
     }
 }
 
+const ProjectBootstrap = struct {
+    env: zls.BuildHost.ZigEnv,
+    project_dir: []u8,
+
+    fn init(gpa: std.mem.Allocator, io: Io, raw_dir: []const u8) !ProjectBootstrap {
+        var env = try zls.BuildHost.discoverZigEnv(gpa, io, null);
+        errdefer env.deinit(gpa);
+        const project_dir = try resolveProjectDir(gpa, io, raw_dir);
+        return .{ .env = env, .project_dir = project_dir };
+    }
+
+    fn deinit(self: *ProjectBootstrap, gpa: std.mem.Allocator) void {
+        gpa.free(self.project_dir);
+        self.env.deinit(gpa);
+    }
+
+    fn sessionOptions(self: *const ProjectBootstrap) zls.BuildHost.SessionOptions {
+        return .{
+            .zig_lib_dir = self.env.lib_dir,
+            .global_cache_dir = if (self.env.global_cache_dir.len > 0) self.env.global_cache_dir else null,
+        };
+    }
+};
+
 fn runCheck(gpa: std.mem.Allocator, io: Io, raw_dir: []const u8) !u8 {
-    var env = try zls.BuildHost.discoverZigEnv(gpa, io, null);
-    defer env.deinit(gpa);
+    var boot = try ProjectBootstrap.init(gpa, io, raw_dir);
+    defer boot.deinit(gpa);
+    const project_dir = boot.project_dir;
 
-    const project_dir = try resolveProjectDir(gpa, io, raw_dir);
-    defer gpa.free(project_dir);
-
-    var snap = try zls.BuildHost.runOnce(gpa, io, env.zig_exe, project_dir, .{
-        .zig_lib_dir = env.lib_dir,
-        .global_cache_dir = if (env.global_cache_dir.len > 0) env.global_cache_dir else null,
-    }, .check);
+    var snap = try zls.BuildHost.runOnce(gpa, io, boot.env.zig_exe, project_dir, boot.sessionOptions(), .check);
     defer snap.deinit(gpa);
 
     var out_buf: [4096]u8 = undefined;
@@ -312,16 +364,11 @@ fn runCheck(gpa: std.mem.Allocator, io: Io, raw_dir: []const u8) !u8 {
 }
 
 fn runTest(gpa: std.mem.Allocator, io: Io, raw_dir: []const u8) !u8 {
-    var env = try zls.BuildHost.discoverZigEnv(gpa, io, null);
-    defer env.deinit(gpa);
+    var boot = try ProjectBootstrap.init(gpa, io, raw_dir);
+    defer boot.deinit(gpa);
+    const project_dir = boot.project_dir;
 
-    const project_dir = try resolveProjectDir(gpa, io, raw_dir);
-    defer gpa.free(project_dir);
-
-    var snap = try zls.BuildHost.runOnce(gpa, io, env.zig_exe, project_dir, .{
-        .zig_lib_dir = env.lib_dir,
-        .global_cache_dir = if (env.global_cache_dir.len > 0) env.global_cache_dir else null,
-    }, .@"test");
+    var snap = try zls.BuildHost.runOnce(gpa, io, boot.env.zig_exe, project_dir, boot.sessionOptions(), .@"test");
     defer snap.deinit(gpa);
 
     var out_buf: [4096]u8 = undefined;
@@ -356,16 +403,11 @@ fn runTest(gpa: std.mem.Allocator, io: Io, raw_dir: []const u8) !u8 {
 }
 
 fn runWatch(gpa: std.mem.Allocator, io: Io, raw_dir: []const u8) !u8 {
-    var env = try zls.BuildHost.discoverZigEnv(gpa, io, null);
-    defer env.deinit(gpa);
+    var boot = try ProjectBootstrap.init(gpa, io, raw_dir);
+    defer boot.deinit(gpa);
+    const project_dir = boot.project_dir;
 
-    const project_dir = try resolveProjectDir(gpa, io, raw_dir);
-    defer gpa.free(project_dir);
-
-    var session = try zls.BuildHost.PersistentSession.start(gpa, io, env.zig_exe, project_dir, .{
-        .zig_lib_dir = env.lib_dir,
-        .global_cache_dir = env.global_cache_dir,
-    });
+    var session = try zls.BuildHost.PersistentSession.start(gpa, io, boot.env.zig_exe, project_dir, boot.sessionOptions());
     defer session.deinit();
 
     var out_buf: [4096]u8 = undefined;
@@ -680,29 +722,94 @@ fn runBench(gpa: std.mem.Allocator, io: Io, file_path: []const u8) !void {
     try w.interface.flush();
 }
 
-test "main module compiles" {
-    const parsed = try std.SemanticVersion.parse(zls.version);
-    try std.testing.expect(zls.version.len > 0);
-    _ = parsed;
+test {
+    std.testing.refAllDecls(@This());
 }
 
-test "parseLspFlags accepts ZLS client flags and rejects unknown arguments" {
-    const r1 = parseLspFlags(&.{ "--config-path", "/tmp/zls.json", "--log-level", "debug", "--enable-debug-log" });
-    try std.testing.expect(r1 == .ok);
-    try std.testing.expectEqualStrings("/tmp/zls.json", r1.ok.config_path.?);
-    try std.testing.expectEqualStrings("debug", r1.ok.log_level.?);
-    try std.testing.expect(r1.ok.enable_debug_log);
+test "parseCliArgs dispatches all subcommands, LSP flags, and error cases" {
+    const empty = parseCliArgs(&.{});
+    try std.testing.expect(empty == .ok and empty.ok == .lsp);
+    try std.testing.expect(empty.ok.lsp.config_path == null and !empty.ok.lsp.enable_debug_log);
 
-    const r2 = parseLspFlags(&.{ "--config-path=/tmp/alt.json", "--log-file=/tmp/zls.log" });
-    try std.testing.expect(r2 == .ok);
-    try std.testing.expectEqualStrings("/tmp/alt.json", r2.ok.config_path.?);
-    try std.testing.expectEqualStrings("/tmp/zls.log", r2.ok.log_file.?);
+    try std.testing.expectEqual(CliCommand.version, parseCliArgs(&.{"--version"}).ok);
+    try std.testing.expectEqual(CliCommand.version, parseCliArgs(&.{"version"}).ok);
+    try std.testing.expectEqual(CliCommand.help, parseCliArgs(&.{"--help"}).ok);
+    try std.testing.expectEqual(CliCommand.help, parseCliArgs(&.{"-h"}).ok);
 
-    const r3 = parseLspFlags(&.{"--config-path"});
-    try std.testing.expect(r3 == .missing_value);
-    try std.testing.expectEqualStrings("--config-path", r3.missing_value);
+    try std.testing.expectEqualStrings(".", parseCliArgs(&.{"--check"}).ok.check);
+    try std.testing.expectEqualStrings("sub/pkg", parseCliArgs(&.{ "--check", "sub/pkg" }).ok.check);
+    try std.testing.expectEqualStrings(".", parseCliArgs(&.{"--test"}).ok.@"test");
+    try std.testing.expectEqualStrings("/proj", parseCliArgs(&.{ "--test", "/proj" }).ok.@"test");
+    try std.testing.expectEqualStrings(".", parseCliArgs(&.{"--watch"}).ok.watch);
+    try std.testing.expectEqualStrings("app", parseCliArgs(&.{ "--watch", "app" }).ok.watch);
 
-    const r4 = parseLspFlags(&.{"--unknown-flag"});
-    try std.testing.expect(r4 == .unknown_arg);
-    try std.testing.expectEqualStrings("--unknown-flag", r4.unknown_arg);
+    try std.testing.expect(parseCliArgs(&.{"--bench"}) == .missing_bench_file);
+    try std.testing.expectEqualStrings("src/main.zig", parseCliArgs(&.{ "--bench", "src/main.zig" }).ok.bench);
+
+    const r1 = parseCliArgs(&.{ "--config-path", "/tmp/zls.json", "--log-level", "debug", "--log-file", "/tmp/out.log", "--enable-debug-log" }).ok.lsp;
+    try std.testing.expectEqualStrings("/tmp/zls.json", r1.config_path.?);
+    try std.testing.expectEqualStrings("debug", r1.log_level.?);
+    try std.testing.expectEqualStrings("/tmp/out.log", r1.log_file.?);
+    try std.testing.expect(r1.enable_debug_log);
+
+    const r2 = parseCliArgs(&.{ "--config-path=/tmp/alt.json", "--log-level=warn", "--log-file=/tmp/zls.log" }).ok.lsp;
+    try std.testing.expectEqualStrings("/tmp/alt.json", r2.config_path.?);
+    try std.testing.expectEqualStrings("warn", r2.log_level.?);
+    try std.testing.expectEqualStrings("/tmp/zls.log", r2.log_file.?);
+
+    for (
+        [_][]const []const u8{ &.{"--config-path"}, &.{"--config-path="}, &.{"--log-level"}, &.{"--log-level="}, &.{"--log-file"}, &.{"--log-file="} },
+        [_][]const u8{ "--config-path", "--config-path", "--log-level", "--log-level", "--log-file", "--log-file" },
+    ) |args, exp| {
+        const res = parseCliArgs(args);
+        try std.testing.expectEqualStrings(exp, res.missing_value);
+    }
+
+    try std.testing.expectEqualStrings("--nope", parseCliArgs(&.{"--nope"}).unknown_arg);
+}
+
+test "writeDiagnostics formats single-point, span, and note entries as 1-based" {
+    const gpa = std.testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    var p_note = "src/a.zig".*;
+    var m_note1 = "declared here".*;
+    var m_note2 = "general note".*;
+    var p_d1 = "src/main.zig".*;
+    var m_d1 = "type mismatch".*;
+    var p_d2 = "src/b.zig".*;
+    var m_d2 = "unused local".*;
+
+    var notes = [_]zls.BuildHost.DiagnosticNote{
+        .{ .file_path = &p_note, .line = 9, .column = 3, .message = &m_note1 },
+        .{ .file_path = null, .line = 0, .column = 0, .message = &m_note2 },
+    };
+    const diags = [_]zls.BuildHost.CompilerDiagnostic{
+        .{
+            .file_path = &p_d1,
+            .line = 0,
+            .column = 4,
+            .end_line = 0,
+            .end_column = 10,
+            .message = &m_d1,
+            .notes = &notes,
+        },
+        .{
+            .file_path = &p_d2,
+            .line = 2,
+            .column = 0,
+            .end_line = 2,
+            .end_column = 0,
+            .message = &m_d2,
+        },
+    };
+    try writeDiagnostics(&out.writer, &diags);
+    try std.testing.expectEqualStrings(
+        "  diag: src/main.zig:1:5-1:11: type mismatch\n" ++
+            "    note: src/a.zig:10:4: declared here\n" ++
+            "    note: general note\n" ++
+            "  diag: src/b.zig:3:1: unused local\n",
+        out.written(),
+    );
 }

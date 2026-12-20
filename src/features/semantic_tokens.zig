@@ -85,7 +85,6 @@ const DeclClassKey = struct {
 };
 
 const DeclClassCache = std.AutoHashMapUnmanaged(DeclClassKey, ClassifiedToken);
-const RecvClassCache = std.AutoHashMapUnmanaged(Ast.TokenIndex, Workspace.DotReceiverKind);
 
 fn encodeSemanticTokenSlice(
     arena: Allocator,
@@ -103,7 +102,6 @@ fn encodeSemanticTokenSlice(
     const init_tokens: usize = @min(end_tok - first_tok, 512);
     try data.ensureTotalCapacity(arena, init_tokens * 5);
     var decl_cache: DeclClassCache = .empty;
-    var recv_cache: RecvClassCache = .empty;
     var prev_line: u32 = 0;
     var prev_col: u32 = 0;
     // Monotonic O(1) line cursor replaces per-token binary search over `line_starts`.
@@ -165,7 +163,7 @@ fn encodeSemanticTokenSlice(
             .keyword_callconv,
             .keyword_addrspace,
             => .{ .kind = .keyword },
-            .identifier => try classifyIdentToken(arena, ws, doc_id, tree, index, ti, &decl_cache, &recv_cache),
+            .identifier => try classifyIdentToken(arena, ws, doc_id, tree, index, ti, &decl_cache),
             else => continue,
         };
 
@@ -206,7 +204,6 @@ fn classifyIdentToken(
     index: *const Workspace.DocumentIndex,
     tok: Ast.TokenIndex,
     decl_cache: *DeclClassCache,
-    recv_cache: *RecvClassCache,
 ) !ClassifiedToken {
     const raw_name = tree.tokenSlice(tok);
     const name = Workspace.stripQuotedIdent(raw_name);
@@ -214,7 +211,7 @@ fn classifyIdentToken(
 
     // 1. Member access / contextual enum literal after `.`.
     if (is_dot_member) {
-        return try classifyDotMemberToken(arena, ws, doc_id, tree, tok, decl_cache, recv_cache);
+        return try classifyDotMemberToken(arena, ws, doc_id, tree, tok, decl_cache);
     }
 
     // 2. Built-in literal keywords (`true`, `false`, `null`, `undefined`) when unquoted.
@@ -257,7 +254,6 @@ fn classifyDotMemberToken(
     tree: *const Ast,
     tok: Ast.TokenIndex,
     decl_cache: *DeclClassCache,
-    recv_cache: *RecvClassCache,
 ) !ClassifiedToken {
     const name = Workspace.stripQuotedIdent(tree.tokenSlice(tok));
     const next_tag: ?std.zig.Token.Tag = if (tok + 1 < tree.tokens.len) tree.tokenTag(tok + 1) else null;
@@ -270,12 +266,6 @@ fn classifyDotMemberToken(
     {
         return .{ .kind = .property };
     }
-
-    const receiver: Workspace.DotReceiverKind = if (recv_cache.get(tok - 1)) |cached| cached else blk: {
-        const k = (try ws.classifyDotReceiver(doc_id, tok - 1)).kind;
-        try recv_cache.put(arena, tok - 1, k);
-        break :blk k;
-    };
 
     // Resolve member via Workspace semantic engine FIRST (so user methods/consts named `.len` or `.ptr` resolve accurately!).
     if (try ws.resolveSymbolAtToken(doc_id, tok)) |target| {
@@ -297,7 +287,7 @@ fn classifyDotMemberToken(
                 if (ws.isStdLibDoc(sym.doc_id)) mods |= Transport.SemanticTokenModifier.default_library.bit();
 
                 if (decl.kind == .function) {
-                    if (receiver == .value) {
+                    if ((try ws.classifyDotReceiver(doc_id, tok - 1)).kind == .value) {
                         return .{ .kind = .method, .modifiers = mods };
                     }
                     mods |= Transport.SemanticTokenModifier.static.bit();
@@ -317,6 +307,7 @@ fn classifyDotMemberToken(
     }
 
     // Semantic fallback (e.g. unresolved external/stdlib member when std_dir is unset):
+    const receiver = (try ws.classifyDotReceiver(doc_id, tok - 1)).kind;
     if (next_tag == .l_paren) {
         return switch (receiver) {
             .value => .{ .kind = .method },
@@ -451,10 +442,247 @@ fn classifyConstantDecl(
 }
 
 fn scopeHasContainerFields(index: *const Workspace.DocumentIndex, scope_idx: Workspace.ScopeIndex) bool {
-    const s = index.scopes[@backingInt(scope_idx)];
-    const decls = index.decls[s.decls_start..][0..s.decls_len];
-    for (decls) |d| {
+    for (index.scopeDecls(scope_idx)) |d| {
         if (d.kind == .container_field) return true;
     }
     return false;
+}
+
+test "features.semantic_tokens: semanticTokensRange emits only tokens strictly inside viewport lines" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const src =
+        \\pub const line0: u32 = 0;
+        \\pub const line1: u32 = 1;
+        \\pub const line2: u32 = 2;
+        \\pub const line3: u32 = 3;
+        \\pub fn line4(arg: u32) u32 {
+        \\    const local5 = arg + 1;
+        \\    return local5;
+        \\}
+        \\pub const line8: u32 = 8;
+        \\pub const line9: u32 = 9;
+    ;
+    const id = try ws.openDocument("file:///tmp/sem_vp.zig", 1, src);
+
+    const vp: Transport.Range = .{
+        .start = .{ .line = 4, .character = 0 },
+        .end = .{ .line = 7, .character = 0 },
+    };
+    const full_toks = try semanticTokens(arena, &ws, id);
+    const ranged = try semanticTokensRange(arena, &ws, id, vp);
+    try std.testing.expect(ranged.data.len >= 5 and ranged.data.len < full_toks.data.len);
+    try std.testing.expectEqual(@as(usize, 0), ranged.data.len % 5);
+    try std.testing.expectEqual(@as(u32, 4), ranged.data[0]);
+
+    var cur_line: u32 = 0;
+    var i: usize = 0;
+    while (i < ranged.data.len) : (i += 5) {
+        cur_line += ranged.data[i];
+        try std.testing.expect(cur_line >= vp.start.line and cur_line <= vp.end.line);
+    }
+}
+
+const DecodedSemToken = struct {
+    line: u32,
+    col: u32,
+    len: u32,
+    kind: Transport.SemanticTokenType,
+    modifiers: u32,
+};
+
+fn decodeSemanticTokens(arena: Allocator, data: []const u32) ![]DecodedSemToken {
+    var out: std.ArrayList(DecodedSemToken) = .empty;
+    var line: u32 = 0;
+    var col: u32 = 0;
+    var i: usize = 0;
+    while (i + 4 < data.len) : (i += 5) {
+        const dl = data[i];
+        const dc = data[i + 1];
+        line += dl;
+        col = if (dl == 0) col + dc else dc;
+        try out.append(arena, .{
+            .line = line,
+            .col = col,
+            .len = data[i + 2],
+            .kind = @fromBackingInt(data[i + 3]),
+            .modifiers = data[i + 4],
+        });
+    }
+    return out.items;
+}
+
+fn findDecodedToken(doc: *const Workspace.Document, tokens: []const DecodedSemToken, needle: []const u8, sub_offset: usize) ?DecodedSemToken {
+    const base_off: u32 = @intCast((std.mem.find(u8, doc.source, needle) orelse return null) + sub_offset);
+    const pos = doc.line_index.byteOffsetToPosition(doc.source, base_off);
+    for (tokens) |t| {
+        if (t.line == pos.line and t.col == pos.character) return t;
+    }
+    return null;
+}
+
+test "Features: semanticTokens distinguishes method, static function, property, struct alias, enum_member, and modifiers" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+    try ws.setStdDir("/fake/std");
+
+    // Populate a realistic mini stdlib (`std.zig`, `mem.zig`, `mem/Allocator.zig`) in memory.
+    _ = try ws.openDocument("file:///fake/std/mem/Allocator.zig", 1,
+        \\ptr: *anyopaque,
+        \\pub fn free(self: @This(), memory: anytype) void { _ = self; _ = memory; }
+    );
+    _ = try ws.openDocument("file:///fake/std/mem.zig", 1,
+        \\pub const Allocator = @import("mem/Allocator.zig");
+        \\pub fn eql(comptime T: type, a: []const T, b: []const T) bool { _ = a; _ = b; return true; }
+    );
+    _ = try ws.openDocument("file:///fake/std/std.zig", 1,
+        \\pub const mem = @import("mem.zig");
+    );
+
+    const src =
+        \\const std = @import("std");
+        \\const Allocator = std.mem.Allocator;
+        \\
+        \\pub const Color = enum { red, green };
+        \\
+        \\pub const ZigEnv = struct {
+        \\    zig_exe: []u8,
+        \\    global_cache_dir: []u8,
+        \\
+        \\    pub fn deinit(self: *ZigEnv, gpa: Allocator) void {
+        \\        gpa.free(self.zig_exe);
+        \\        if (self.global_cache_dir.len > 0) {
+        \\            _ = self.global_cache_dir.ptr;
+        \\            gpa.free(self.global_cache_dir);
+        \\        }
+        \\    }
+        \\};
+        \\
+        \\pub fn demo(a: Allocator, env: *ZigEnv) bool {
+        \\    const c: Color = .red;
+        \\    ZigEnv.deinit(env, a);
+        \\    return c == .green and std.mem.eql(u8, env.zig_exe, "zig");
+        \\}
+    ;
+
+    const id = try ws.openDocument("file:///proj/BuildHost.zig", 1, src);
+    const doc = ws.getDoc(id);
+    const sem = try semanticTokens(arena, &ws, id);
+    const toks = try decodeSemanticTokens(arena, sem.data);
+
+    const mod_decl = Transport.SemanticTokenModifier.declaration.bit();
+    const mod_ro = Transport.SemanticTokenModifier.readonly.bit();
+    const mod_static = Transport.SemanticTokenModifier.static.bit();
+    const mod_def_lib = Transport.SemanticTokenModifier.default_library.bit();
+
+    // 1. `gpa.free(self.zig_exe);`
+    const tok_gpa = findDecodedToken(doc, toks, "gpa.free(self.zig_exe)", 0).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.parameter, tok_gpa.kind);
+    try std.testing.expect((tok_gpa.modifiers & mod_ro) != 0);
+
+    const tok_free = findDecodedToken(doc, toks, "gpa.free(self.zig_exe)", 4).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.method, tok_free.kind);
+
+    const tok_self = findDecodedToken(doc, toks, "gpa.free(self.zig_exe)", 9).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.parameter, tok_self.kind);
+
+    const tok_zig_exe = findDecodedToken(doc, toks, "gpa.free(self.zig_exe)", 14).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.property, tok_zig_exe.kind);
+
+    // 2. `std.mem.eql(...)`
+    const tok_std = findDecodedToken(doc, toks, "std.mem.eql", 0).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.namespace, tok_std.kind);
+    try std.testing.expect((tok_std.modifiers & mod_def_lib) != 0);
+
+    const tok_mem = findDecodedToken(doc, toks, "std.mem.eql", 4).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.namespace, tok_mem.kind);
+
+    const tok_eql = findDecodedToken(doc, toks, "std.mem.eql", 8).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.function, tok_eql.kind);
+    try std.testing.expect((tok_eql.modifiers & mod_static) != 0);
+
+    // 3. `const Allocator = std.mem.Allocator;` and `a: Allocator`
+    const tok_alloc_decl = findDecodedToken(doc, toks, "const Allocator =", 6).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.@"struct", tok_alloc_decl.kind);
+    try std.testing.expect((tok_alloc_decl.modifiers & mod_decl) != 0);
+
+    const tok_alloc_use = findDecodedToken(doc, toks, "a: Allocator", 3).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.@"struct", tok_alloc_use.kind);
+
+    // 4. `.len` and `.ptr` on slices -> `.property`
+    const tok_len = findDecodedToken(doc, toks, "global_cache_dir.len", "global_cache_dir.".len).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.property, tok_len.kind);
+
+    const tok_ptr = findDecodedToken(doc, toks, "global_cache_dir.ptr", "global_cache_dir.".len).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.property, tok_ptr.kind);
+
+    // 5. Contextual `.enum_tag` literals -> `.enum_member`
+    const tok_red = findDecodedToken(doc, toks, "= .red;", 3).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.enum_member, tok_red.kind);
+
+    const tok_green = findDecodedToken(doc, toks, "== .green", 4).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.enum_member, tok_green.kind);
+
+    // 6. Static type call `ZigEnv.deinit(env, a)` -> `ZigEnv`: struct, `deinit`: function + static
+    const tok_zigenv = findDecodedToken(doc, toks, "ZigEnv.deinit(", 0).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.@"struct", tok_zigenv.kind);
+
+    const tok_static_deinit = findDecodedToken(doc, toks, "ZigEnv.deinit(", 7).?;
+    try std.testing.expectEqual(Transport.SemanticTokenType.function, tok_static_deinit.kind);
+    try std.testing.expect((tok_static_deinit.modifiers & mod_static) != 0);
+}
+
+test "features.semantic_tokens: value-returning PascalCase call classifies method, user .len const, and keywords" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+    {
+        const uri = "file:///tmp/r5_sem.zig";
+        const src =
+            \\const ns = struct { pub const Options = struct { flag: bool = true }; };
+            \\pub const std_options: ns.Options = .{};
+            \\pub const Client = extern struct {
+            \\    pub const len: usize = 42;
+            \\    pub fn send(self: *const Client) void { _ = self; }
+            \\};
+            \\pub fn NewClient() Client { return .{}; }
+            \\pub fn run() void {
+            \\    NewClient().send();
+            \\    _ = Client.len;
+            \\    const ok = true;
+            \\    const nothing = null;
+            \\    _ = ok;
+            \\    _ = nothing;
+            \\}
+            \\
+        ;
+        const id = try ws.openDocument(uri, 1, src);
+        const doc = ws.getDoc(id);
+        const sem = try semanticTokens(arena, &ws, id);
+        const decoded = try decodeSemanticTokens(arena, sem.data);
+        const opts_tok = findDecodedToken(doc, decoded, "std_options: ns.Options", "std_options: ns.".len).?;
+        try std.testing.expectEqual(Transport.SemanticTokenType.@"struct", opts_tok.kind);
+        const send_tok = findDecodedToken(doc, decoded, "NewClient().send", "NewClient().".len).?;
+        try std.testing.expectEqual(Transport.SemanticTokenType.method, send_tok.kind);
+        const len_tok = findDecodedToken(doc, decoded, "Client.len", "Client.".len).?;
+        try std.testing.expectEqual(Transport.SemanticTokenType.variable, len_tok.kind);
+        const true_tok = findDecodedToken(doc, decoded, "const ok = true", "const ok = ".len).?;
+        try std.testing.expectEqual(Transport.SemanticTokenType.keyword, true_tok.kind);
+        const extern_tok = findDecodedToken(doc, decoded, "extern struct", 0).?;
+        try std.testing.expectEqual(Transport.SemanticTokenType.keyword, extern_tok.kind);
+    }
 }

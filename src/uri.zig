@@ -85,25 +85,39 @@ pub fn pathToUri(gpa: Allocator, path: []const u8) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+/// Returns true iff `file_path` equals `dir_path` or resides beneath `dir_path` on a path-separator boundary.
+pub fn isPathUnderDir(file_path: []const u8, dir_path: []const u8) bool {
+    if (dir_path.len == 0 or file_path.len < dir_path.len) return false;
+    if (!std.mem.startsWith(u8, file_path, dir_path)) return false;
+    if (file_path.len == dir_path.len) return true;
+    if (dir_path[dir_path.len - 1] == std.Io.Dir.path.sep) return true;
+    return file_path[dir_path.len] == std.Io.Dir.path.sep;
+}
+
 test "uriToPath and pathToUri preserve percent encoding and reject non-file schemes" {
     const gpa = std.testing.allocator;
 
-    const path = try uriToPath(gpa, "file:///Users/gdc/my%20project/src/main.zig");
+    const path = try uriToPath(gpa, "file:///workspace/my%20project/src/main.zig");
     defer gpa.free(path);
-    try std.testing.expectEqualStrings("/Users/gdc/my project/src/main.zig", path);
+    try std.testing.expectEqualStrings("/workspace/my project/src/main.zig", path);
 
-    const localhost_path = try uriToPath(gpa, "file://localhost/Users/gdc/a.zig");
+    const localhost_path = try uriToPath(gpa, "file://localhost/workspace/a.zig");
     defer gpa.free(localhost_path);
-    try std.testing.expectEqualStrings("/Users/gdc/a.zig", localhost_path);
+    try std.testing.expectEqualStrings("/workspace/a.zig", localhost_path);
 
     try std.testing.expectError(error.UnsupportedUriScheme, uriToPath(gpa, "untitled:Untitled-1"));
-    try std.testing.expectError(error.UnsupportedUriScheme, uriToPath(gpa, "git:/src/main.zig"));
-    try std.testing.expectError(error.UnsupportedUriScheme, uriToPath(gpa, "http://example.com/a.zig"));
+    try std.testing.expectError(error.UnsupportedUriScheme, uriToPath(gpa, "FILE:///workspace/a.zig"));
     try std.testing.expectError(error.UnsupportedUriScheme, uriToPath(gpa, ""));
+
+    try std.testing.expect(isPathUnderDir("/a/b/c.zig", "/a/b"));
+    try std.testing.expect(isPathUnderDir("/a/b", "/a/b"));
+    try std.testing.expect(!isPathUnderDir("/a/b2/c.zig", "/a/b"));
+    try std.testing.expect(!isPathUnderDir("", "/a/b"));
+    try std.testing.expect(!isPathUnderDir("/a/b", ""));
 
     const uri = try pathToUri(gpa, path);
     defer gpa.free(uri);
-    try std.testing.expectEqualStrings("file:///Users/gdc/my%20project/src/main.zig", uri);
+    try std.testing.expectEqualStrings("file:///workspace/my%20project/src/main.zig", uri);
 
     // Reserved characters and multi-byte UTF-8 round-trip cleanly.
     const special_path = "/tmp/100% #1?项目/main.zig";
@@ -116,16 +130,43 @@ test "uriToPath and pathToUri preserve percent encoding and reject non-file sche
     try std.testing.expectEqualStrings(special_path, special_decoded);
 }
 
-test "uriToPath and pathToUri handle Windows drive letters and malformed percent escapes" {
+test "uriToPath and pathToUri handle Windows drive letters, lowercase hex, root/empty, and malformed escapes" {
     const gpa = std.testing.allocator;
 
     const win_path = try uriToPath(gpa, "file:///C:/Users/my%20repo/main.zig");
     defer gpa.free(win_path);
     try std.testing.expectEqualStrings("C:/Users/my repo/main.zig", win_path);
 
-    const encoded_colon = try uriToPath(gpa, "file:///c%3A/foo/bar.zig");
+    const encoded_colon = try uriToPath(gpa, "file:///c%3a/foo/bar.zig");
     defer gpa.free(encoded_colon);
     try std.testing.expectEqualStrings("c:/foo/bar.zig", encoded_colon);
+
+    // Exact 3-byte drive root `file:///C:` normalizes to `C:`, while non-alpha `1:` does not.
+    const drive_root = try uriToPath(gpa, "file:///C:");
+    defer gpa.free(drive_root);
+    try std.testing.expectEqualStrings("C:", drive_root);
+
+    const non_alpha_drive = try uriToPath(gpa, "file:///1:/foo.zig");
+    defer gpa.free(non_alpha_drive);
+    try std.testing.expectEqualStrings("/1:/foo.zig", non_alpha_drive);
+
+    // Lowercase percent-encoded UTF-8 decodes properly.
+    const lower_utf8 = try uriToPath(gpa, "file:///tmp/caf%c3%a9.zig");
+    defer gpa.free(lower_utf8);
+    try std.testing.expectEqualStrings("/tmp/café.zig", lower_utf8);
+
+    // Root and empty edge cases.
+    const posix_root = try uriToPath(gpa, "file:///");
+    defer gpa.free(posix_root);
+    try std.testing.expectEqualStrings("/", posix_root);
+
+    const empty_file = try uriToPath(gpa, "file://");
+    defer gpa.free(empty_file);
+    try std.testing.expectEqualStrings("", empty_file);
+
+    const empty_uri = try pathToUri(gpa, "");
+    defer gpa.free(empty_uri);
+    try std.testing.expectEqualStrings("file://", empty_uri);
 
     const win_uri = try pathToUri(gpa, "C:\\Users\\my repo\\main.zig");
     defer gpa.free(win_uri);

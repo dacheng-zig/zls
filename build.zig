@@ -1,20 +1,37 @@
 const std = @import("std");
 const manifest = @import("build.zig.zon");
 
-pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+fn createLibModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    run_live_tests: bool,
+) *std.Build.Module {
+    const opts = b.addOptions();
+    opts.addOption([]const u8, "version", manifest.version);
+    opts.addOption(bool, "run_live_tests", run_live_tests);
 
-    const build_options = b.addOptions();
-    build_options.addOption([]const u8, "version", manifest.version);
-    build_options.addOption([]const u8, "zig_exe", b.graph.zig_exe);
-
-    const lib_mod = b.createModule(.{
+    const mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    lib_mod.addOptions("build_options", build_options);
+    mod.addOptions("build_options", opts);
+    return mod;
+}
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Skip tests that do not match any filter",
+    ) orelse &.{};
+
+    const lib_mod = createLibModule(b, target, optimize, true);
+    const lib_unit_mod = createLibModule(b, target, optimize, false);
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -40,11 +57,19 @@ pub fn build(b: *std.Build) void {
 
     const lib_tests = b.addTest(.{
         .root_module = lib_mod,
+        .filters = test_filters,
     });
     const run_lib_tests = b.addRunArtifact(lib_tests);
 
+    const lib_unit_tests = b.addTest(.{
+        .root_module = lib_unit_mod,
+        .filters = test_filters,
+    });
+    const run_lib_unit_tests = b.addRunArtifact(lib_unit_tests);
+
     const exe_tests = b.addTest(.{
         .root_module = exe_mod,
+        .filters = test_filters,
     });
     const run_exe_tests = b.addRunArtifact(exe_tests);
 
@@ -52,9 +77,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&run_exe_tests.step);
 
+    const test_unit_step = b.step("test-unit", "Run fast deterministic unit tests (skip live BSP/stdlib/dogfooding)");
+    test_unit_step.dependOn(&run_lib_unit_tests.step);
+    test_unit_step.dependOn(&run_exe_tests.step);
+
     const check_step = b.step("check", "Type-check without emitting binaries");
     check_step.dependOn(&exe.step);
     check_step.dependOn(&lib_tests.step);
+    check_step.dependOn(&lib_unit_tests.step);
     check_step.dependOn(&exe_tests.step);
 
     const fmt_step = b.step("fmt", "Format Zig source files");

@@ -8,7 +8,7 @@ const Ast = std.zig.Ast;
 const Zir = std.zig.Zir;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Transport = @import("../uri.zig");
+const uri_mod = @import("../uri.zig");
 
 const Store = @This();
 
@@ -20,20 +20,6 @@ pub const TypeLayout = struct {
     alignment: u64,
     padding: u64,
     is_exact: bool,
-    layout_kind: LayoutKind,
-
-    pub const LayoutKind = enum(u8) {
-        primitive,
-        pointer,
-        slice,
-        array,
-        optional,
-        @"enum",
-        struct_extern,
-        struct_packed,
-        struct_auto,
-        @"union",
-    };
 };
 
 pub const ComptimeValue = union(enum) {
@@ -54,8 +40,8 @@ pub const ErrorSetResult = struct {
     /// Fixed-size inline list of distinct error names (and declaring symbols) in the resolved set.
     entries_buf: [128]ErrorSetEntry = undefined,
     names_len: u8 = 0,
-    /// Primary error-set container target when backed by an indexed `error{ ... }` scope.
-    container: ?ContainerTarget = null,
+    /// True when backed by an explicit `error{ ... }` scope (including empty `error{}`).
+    has_set: bool = false,
 
     pub fn entries(self: *const ErrorSetResult) []const ErrorSetEntry {
         return self.entries_buf[0..self.names_len];
@@ -110,8 +96,8 @@ pub const ByteSpan = struct {
 
 pub const StructInitContext = struct {
     container: ContainerTarget,
-    /// Byte span of the enclosing `{ ... }` struct initializer (`start` = `{`, `end` = byte after `}` or EOF).
-    brace_span: ByteSpan,
+    /// Byte offset of the opening `{` of the struct initializer.
+    lbrace_offset: u32,
     /// Byte offset immediately before the closing `}` (ideal insertion point for missing fields).
     insert_offset: u32,
     /// Fixed-size inline list of already-assigned field names at depth 0 (zero heap allocations).
@@ -146,8 +132,8 @@ pub const SwitchTarget = union(enum) {
 
 pub const SwitchContext = struct {
     target: SwitchTarget,
-    /// Byte span of the `switch (...) { ... }` braces (`start` = `{`, `end` = byte after `}` or EOF).
-    brace_span: ByteSpan,
+    /// Byte offset of the opening `{` of the `switch (...) { ... }` block.
+    lbrace_offset: u32,
     /// Byte offset immediately before the closing `}` (insertion point for missing arms).
     insert_offset: u32,
     /// Fixed-size inline list of already-covered `.tag` names at depth 0 (zero heap allocations).
@@ -185,13 +171,11 @@ pub const ParamInfo = struct {
     name: ?[]const u8,
     type_text: []const u8,
     is_comptime: bool = false,
-    is_anytype: bool = false,
 };
 
 pub const FnSignatureInfo = struct {
     doc_id: DocId,
     decl_index: DeclIndex,
-    name: []const u8,
     /// Single-line normalized function prototype (e.g. `pub fn add(a: i32, b: i32) i32`).
     label: []const u8,
     params: []ParamInfo,
@@ -237,7 +221,7 @@ pub const WarmQueryBenchStats = struct {
 };
 
 pub const ZirDiagnostic = struct {
-    range: Transport.Range,
+    range: uri_mod.Range,
     message: []const u8,
 };
 
@@ -533,7 +517,7 @@ pub const LineIndex = struct {
         return @intCast(self.line_starts.len);
     }
 
-    pub fn byteOffsetToPosition(self: LineIndex, source: []const u8, raw_offset: u32) Transport.Position {
+    pub fn byteOffsetToPosition(self: LineIndex, source: []const u8, raw_offset: u32) uri_mod.Position {
         if (self.line_starts.len == 0) return .{ .line = 0, .character = 0 };
         const offset: u32 = @min(raw_offset, @as(u32, @intCast(source.len)));
 
@@ -563,7 +547,7 @@ pub const LineIndex = struct {
         };
     }
 
-    pub fn positionToByteOffset(self: LineIndex, source: []const u8, pos: Transport.Position) u32 {
+    pub fn positionToByteOffset(self: LineIndex, source: []const u8, pos: uri_mod.Position) u32 {
         if (self.line_starts.len == 0) return 0;
         if (pos.line >= self.line_starts.len) return @intCast(source.len);
         const start = self.line_starts[pos.line];
@@ -689,7 +673,7 @@ pub fn utf8ToUtf16Len(bytes: []const u8) u32 {
 }
 
 pub const TextChange = struct {
-    range: ?Transport.Range = null,
+    range: ?uri_mod.Range = null,
     text: []const u8,
 };
 
@@ -723,11 +707,7 @@ pub const Document = struct {
         self.line_index.deinit(gpa);
         gpa.free(self.uri);
         gpa.free(self.path);
-        if (self.source_cap > 0) {
-            gpa.free(self.source.ptr[0..self.source_cap]);
-        } else if (self.source.len > 0) {
-            gpa.free(self.source);
-        }
+        freeDocSource(gpa, self);
     }
 
     pub fn invalidateDerived(self: *Document, gpa: Allocator) void {
@@ -746,7 +726,7 @@ pub const Document = struct {
         }
     }
 
-    pub fn tokenRange(self: *const Document, token: Ast.TokenIndex) Transport.Range {
+    pub fn tokenRange(self: *const Document, token: Ast.TokenIndex) uri_mod.Range {
         const tree = &self.tree.?;
         const start = tree.tokenStart(token);
         const slice = tree.tokenSlice(token);
@@ -757,7 +737,7 @@ pub const Document = struct {
         };
     }
 
-    pub fn nodeRange(self: *const Document, node: Ast.Node.Index) Transport.Range {
+    pub fn nodeRange(self: *const Document, node: Ast.Node.Index) uri_mod.Range {
         const tree = &self.tree.?;
         const first_tok = tree.firstToken(node);
         const last_tok = tree.lastToken(node);
@@ -771,7 +751,7 @@ pub const Document = struct {
         };
     }
 
-    pub fn byteRange(self: *const Document, start: u32, end: u32) Transport.Range {
+    pub fn byteRange(self: *const Document, start: u32, end: u32) uri_mod.Range {
         return .{
             .start = self.line_index.byteOffsetToPosition(self.source, start),
             .end = self.line_index.byteOffsetToPosition(self.source, end),
@@ -1580,14 +1560,11 @@ manual_module_roots: std.StringHashMapUnmanaged([]u8) = .empty,
 scoped_imports: std.ArrayList(ScopedImportEdge) = .empty,
 /// O(1) intrusive hash index mapping `import_name` -> head index in `scoped_imports`.
 scoped_import_head: std.StringHashMapUnmanaged(u32) = .empty,
-/// Manually registered scoped import edges preserved across per-root BSP graph rebuilds.
-manual_scoped_imports: std.ArrayList(ScopedImportEdge) = .empty,
 /// Per-`build_root` BSP module graphs (persisted independently of BSP process LRU eviction).
 build_graphs: std.ArrayList(BuildRootGraph) = .empty,
 
 /// Two-tier memoization tables: `std_expr_cache` persists across user edits (cleared only on
 /// `setStdDir`), while `expr_cache`/`type_envs`/`anytype_cache` are user-revision-scoped and capped.
-expr_cache_rev: u64 = 0,
 env_generation: u32 = 1,
 expr_cache: std.AutoHashMapUnmanaged(ExprCacheKey, ResolvedType) = .empty,
 std_expr_cache: std.AutoHashMapUnmanaged(ExprCacheKey, ResolvedType) = .empty,
@@ -1657,12 +1634,6 @@ pub fn deinit(self: *Store) void {
         self.gpa.free(edge.target_root_path);
     }
     self.scoped_imports.deinit(self.gpa);
-    for (self.manual_scoped_imports.items) |edge| {
-        self.gpa.free(edge.owner_scope);
-        self.gpa.free(edge.import_name);
-        self.gpa.free(edge.target_root_path);
-    }
-    self.manual_scoped_imports.deinit(self.gpa);
     for (self.build_graphs.items) |*bg| bg.deinit(self.gpa);
     self.build_graphs.deinit(self.gpa);
     self.uri_to_id.deinit(self.gpa);
@@ -1690,21 +1661,8 @@ pub fn deinit(self: *Store) void {
     if (self.std_dir) |p| self.gpa.free(p);
 }
 
-pub fn ensureRevisionCaches(self: *Store) void {
-    if (self.expr_cache_rev != self.revision) {
-        self.expr_cache.clearRetainingCapacity();
-        self.type_envs.clearRetainingCapacity();
-        self.type_env_map.clearRetainingCapacity();
-        self.anytype_cache.clearRetainingCapacity();
-        self.env_generation +%= 1;
-        if (self.env_generation == 0) self.env_generation = 1;
-        self.expr_cache_rev = self.revision;
-    }
-}
-
 pub fn internTypeEnv(self: *Store, env: TypeEnv) Allocator.Error!TypeEnvId {
     if (env.len == 0) return .none;
-    self.ensureRevisionCaches();
     if (self.type_env_map.get(env)) |idx| {
         return TypeEnvId.pack(idx, self.env_generation);
     }
@@ -1755,72 +1713,21 @@ pub fn setStdDir(self: *Store, path: []const u8) !void {
     self.bumpRevision();
 }
 
-/// Replaces or registers a named module root (including generated `.zig` files
-/// discovered via Zig 0.17 BSP `BuildHost`). Normalizes relative paths against `root_path`
-/// and refreshes closed on-disk generated files if their content changed.
-pub fn setModuleRoot(self: *Store, name: []const u8, root_file_path: []const u8) !void {
-    const normalized = try self.normalizeWorkspacePath(root_file_path);
-    defer self.gpa.free(normalized);
-    try putOwnedStringMap(self.gpa, &self.manual_module_roots, name, normalized);
-    try self.putProjectedModuleRoot(name, normalized, true);
-    if (std.mem.eql(u8, name, "builtin") or std.mem.eql(u8, name, "root")) {
-        self.invalidateStdCache();
-    }
-}
-
-fn putOwnedStringMap(gpa: Allocator, map: *std.StringHashMapUnmanaged([]u8), key: []const u8, val: []const u8) !void {
+fn putOwnedStringMap(gpa: Allocator, map: *std.StringHashMapUnmanaged([]u8), key: []const u8, val: []const u8) !bool {
     if (map.getPtr(key)) |val_ptr| {
-        if (std.mem.eql(u8, val_ptr.*, val)) return;
+        if (std.mem.eql(u8, val_ptr.*, val)) return false;
         const next_val = try gpa.dupe(u8, val);
         gpa.free(val_ptr.*);
         val_ptr.* = next_val;
+        return true;
     } else {
         const key_dup = try gpa.dupe(u8, key);
         errdefer gpa.free(key_dup);
         const val_dup = try gpa.dupe(u8, val);
         errdefer gpa.free(val_dup);
         try map.put(gpa, key_dup, val_dup);
+        return true;
     }
-}
-
-fn putProjectedModuleRoot(self: *Store, name: []const u8, normalized: []const u8, bump_if_changed: bool) !void {
-    var changed = false;
-    const stored_path: []const u8 = blk: {
-        if (self.module_roots.getPtr(name)) |val_ptr| {
-            if (!std.mem.eql(u8, val_ptr.*, normalized)) {
-                const next_val = try self.gpa.dupe(u8, normalized);
-                self.gpa.free(val_ptr.*);
-                val_ptr.* = next_val;
-                changed = true;
-            }
-            break :blk val_ptr.*;
-        } else {
-            const key_dup = try self.gpa.dupe(u8, name);
-            errdefer self.gpa.free(key_dup);
-            const val_dup = try self.gpa.dupe(u8, normalized);
-            errdefer self.gpa.free(val_dup);
-            try self.module_roots.put(self.gpa, key_dup, val_dup);
-            changed = true;
-            break :blk val_dup;
-        }
-    };
-
-    // If this module points to a closed on-disk generated file that changed, refresh it.
-    if (self.path_to_id.get(stored_path)) |existing_id| {
-        const doc = self.getDoc(existing_id);
-        if (!doc.is_open) {
-            if (self.io) |io| {
-                if (Io.Dir.cwd().readFileAlloc(io, stored_path, self.gpa, .limited(16 * 1024 * 1024))) |bytes| {
-                    defer self.gpa.free(bytes);
-                    const prev_rev = doc.revision;
-                    try self.replaceDocumentSource(doc, bytes);
-                    if (doc.revision != prev_rev) changed = true;
-                } else |_| {}
-            }
-        }
-    }
-
-    if (changed and bump_if_changed) self.bumpRevision();
 }
 
 /// Registers an in-memory or generated module source directly (without requiring a file on disk).
@@ -1828,51 +1735,19 @@ pub fn setModuleSource(self: *Store, name: []const u8, virtual_path: []const u8,
     const normalized = try self.normalizeWorkspacePath(virtual_path);
     defer self.gpa.free(normalized);
 
-    const uri = try Transport.pathToUri(self.gpa, normalized);
+    const uri = try uri_mod.pathToUri(self.gpa, normalized);
     defer self.gpa.free(uri);
 
     const doc_id = try self.openDocument(uri, null, source);
     self.getDoc(doc_id).is_open = false;
-    try self.setModuleRoot(name, normalized);
+    _ = try putOwnedStringMap(self.gpa, &self.manual_module_roots, name, normalized);
+    if (try putOwnedStringMap(self.gpa, &self.module_roots, name, normalized)) {
+        self.bumpRevision();
+    }
     if (std.mem.eql(u8, name, "builtin") or std.mem.eql(u8, name, "root")) {
         self.invalidateStdCache();
     }
     return doc_id;
-}
-
-/// Registers a per-module scoped import edge: files under `owner_dir_or_root` (exact file
-/// when ending in `.zig`/`.zon`, or any file under the directory prefix) resolve
-/// `@import(import_name)` to `target_root_path` without colliding with other packages.
-pub fn setModuleImportEdge(
-    self: *Store,
-    owner_dir_or_root: []const u8,
-    import_name: []const u8,
-    target_root_path: []const u8,
-) !void {
-    const owner_norm = try self.normalizeWorkspacePath(owner_dir_or_root);
-    defer self.gpa.free(owner_norm);
-    const target_norm = try self.normalizeWorkspacePath(target_root_path);
-    defer self.gpa.free(target_norm);
-
-    const is_file = std.mem.endsWith(u8, owner_norm, ".zig") or std.mem.endsWith(u8, owner_norm, ".zon");
-    // Ensure index rebuild succeeds transactionally by pre-reserving capacity before mutating lists.
-    try self.manual_scoped_imports.ensureUnusedCapacity(self.gpa, 1);
-    try self.scoped_imports.ensureUnusedCapacity(self.gpa, 1);
-    try self.scoped_import_head.ensureTotalCapacity(self.gpa, @intCast(self.scoped_imports.items.len + 1));
-
-    const manual_prev_len = self.manual_scoped_imports.items.len;
-    const manual_changed = try upsertScopedEdge(self.gpa, &self.manual_scoped_imports, owner_norm, import_name, target_norm, is_file);
-    errdefer if (manual_changed and self.manual_scoped_imports.items.len > manual_prev_len) {
-        const added = self.manual_scoped_imports.pop().?;
-        self.gpa.free(added.owner_scope);
-        self.gpa.free(added.import_name);
-        self.gpa.free(added.target_root_path);
-    };
-
-    if (try upsertScopedEdge(self.gpa, &self.scoped_imports, owner_norm, import_name, target_norm, is_file)) {
-        try rebuildScopedImportIndexInto(self.gpa, self.scoped_imports.items, &self.scoped_import_head);
-        self.bumpRevision();
-    }
 }
 
 fn rebuildScopedImportIndexInto(
@@ -2044,19 +1919,7 @@ pub fn setBuildRootModuleGraph(
                 defer new_graph.deinit(self.gpa);
                 var disk_changed = false;
                 for (bg.modules) |m| {
-                    if (self.path_to_id.get(m.root_source_path)) |did| {
-                        const doc = self.getDoc(did);
-                        if (!doc.is_open) {
-                            if (self.io) |io| {
-                                if (Io.Dir.cwd().readFileAlloc(io, m.root_source_path, self.gpa, .limited(16 * 1024 * 1024))) |bytes| {
-                                    defer self.gpa.free(bytes);
-                                    const prev_rev = doc.revision;
-                                    try self.replaceDocumentSource(doc, bytes);
-                                    if (doc.revision != prev_rev) disk_changed = true;
-                                } else |_| {}
-                            }
-                        }
-                    }
+                    if (try self.reloadClosedDocFromDisk(m.root_source_path)) disk_changed = true;
                 }
                 return disk_changed;
             }
@@ -2167,26 +2030,16 @@ fn rebuildModuleGraphProjection(self: *Store) !void {
     var next_scoped_head: std.StringHashMapUnmanaged(u32) = .empty;
     errdefer next_scoped_head.deinit(self.gpa);
 
-    // 1. Re-apply manual roots & scoped edges (e.g. `builtin`).
+    // 1. Re-apply manual roots (e.g. `builtin`).
     var m_it = self.manual_module_roots.iterator();
     while (m_it.next()) |entry| {
-        try putOwnedStringMap(self.gpa, &next_module_roots, entry.key_ptr.*, entry.value_ptr.*);
-    }
-    for (self.manual_scoped_imports.items) |edge| {
-        _ = try upsertScopedEdge(
-            self.gpa,
-            &next_scoped_imports,
-            edge.owner_scope,
-            edge.import_name,
-            edge.target_root_path,
-            edge.is_file_scope,
-        );
+        _ = try putOwnedStringMap(self.gpa, &next_module_roots, entry.key_ptr.*, entry.value_ptr.*);
     }
 
     // 2. Apply all persisted per-`build_root` BSP graphs in deterministic sorted order.
     for (self.build_graphs.items) |bg| {
         for (bg.in_memory) |im| {
-            const uri = try Transport.pathToUri(self.gpa, im.virtual_path);
+            const uri = try uri_mod.pathToUri(self.gpa, im.virtual_path);
             defer self.gpa.free(uri);
             const already_open = if (self.uri_to_id.get(uri) orelse self.path_to_id.get(im.virtual_path)) |did|
                 self.getDoc(did).is_open
@@ -2196,21 +2049,11 @@ fn rebuildModuleGraphProjection(self: *Store) !void {
                 const doc_id = try self.openDocument(uri, null, im.source);
                 self.getDoc(doc_id).is_open = false;
             }
-            try putOwnedStringMap(self.gpa, &next_module_roots, im.name, im.virtual_path);
+            _ = try putOwnedStringMap(self.gpa, &next_module_roots, im.name, im.virtual_path);
         }
         for (bg.modules) |m| {
-            try putOwnedStringMap(self.gpa, &next_module_roots, m.name, m.root_source_path);
-            if (self.path_to_id.get(m.root_source_path)) |existing_id| {
-                const doc = self.getDoc(existing_id);
-                if (!doc.is_open) {
-                    if (self.io) |io| {
-                        if (Io.Dir.cwd().readFileAlloc(io, m.root_source_path, self.gpa, .limited(16 * 1024 * 1024))) |bytes| {
-                            defer self.gpa.free(bytes);
-                            try self.replaceDocumentSource(doc, bytes);
-                        } else |_| {}
-                    }
-                }
-            }
+            _ = try putOwnedStringMap(self.gpa, &next_module_roots, m.name, m.root_source_path);
+            _ = try self.reloadClosedDocFromDisk(m.root_source_path);
         }
         for (bg.scoped_imports) |edge| {
             _ = try upsertScopedEdge(
@@ -2307,16 +2150,8 @@ pub fn handleWatchedFileChange(self: *Store, abs_path: []const u8, kind: Watched
 
     switch (kind) {
         .created => {
-            if (self.path_to_id.get(normalized)) |doc_id| {
-                const doc = self.getDoc(doc_id);
-                if (!doc.is_open) {
-                    if (self.io) |io| {
-                        if (Io.Dir.cwd().readFileAlloc(io, normalized, self.gpa, .limited(16 * 1024 * 1024))) |bytes| {
-                            defer self.gpa.free(bytes);
-                            try self.replaceDocumentSource(doc, bytes);
-                        } else |_| {}
-                    }
-                }
+            if (self.path_to_id.contains(normalized)) {
+                _ = try self.reloadClosedDocFromDisk(normalized);
             } else if (std.mem.endsWith(u8, normalized, ".zig") and !self.isIgnoredWatchedPath(normalized)) {
                 if ((try self.loadFileFromDisk(normalized)) != null) {
                     self.bumpRevision();
@@ -2324,16 +2159,7 @@ pub fn handleWatchedFileChange(self: *Store, abs_path: []const u8, kind: Watched
             }
         },
         .changed => {
-            if (self.path_to_id.get(normalized)) |doc_id| {
-                const doc = self.getDoc(doc_id);
-                if (doc.is_open) return;
-                if (self.io) |io| {
-                    if (Io.Dir.cwd().readFileAlloc(io, normalized, self.gpa, .limited(16 * 1024 * 1024))) |bytes| {
-                        defer self.gpa.free(bytes);
-                        try self.replaceDocumentSource(doc, bytes);
-                    } else |_| {}
-                }
-            }
+            _ = try self.reloadClosedDocFromDisk(normalized);
         },
         .deleted => {
             if (self.path_to_id.get(normalized)) |doc_id| {
@@ -2344,6 +2170,18 @@ pub fn handleWatchedFileChange(self: *Store, abs_path: []const u8, kind: Watched
             }
         },
     }
+}
+
+fn reloadClosedDocFromDisk(self: *Store, path: []const u8) !bool {
+    const doc_id = self.path_to_id.get(path) orelse return false;
+    const doc = self.getDoc(doc_id);
+    if (doc.is_open) return false;
+    const io = self.io orelse return false;
+    const bytes = Io.Dir.cwd().readFileAlloc(io, path, self.gpa, .limited(16 * 1024 * 1024)) catch return false;
+    defer self.gpa.free(bytes);
+    const prev_rev = doc.revision;
+    try self.replaceDocumentSource(doc, bytes);
+    return doc.revision != prev_rev;
 }
 
 fn isIgnoredWatchedPath(self: *const Store, abs_path: []const u8) bool {
@@ -2381,13 +2219,7 @@ fn normalizeWorkspacePath(self: *const Store, raw_path: []const u8) ![]u8 {
         try std.Io.Dir.path.resolve(self.gpa, &.{raw_path});
 }
 
-pub fn isPathUnderDir(file_path: []const u8, dir_path: []const u8) bool {
-    if (dir_path.len == 0 or file_path.len < dir_path.len) return false;
-    if (!std.mem.startsWith(u8, file_path, dir_path)) return false;
-    if (file_path.len == dir_path.len) return true;
-    if (dir_path[dir_path.len - 1] == std.Io.Dir.path.sep) return true;
-    return file_path[dir_path.len] == std.Io.Dir.path.sep;
-}
+pub const isPathUnderDir = uri_mod.isPathUnderDir;
 
 pub fn bumpRevision(self: *Store) void {
     self.revision += 1;
@@ -2400,7 +2232,6 @@ pub fn bumpRevision(self: *Store) void {
     self.anytype_cache.clearRetainingCapacity();
     self.env_generation +%= 1;
     if (self.env_generation == 0) self.env_generation = 1;
-    self.expr_cache_rev = self.revision;
 }
 
 pub fn getDoc(self: *const Store, id: DocId) *Document {
@@ -2427,7 +2258,7 @@ pub fn openDocument(self: *Store, uri: []const u8, version: ?i64, text: []const 
         return existing_id;
     }
 
-    const path = Transport.uriToPath(self.gpa, uri) catch |err| switch (err) {
+    const path = uri_mod.uriToPath(self.gpa, uri) catch |err| switch (err) {
         error.UnsupportedUriScheme => try self.gpa.print("/<zls-virtual>/{s}", .{uri}),
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -2773,12 +2604,12 @@ pub fn loadFileFromDisk(self: *Store, abs_path: []const u8) Allocator.Error!?Doc
     const bytes = Io.Dir.cwd().readFileAlloc(io, abs_path, self.gpa, .limited(16 * 1024 * 1024)) catch return null;
     defer self.gpa.free(bytes);
 
-    const uri = try Transport.pathToUri(self.gpa, abs_path);
+    const uri = try uri_mod.pathToUri(self.gpa, abs_path);
     defer self.gpa.free(uri);
 
     if (self.uri_to_id.get(uri)) |existing_id| return existing_id;
 
-    const path_owned = Transport.uriToPath(self.gpa, uri) catch |err| switch (err) {
+    const path_owned = uri_mod.uriToPath(self.gpa, uri) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnsupportedUriScheme => unreachable,
     };
@@ -3454,10 +3285,10 @@ const IndexBuilder = struct {
             .if_simple, .@"if" => {
                 if (tree.fullIf(node)) |fi| {
                     try self.indexExpr(scope, fi.ast.cond_expr);
-                    const then_scope = try self.maybeCaptureScope(scope, fi.payload_token, fi.ast.then_expr, fi.ast.cond_expr, .none, .payload);
+                    const then_scope = try self.maybeCaptureScope(scope, fi.payload_token, null, fi.ast.then_expr, fi.ast.cond_expr, .none, .payload);
                     try self.indexExpr(then_scope, fi.ast.then_expr);
                     if (fi.ast.else_expr.unwrap()) |else_n| {
-                        const else_scope = try self.maybeCaptureScope(scope, fi.error_token, else_n, fi.ast.cond_expr, .none, .err_capture);
+                        const else_scope = try self.maybeCaptureScope(scope, fi.error_token, null, else_n, fi.ast.cond_expr, .none, .err_capture);
                         try self.indexExpr(else_scope, else_n);
                     }
                 }
@@ -3465,11 +3296,11 @@ const IndexBuilder = struct {
             .while_simple, .while_cont, .@"while" => {
                 if (tree.fullWhile(node)) |fw| {
                     try self.indexExpr(scope, fw.ast.cond_expr);
-                    const body_scope = try self.maybeWhileCaptureScope(scope, fw.payload_token, fw.ast.cont_expr.unwrap(), fw.ast.then_expr, fw.ast.cond_expr);
+                    const body_scope = try self.maybeCaptureScope(scope, fw.payload_token, fw.ast.cont_expr.unwrap(), fw.ast.then_expr, fw.ast.cond_expr, .none, .payload);
                     if (fw.ast.cont_expr.unwrap()) |ce| try self.indexExpr(body_scope, ce);
                     try self.indexExpr(body_scope, fw.ast.then_expr);
                     if (fw.ast.else_expr.unwrap()) |ee| {
-                        const else_scope = try self.maybeCaptureScope(scope, fw.error_token, ee, fw.ast.cond_expr, .none, .err_capture);
+                        const else_scope = try self.maybeCaptureScope(scope, fw.error_token, null, ee, fw.ast.cond_expr, .none, .err_capture);
                         try self.indexExpr(else_scope, ee);
                     }
                 }
@@ -3488,7 +3319,7 @@ const IndexBuilder = struct {
                 for (sw.ast.cases) |case_node| {
                     if (tree.fullSwitchCase(case_node)) |sc| {
                         for (sc.ast.values) |v| try self.indexExpr(scope, v);
-                        const cscope = try self.maybeCaptureScope(scope, sc.payload_token, sc.ast.target_expr, sw.ast.condition, case_node.toOptional(), .switch_payload);
+                        const cscope = try self.maybeCaptureScope(scope, sc.payload_token, null, sc.ast.target_expr, sw.ast.condition, case_node.toOptional(), .switch_payload);
                         try self.indexExpr(cscope, sc.ast.target_expr);
                     }
                 }
@@ -3511,7 +3342,7 @@ const IndexBuilder = struct {
                         cap_tok = id_tok;
                     }
                 }
-                const rscope = try self.maybeCaptureScope(scope, cap_tok, pair[1], pair[0], .none, .err_capture);
+                const rscope = try self.maybeCaptureScope(scope, cap_tok, null, pair[1], pair[0], .none, .err_capture);
                 try self.indexExpr(rscope, pair[1]);
             },
             .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
@@ -3671,11 +3502,7 @@ const IndexBuilder = struct {
             const ntag = tree.tokenTag(name_tok);
             if (ntag != .identifier) continue;
 
-            const raw_name = tree.tokenSlice(name_tok);
-            const clean_name = if (raw_name.len >= 3 and std.mem.startsWith(u8, raw_name, "@\"") and raw_name[raw_name.len - 1] == '"')
-                raw_name[2 .. raw_name.len - 1]
-            else
-                raw_name;
+            const clean_name = stripQuotedIdent(tree.tokenSlice(name_tok));
 
             var child_scope: OptionalScope = .none;
             var nested_buf: [2]Ast.Node.Index = undefined;
@@ -3711,6 +3538,7 @@ const IndexBuilder = struct {
         self: *IndexBuilder,
         parent: ScopeIndex,
         payload_token: ?Ast.TokenIndex,
+        cont_expr: ?Ast.Node.Index,
         target_expr: Ast.Node.Index,
         source_expr: Ast.Node.Index,
         extra_node: Ast.Node.OptionalIndex,
@@ -3735,11 +3563,13 @@ const IndexBuilder = struct {
         };
 
         const span = self.nodeSpanBytes(target_expr);
+        const start_byte = if (cont_expr) |ce| @min(self.nodeSpanBytes(ce).start, span.start) else span.start;
+        const end_byte = if (cont_expr) |ce| @max(self.nodeSpanBytes(ce).end, span.end) else span.end;
         const cap_scope = try self.pushScope(.{
             .parent = parent.toOptional(),
             .kind = .block,
-            .start_byte = span.start,
-            .end_byte = span.end,
+            .start_byte = start_byte,
+            .end_byte = end_byte,
             .node = target_expr.toOptional(),
         });
         try self.addDecl(cap_scope, .{
@@ -3752,56 +3582,6 @@ const IndexBuilder = struct {
             .name_token = tok,
             .type_node = extra_node,
             .init_node = source_expr.toOptional(),
-        });
-        return cap_scope;
-    }
-
-    fn maybeWhileCaptureScope(
-        self: *IndexBuilder,
-        parent: ScopeIndex,
-        payload_token: ?Ast.TokenIndex,
-        cont_expr: ?Ast.Node.Index,
-        then_expr: Ast.Node.Index,
-        cond_expr: Ast.Node.Index,
-    ) Allocator.Error!ScopeIndex {
-        const raw_tok = payload_token orelse return parent;
-        const tree = self.tree;
-        var tok = raw_tok;
-        var is_ptr = false;
-        if (tok < tree.tokens.len and tree.tokenTag(tok) == .asterisk) {
-            is_ptr = true;
-            tok += 1;
-        }
-        if (tok >= tree.tokens.len or tree.tokenTag(tok) != .identifier) return parent;
-        const name = stripQuotedIdent(tree.tokenSlice(tok));
-        if (std.mem.eql(u8, name, "_")) return parent;
-
-        const then_span = self.nodeSpanBytes(then_expr);
-        const start_byte = if (cont_expr) |ce|
-            @min(self.nodeSpanBytes(ce).start, then_span.start)
-        else
-            then_span.start;
-        const end_byte = if (cont_expr) |ce|
-            @max(self.nodeSpanBytes(ce).end, then_span.end)
-        else
-            then_span.end;
-
-        const cap_scope = try self.pushScope(.{
-            .parent = parent.toOptional(),
-            .kind = .block,
-            .start_byte = start_byte,
-            .end_byte = end_byte,
-            .node = then_expr.toOptional(),
-        });
-        try self.addDecl(cap_scope, .{
-            .name = name,
-            .kind = .capture,
-            .is_pub = false,
-            .capture_kind = if (is_ptr) .payload_unwrap_ptr else .payload_unwrap,
-            .scope = cap_scope,
-            .node = then_expr,
-            .name_token = tok,
-            .init_node = cond_expr.toOptional(),
         });
         return cap_scope;
     }
@@ -4079,35 +3859,9 @@ pub fn extractImportSpecifier(tree: *const Ast, node: Ast.Node.Index) ?ImportSpe
 // -----------------------------------------------------------------------------
 
 pub fn resolveImport(self: *Store, from_doc_id: DocId, specifier: []const u8) Allocator.Error!?DocId {
-    const from_doc = self.getDoc(from_doc_id);
-
-    // 1. Per-module scoped import edges via O(1) `scoped_import_head` hash index.
-    if (self.findScopedImportTarget(from_doc.path, specifier)) |target| {
-        return try self.loadFileFromDisk(target);
-    }
-
-    // 2. Global named module fallback (including generated files) via `setModuleRoot` / `setModuleSource`.
-    if (self.module_roots.get(specifier)) |mod_path| {
-        return try self.loadFileFromDisk(mod_path);
-    }
-
-    // 3. Standard library `@import("std")`.
-    if (std.mem.eql(u8, specifier, "std")) {
-        const std_dir = self.std_dir orelse return null;
-        const std_root = try std.Io.Dir.path.join(self.gpa, &.{ std_dir, "std.zig" });
-        defer self.gpa.free(std_root);
-        return try self.loadFileFromDisk(std_root);
-    }
-
-    // 4. Relative file import (`./foo.zig`, `foo.zig`, `../bar.zig`).
-    if (std.mem.endsWith(u8, specifier, ".zig") or std.mem.endsWith(u8, specifier, ".zon")) {
-        const dir = std.Io.Dir.path.dirname(from_doc.path) orelse ".";
-        const resolved = try std.Io.Dir.path.resolve(self.gpa, &.{ dir, specifier });
-        defer self.gpa.free(resolved);
-        return try self.loadFileFromDisk(resolved);
-    }
-
-    return null;
+    const resolved = (try self.resolveImportPath(self.gpa, from_doc_id, specifier, false)) orelse return null;
+    defer self.gpa.free(resolved);
+    return try self.loadFileFromDisk(resolved);
 }
 
 /// Finds the innermost lexical scope covering `byte_offset`.
@@ -4143,7 +3897,7 @@ pub fn findScopeAt(index: *const DocumentIndex, byte_offset: u32) ScopeIndex {
     }
 }
 
-pub fn findScopeAtLinear(index: *const DocumentIndex, byte_offset: u32) ScopeIndex {
+fn findScopeAtLinear(index: *const DocumentIndex, byte_offset: u32) ScopeIndex {
     var best: ScopeIndex = .root;
     var best_span: u32 = std.math.maxInt(u32);
     for (index.scopes, 0..) |s, i| {
@@ -4301,7 +4055,7 @@ pub fn findScopedImportTarget(self: *const Store, from_doc_path: []const u8, imp
 
 /// Resolves an `@import(...)` or `@embedFile(...)` specifier to an absolute filesystem path
 /// allocated in `arena`, following the exact 4-tier precedence of `resolveImport`.
-pub fn resolveImportPath(self: *const Store, arena: Allocator, from_doc_id: DocId, specifier: []const u8, allow_any_relative: bool) !?[]u8 {
+pub fn resolveImportPath(self: *const Store, arena: Allocator, from_doc_id: DocId, specifier: []const u8, allow_any_relative: bool) Allocator.Error!?[]u8 {
     const from_doc = self.getDoc(from_doc_id);
     if (!allow_any_relative) {
         if (self.findScopedImportTarget(from_doc.path, specifier)) |target| {
@@ -4351,15 +4105,6 @@ pub fn hasNamedImport(self: *const Store, from_doc_id: DocId, name: []const u8) 
     return self.module_roots.contains(name);
 }
 
-fn matchesPrefixCI(text: []const u8, prefix: []const u8) bool {
-    if (prefix.len == 0) return true;
-    if (text.len < prefix.len) return false;
-    for (prefix, 0..) |pc, i| {
-        if (std.ascii.toLower(text[i]) != std.ascii.toLower(pc)) return false;
-    }
-    return true;
-}
-
 /// Lists `@import("<prefix>...")` candidates (scoped BSP edges, `std`/`builtin`,
 /// global named modules, and sibling `.zig`/`.zon` files & directories via `self.io`).
 /// Keeps filesystem I/O strictly inside `Workspace`, keeping `Features` pure.
@@ -4374,7 +4119,7 @@ pub fn listImportCandidates(self: *const Store, arena: Allocator, from_doc_id: D
             .{ .name = "builtin", .detail = "Zig compiler target & build info" },
         };
         for (builtins) |b| {
-            if (!matchesPrefixCI(b.name, prefix)) continue;
+            if (!std.ascii.startsWithIgnoreCase(b.name, prefix)) continue;
             if (seen.contains(b.name)) continue;
             try seen.put(arena, b.name, {});
             try out.append(arena, .{
@@ -4385,7 +4130,7 @@ pub fn listImportCandidates(self: *const Store, arena: Allocator, from_doc_id: D
         }
 
         for (self.scoped_imports.items) |edge| {
-            if (!matchesPrefixCI(edge.import_name, prefix)) continue;
+            if (!std.ascii.startsWithIgnoreCase(edge.import_name, prefix)) continue;
             const resolved = self.findScopedImportTarget(from_doc.path, edge.import_name) orelse continue;
             if (seen.contains(edge.import_name)) continue;
             try seen.put(arena, edge.import_name, {});
@@ -4399,7 +4144,7 @@ pub fn listImportCandidates(self: *const Store, arena: Allocator, from_doc_id: D
         var mod_it = self.module_roots.iterator();
         while (mod_it.next()) |entry| {
             const mod_name = entry.key_ptr.*;
-            if (!matchesPrefixCI(mod_name, prefix)) continue;
+            if (!std.ascii.startsWithIgnoreCase(mod_name, prefix)) continue;
             if (seen.contains(mod_name)) continue;
             try seen.put(arena, mod_name, {});
             try out.append(arena, .{
@@ -4431,7 +4176,7 @@ pub fn listImportCandidates(self: *const Store, arena: Allocator, from_doc_id: D
                     if (sub_dir_rel.len == 0 and std.mem.eql(u8, entry.name, self_base)) continue;
                     if (entry.kind == .file) {
                         if (!std.mem.endsWith(u8, entry.name, ".zig") and !std.mem.endsWith(u8, entry.name, ".zon")) continue;
-                        if (!matchesPrefixCI(entry.name, leaf_prefix)) continue;
+                        if (!std.ascii.startsWithIgnoreCase(entry.name, leaf_prefix)) continue;
 
                         const label = try arena.print("{s}{s}", .{ label_dir_prefix, entry.name });
                         if (seen.contains(label)) continue;
@@ -4443,7 +4188,7 @@ pub fn listImportCandidates(self: *const Store, arena: Allocator, from_doc_id: D
                         });
                     } else if (entry.kind == .directory) {
                         if (std.mem.eql(u8, entry.name, "zig-out") or std.mem.eql(u8, entry.name, ".zig-cache")) continue;
-                        if (!matchesPrefixCI(entry.name, leaf_prefix)) continue;
+                        if (!std.ascii.startsWithIgnoreCase(entry.name, leaf_prefix)) continue;
 
                         const label = try arena.print("{s}{s}/", .{ label_dir_prefix, entry.name });
                         if (seen.contains(label)) continue;
@@ -4831,18 +4576,24 @@ pub fn findDotReceiverSpan(tree: *const Ast, dot_tok: Ast.TokenIndex) ?ByteSpan 
     };
 }
 
-pub fn findMatchingLBrace(tree: *const Ast, rbrace_tok: Ast.TokenIndex) ?Ast.TokenIndex {
+fn findMatchingOpenToken(
+    tree: *const Ast,
+    close_tok: Ast.TokenIndex,
+    open_tag: std.zig.Token.Tag,
+    close_tag: std.zig.Token.Tag,
+) ?Ast.TokenIndex {
     var depth: i32 = 1;
-    var scan = rbrace_tok;
+    var scan = close_tok;
     while (scan > 0 and depth > 0) {
         scan -= 1;
-        switch (tree.tokenTag(scan)) {
-            .r_brace => depth += 1,
-            .l_brace => depth -= 1,
-            else => {},
-        }
+        const tag = tree.tokenTag(scan);
+        if (tag == close_tag) depth += 1 else if (tag == open_tag) depth -= 1;
     }
     return if (depth == 0) scan else null;
+}
+
+pub fn findMatchingLBrace(tree: *const Ast, rbrace_tok: Ast.TokenIndex) ?Ast.TokenIndex {
+    return findMatchingOpenToken(tree, rbrace_tok, .l_brace, .r_brace);
 }
 
 fn isValidReceiverPredecessor(tree: *const Ast, tok: Ast.TokenIndex) bool {
@@ -4876,31 +4627,11 @@ fn isCallCalleeEnd(tree: *const Ast, tok: Ast.TokenIndex) bool {
 }
 
 pub fn findMatchingLParen(tree: *const Ast, rparen_tok: Ast.TokenIndex) ?Ast.TokenIndex {
-    var depth: i32 = 1;
-    var scan = rparen_tok;
-    while (scan > 0 and depth > 0) {
-        scan -= 1;
-        switch (tree.tokenTag(scan)) {
-            .r_paren => depth += 1,
-            .l_paren => depth -= 1,
-            else => {},
-        }
-    }
-    return if (depth == 0) scan else null;
+    return findMatchingOpenToken(tree, rparen_tok, .l_paren, .r_paren);
 }
 
 pub fn findMatchingLBracket(tree: *const Ast, rbracket_tok: Ast.TokenIndex) ?Ast.TokenIndex {
-    var depth: i32 = 1;
-    var scan = rbracket_tok;
-    while (scan > 0 and depth > 0) {
-        scan -= 1;
-        switch (tree.tokenTag(scan)) {
-            .r_bracket => depth += 1,
-            .l_bracket => depth -= 1,
-            else => {},
-        }
-    }
-    return if (depth == 0) scan else null;
+    return findMatchingOpenToken(tree, rbracket_tok, .l_bracket, .r_bracket);
 }
 
 pub fn findEnclosingIfToken(tree: *const Ast, else_tok: Ast.TokenIndex) ?Ast.TokenIndex {
@@ -4929,29 +4660,8 @@ pub fn findEnclosingIfToken(tree: *const Ast, else_tok: Ast.TokenIndex) ?Ast.Tok
 }
 
 pub fn findEnclosingSwitchToken(tree: *const Ast, arrow_tok: Ast.TokenIndex) ?Ast.TokenIndex {
-    var brace_depth: i32 = 0;
-    var scan = arrow_tok;
-    while (scan > 0) {
-        scan -= 1;
-        switch (tree.tokenTag(scan)) {
-            .r_brace => brace_depth += 1,
-            .l_brace => {
-                if (brace_depth == 0) {
-                    if (scan > 0 and tree.tokenTag(scan - 1) == .r_paren) {
-                        if (findMatchingLParen(tree, scan - 1)) |lp| {
-                            if (lp > 0 and tree.tokenTag(lp - 1) == .keyword_switch) {
-                                return lp - 1;
-                            }
-                        }
-                    }
-                    return null;
-                }
-                brace_depth -= 1;
-            },
-            else => {},
-        }
-    }
-    return null;
+    const sw = findEnclosingSwitchTokens(tree, tree.tokenStart(arrow_tok)) orelse return null;
+    return if (sw.lparen > 0) sw.lparen - 1 else null;
 }
 
 pub fn skipBalancedParensForward(tree: *const Ast, lparen_tok: Ast.TokenIndex, limit: Ast.TokenIndex) Ast.TokenIndex {
@@ -5025,4 +4735,252 @@ fn extractDocComment(gpa: Allocator, tree: *const Ast, first_token: Ast.TokenInd
         try out.appendSlice(gpa, std.mem.trimEnd(u8, clean, "\r\n"));
     }
     return try out.toOwnedSlice(gpa);
+}
+
+test "store: extractImportSpecifier, extractDeclDocComment, and deep AST max_ast_depth guard" {
+    const gpa = std.testing.allocator;
+    var store = Store.init(gpa, null);
+    defer store.deinit();
+    const src =
+        \\/// Leading doc line 1.
+        \\/// Leading doc line 2.
+        \\pub const helper = @import("helper.zig");
+        \\pub const plain = 42;
+    ;
+    const id = try store.openDocument("file:///tmp/store_pure.zig", 1, src);
+    const tree = try store.ensureAst(id);
+    const idx = try store.ensureIndex(id);
+
+    const helper_decl = lookupMember(idx, .root, "helper").?;
+    const init_node = idx.decls[@backingInt(helper_decl)].init_node.unwrap().?;
+    const spec = extractImportSpecifier(tree, init_node).?;
+    try std.testing.expectEqualStrings("helper.zig", spec.specifier);
+
+    const doc_text = (try extractDeclDocComment(gpa, tree, idx.decls[@backingInt(helper_decl)])).?;
+    defer gpa.free(doc_text);
+    try std.testing.expectEqualStrings("Leading doc line 1.\nLeading doc line 2.", doc_text);
+
+    const plain_decl = lookupMember(idx, .root, "plain").?;
+    try std.testing.expectEqual(@as(?[]u8, null), try extractDeclDocComment(gpa, tree, idx.decls[@backingInt(plain_decl)]));
+
+    // Deeply nested AST blocks cap recursion at `max_ast_depth` without stack overflow, and `findScopeAt` matches `findScopeAtLinear`.
+    var deep: std.ArrayList(u8) = .empty;
+    defer deep.deinit(gpa);
+    try deep.appendSlice(gpa, "pub fn f() void ");
+    for (0..120) |_| try deep.appendSlice(gpa, "{ ");
+    try deep.appendSlice(gpa, "_ = 1;");
+    for (0..120) |_| try deep.appendSlice(gpa, " }");
+    const deep_id = try store.openDocument("file:///tmp/deep.zig", 1, deep.items);
+    const deep_idx = try store.ensureIndex(deep_id);
+    try std.testing.expect(deep_idx.scopes.len >= 32 and deep_idx.scopes.len <= 80);
+    var off: u32 = 0;
+    while (off <= deep.items.len) : (off += 19) {
+        try std.testing.expectEqual(findScopeAtLinear(deep_idx, off), findScopeAt(deep_idx, off));
+    }
+}
+
+test "store: applyChanges growth, mixed batch, no-op revision, unknown URI, and evictDocument alias cleanup" {
+    const gpa = std.testing.allocator;
+    var store = Store.init(gpa, null);
+    defer store.deinit();
+
+    // Unknown URI returns null cleanly.
+    try std.testing.expectEqual(@as(?DocId, null), try store.applyChanges("file:///tmp/missing.zig", 1, &.{}));
+
+    const id = try store.openDocument("file:///tmp/edit_batch.zig", 1, "const a = 1;\n");
+    const rev1 = store.revision;
+
+    // Mixed batch: full replacement followed by incremental range edit + buffer growth beyond initial cap.
+    const big_comment = try gpa.alloc(u8, 4096);
+    defer gpa.free(big_comment);
+    @memset(big_comment, 'x');
+    _ = try store.applyChanges("file:///tmp/edit_batch.zig", 2, &.{
+        .{ .range = null, .text = "const a = 10;\n// " },
+        .{
+            .range = .{ .start = .{ .line = 1, .character = 3 }, .end = .{ .line = 1, .character = 3 } },
+            .text = big_comment,
+        },
+    });
+    try std.testing.expect(store.revision > rev1);
+    try std.testing.expect(std.mem.startsWith(u8, store.getDoc(id).source, "const a = 10;\n// xxxx"));
+    try std.testing.expectEqual(@as(usize, "const a = 10;\n// ".len + 4096), store.getDoc(id).source.len);
+
+    // No-op net edit does NOT bump revision.
+    const rev_before_noop = store.revision;
+    _ = try store.applyChanges("file:///tmp/edit_batch.zig", 3, &.{.{
+        .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 5 } },
+        .text = "const",
+    }});
+    try std.testing.expectEqual(rev_before_noop, store.revision);
+
+    // Alias URI registration + applyChanges + evictDocument removes ALL uri_to_id aliases cleanly (zero tombstones).
+    const alias_uri = "file:///tmp/edit_batch%2Ezig";
+    const doc_id_alias = try store.openDocument(alias_uri, 4, "const a = 10;\n");
+    try std.testing.expectEqual(id, doc_id_alias);
+    try std.testing.expectEqual(@as(?DocId, id), try store.applyChanges(alias_uri, 5, &.{.{ .text = "const a = 11;\n" }}));
+    try std.testing.expectEqualStrings("const a = 11;\n", store.getDoc(id).source);
+    try std.testing.expect(store.uri_to_id.get(alias_uri) != null);
+    store.closeDocument("file:///tmp/edit_batch.zig");
+    try store.handleWatchedFileChange("/tmp/edit_batch.zig", .deleted);
+    try std.testing.expect(store.findByUri("file:///tmp/edit_batch.zig") == null);
+    try std.testing.expect(store.findByUri(alias_uri) == null);
+    try std.testing.expect(store.findByPath("/tmp/edit_batch.zig") == null);
+}
+
+test "store: ModifiedType 4-deep overflow, setTopPtrConst, resolve_exhausted guard, and ZIR diagnostics" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. ModifiedType enforces 4-modifier cap (5th falls back to `.unknown`) and const flag update.
+    var ty: ResolvedType = .{ .primitive = "u32" };
+    ty = ty.wrapPtr(.single, false); // 1: *u32
+    try std.testing.expect(!ty.isTopConstPtr());
+    ty = ty.setTopPtrConst(true); // *const u32
+    try std.testing.expect(ty.isTopConstPtr());
+    ty = ty.wrapOptional(); // 2: ?*const u32
+    ty = ty.wrapSlice(false); // 3: []?*const u32
+    ty = ty.wrapErrorUnion(); // 4: ![]?*const u32
+    try std.testing.expect(ty == .modified);
+    try std.testing.expectEqual(@as(u8, 4), ty.modified.mods_len);
+    const overflow = ty.wrapOptional(); // 5th modifier exceeds cap
+    try std.testing.expect(overflow == .unknown);
+
+    // 2. enterResolve step budget sets `resolve_exhausted` at limit and resets on outer exit.
+    var store = Store.init(gpa, null);
+    defer store.deinit();
+    {
+        const g = store.enterResolve();
+        defer g.exit();
+        try std.testing.expect(!g.exhausted());
+        store.resolve_steps = max_resolve_steps;
+        const g2 = store.enterResolve();
+        defer g2.exit();
+        try std.testing.expect(g2.exhausted());
+        try std.testing.expect(store.resolve_exhausted);
+    }
+    try std.testing.expect(!store.resolve_exhausted);
+    try std.testing.expectEqual(@as(u32, 0), store.resolve_steps);
+
+    // 3. collectZirDiagnostics extracts ZIR compile errors from invalid semantic code and zero for valid code.
+    const bad_id = try store.openDocument("file:///tmp/zir_err.zig", 1, "pub fn f() void { const dup = 1; const dup = 2; _ = dup; }\n");
+    const bad_diags = try store.collectZirDiagnostics(arena, bad_id);
+    try std.testing.expect(bad_diags.len >= 1);
+
+    const ok_id = try store.openDocument("file:///tmp/zir_ok.zig", 1, "pub fn f(x: u32) u32 { return x + 1; }\n");
+    const ok_diags = try store.collectZirDiagnostics(arena, ok_id);
+    try std.testing.expectEqual(@as(usize, 0), ok_diags.len);
+}
+
+test "store: listImportCandidates and clearAllBuildRootModuleGraphs" {
+    const test_util = @import("../test_util.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try test_util.tmpDirRealPath(gpa, io, &tmp);
+    defer gpa.free(root_abs);
+
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.createDirPath(io, ".zig-cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = "main.zig", .data = "pub const m = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Helper.zig", .data = "pub const h = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/nested.zig", .data = "pub const n = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".zig-cache/skip.zig", .data = "pub const s = 1;\n" });
+
+    var store = Store.init(gpa, io);
+    defer store.deinit();
+    try store.setRootPath(root_abs);
+    _ = try store.setBuildRootModuleGraph(
+        root_abs,
+        &.{.{ .name = "build_opts", .virtual_path = "/tmp/build_opts.zig", .source = "pub const v = 1;\n" }},
+        &.{.{ .name = "helper_pkg", .root_source_path = "/tmp/helper_pkg.zig" }},
+        &.{},
+    );
+
+    const main_abs = try std.Io.Dir.path.join(gpa, &.{ root_abs, "main.zig" });
+    defer gpa.free(main_abs);
+    const main_uri = try uri_mod.pathToUri(gpa, main_abs);
+    defer gpa.free(main_uri);
+    const main_id = try store.openDocument(main_uri, 1, "pub const m = 1;\n");
+
+    // Case-insensitive prefix match finds `Helper.zig` and named `helper_pkg`, skips `.zig-cache`.
+    const cands = try store.listImportCandidates(arena, main_id, "help");
+    var saw_helper_file = false;
+    var saw_helper_pkg = false;
+    for (cands) |c| {
+        if (std.mem.eql(u8, c.label, "Helper.zig")) saw_helper_file = true;
+        if (std.mem.eql(u8, c.label, "helper_pkg")) saw_helper_pkg = true;
+        try std.testing.expect(std.mem.find(u8, c.label, "skip.zig") == null);
+    }
+    try std.testing.expect(saw_helper_file);
+    try std.testing.expect(saw_helper_pkg);
+
+    // clearAllBuildRootModuleGraphs clears projected module roots and scoped edges.
+    try store.clearAllBuildRootModuleGraphs();
+    try std.testing.expect(!store.hasNamedImport(main_id, "helper_pkg"));
+    try std.testing.expect(!store.hasNamedImport(main_id, "build_opts"));
+}
+
+test "store: setBuildRootModuleGraph OOM safety, LineIndex UTF-8/CRLF, URI aliasing, import dedup, and cleanContainerDisplayName" {
+    const gpa = std.testing.allocator;
+
+    // 1. OOM safety: setBuildRootModuleGraph + removeBuildRootModuleGraph never double-free or leak.
+    const GraphOom = struct {
+        fn run(alloc: Allocator) !void {
+            var s = Store.init(alloc, null);
+            defer s.deinit();
+            try s.setRootPath("/proj");
+            _ = try s.setBuildRootModuleGraph(
+                "/proj",
+                &.{.{ .name = "opts", .virtual_path = "/proj/.zig-cache/opts.zig", .source = "pub const x = 1;\n" }},
+                &.{.{ .name = "app", .root_source_path = "/proj/src/main.zig" }},
+                &.{.{ .owner_root_path = "/proj/src/main.zig", .import_name = "opts", .target_root_path = "/proj/.zig-cache/opts.zig" }},
+            );
+            _ = try s.setBuildRootModuleGraph(
+                "/proj",
+                &.{.{ .name = "opts", .virtual_path = "/proj/.zig-cache/opts.zig", .source = "pub const x = 2;\n" }},
+                &.{.{ .name = "app", .root_source_path = "/proj/src/main.zig" }},
+                &.{},
+            );
+            _ = try s.removeBuildRootModuleGraph("/proj");
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, GraphOom.run, .{});
+
+    // 2. `LineIndex` malformed UTF-8 does not eat subsequent ASCII bytes, and CRLF round-trips.
+    {
+        const bad_utf8 = "\xF0abc\r\nline2";
+        var li = try LineIndex.build(gpa, bad_utf8);
+        defer li.deinit(gpa);
+        try std.testing.expectEqual(@as(u32, 4), utf8ToUtf16Len("\xF0abc"));
+        try std.testing.expectEqual(@as(u32, 2), li.positionToByteOffset(bad_utf8, .{ .line = 0, .character = 2 }));
+        const pos_crlf = li.byteOffsetToPosition(bad_utf8, 5);
+        try std.testing.expectEqual(@as(u32, 0), pos_crlf.line);
+        try std.testing.expectEqual(@as(u32, 4), pos_crlf.character);
+    }
+
+    // 3. `DocumentIndex.imports` deduplication + touching scopes strictly nested.
+    {
+        var s = Store.init(gpa, null);
+        defer s.deinit();
+        const idx_id = try s.openDocument("file:///tmp/store_idx.zig", 1,
+            \\const std = @import("std");
+            \\pub fn f(ok: bool) void {
+            \\    if (ok) {} else {}
+            \\}
+        );
+        const idx = try s.ensureIndex(idx_id);
+        try std.testing.expectEqual(@as(usize, 1), idx.imports.len);
+        try std.testing.expect(idx.scopes_strictly_nested);
+    }
+
+    // 4. Clean display names (`mem/Allocator.zig` -> `Allocator`).
+    try std.testing.expectEqualStrings("Allocator", cleanContainerDisplayName("mem/Allocator.zig"));
+    try std.testing.expectEqualStrings("Io", cleanContainerDisplayName("Io.zig"));
 }

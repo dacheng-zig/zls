@@ -98,13 +98,13 @@ pub fn completion(
             const ttree = try ws.ensureAst(sctx.container.doc_id);
             const tidx = try ws.ensureIndex(sctx.container.doc_id);
             const tscope = tidx.scopes[@backingInt(sctx.container.scope)];
-            const decls = tidx.decls[tscope.decls_start..][0..tscope.decls_len];
+            const decls = tidx.scopeDecls(sctx.container.scope);
             const has_leading_dot = ctx.dot_offset != null;
 
             for (decls, 0..) |decl, local_idx| {
                 if (decl.kind != .container_field) continue;
                 if (sctx.isFieldAssigned(decl.name)) continue;
-                if (ctx.prefix.len > 0 and !matchesPrefixCI(decl.name, ctx.prefix)) continue;
+                if (ctx.prefix.len > 0 and !std.ascii.startsWithIgnoreCase(decl.name, ctx.prefix)) continue;
                 if (seen.contains(decl.name)) continue;
                 try seen.put(arena, decl.name, {});
 
@@ -212,20 +212,17 @@ pub fn completion(
             }
 
             const recv_span = Workspace.findDotReceiverSpan(tree, dot_tok);
-            const scope = Workspace.findScopeAt(index, dot_off);
-            const maybe_target = try ws.resolveDotChainBeforeToken(doc_id, scope, dot_tok);
-            if (maybe_target) |target| {
+            const recv_info = try ws.classifyDotReceiver(doc_id, dot_tok);
+            if (recv_info.target) |target| {
                 const tdoc = ws.getDoc(target.doc_id);
                 const ttree = try ws.ensureAst(target.doc_id);
                 const tidx = try ws.ensureIndex(target.doc_id);
                 const tscope = tidx.scopes[@backingInt(target.scope)];
-                const decls = tidx.decls[tscope.decls_start..][0..tscope.decls_len];
+                const decls = tidx.scopeDecls(target.scope);
                 const lazy_docs = decls.len > 16;
                 const is_cross_file = target.doc_id != doc_id;
                 const is_zon = ttree.mode == .zon;
-
-                const receiver = (try ws.classifyDotReceiver(doc_id, dot_tok)).kind;
-                const is_value_recv = receiver == .value or is_zon;
+                const is_value_recv = recv_info.kind == .value or is_zon;
 
                 for (decls, 0..) |decl, local_idx| {
                     if (decl.kind == .test_block) continue;
@@ -247,51 +244,29 @@ pub fn completion(
                     } else {
                         if (decl.kind == .container_field) continue;
                     }
-                    if (ctx.prefix.len > 0 and !matchesPrefixCI(decl.name, ctx.prefix)) continue;
+                    if (ctx.prefix.len > 0 and !std.ascii.startsWithIgnoreCase(decl.name, ctx.prefix)) continue;
                     if (seen.contains(decl.name)) continue;
                     try seen.put(arena, decl.name, {});
 
-                    const global_decl_idx: u32 = tscope.decls_start + @as(u32, @intCast(local_idx));
-                    const doc_comment = if (!lazy_docs)
-                        try Workspace.extractDeclDocComment(arena, ttree, decl)
-                    else
-                        null;
-
-                    const fmt_name = try common.formatZigIdent(arena, decl.name);
-                    const needs_quoting = !std.mem.eql(u8, fmt_name, decl.name);
-                    var insert_text: ?[]const u8 = null;
-                    var insert_fmt: ?u8 = null;
-                    if (opts.enable_snippets and decl.kind == .function) {
-                        if (try formatFnCallSnippet(arena, ttree, decl, is_value_recv)) |snip| {
-                            insert_text = snip;
-                            insert_fmt = 2;
-                        }
-                    }
-                    const text_edit: ?Transport.TextEdit = if (ctx.is_quoted_ident or needs_quoting) .{
-                        .range = quotedDotReplaceRange(doc, dot_off, offset, ctx.is_quoted_ident),
-                        .newText = insert_text orelse fmt_name,
-                    } else null;
-                    const filter_text: ?[]const u8 = if (ctx.is_quoted_ident and !needs_quoting)
-                        try arena.print("@\"{s}\"", .{decl.name})
-                    else
-                        null;
-
-                    try items.append(arena, .{
-                        .label = fmt_name,
-                        .kind = if (decl.kind == .function and is_value_recv) .method else declKindToCompletionKind(decl.kind),
-                        .detail = try common.formatDeclSignature(arena, ttree, decl),
-                        .documentation = if (doc_comment) |dc| .{ .value = dc } else null,
-                        .sortText = try arena.print("0_{s}", .{decl.name}),
-                        .filterText = filter_text,
-                        .insertText = if (text_edit == null) insert_text else null,
-                        .insertTextFormat = insert_fmt,
-                        .textEdit = text_edit,
-                        .data = if (lazy_docs) .{
-                            .docId = @backingInt(target.doc_id),
-                            .declIndex = global_decl_idx,
-                            .docRevision = tdoc.revision,
-                        } else null,
-                    });
+                    try appendDotDeclCompletionItem(
+                        arena,
+                        &items,
+                        doc,
+                        ctx,
+                        dot_off,
+                        offset,
+                        opts,
+                        target.doc_id,
+                        tdoc,
+                        ttree,
+                        decl,
+                        tscope.decls_start + @as(u32, @intCast(local_idx)),
+                        if (decl.kind == .function and is_value_recv) .method else declKindToCompletionKind(decl.kind),
+                        '0',
+                        true,
+                        is_value_recv,
+                        lazy_docs,
+                    );
                 }
             }
 
@@ -303,7 +278,7 @@ pub fn completion(
                 }
             }
             // Never fall through to contextual enum tags or lexical scope when `.` follows a dot receiver!
-            if (maybe_target != null or recv_span != null or items.items.len > 0) {
+            if (recv_info.target != null or recv_span != null or items.items.len > 0) {
                 return .{ .items = items.items };
             }
         }
@@ -317,7 +292,7 @@ pub fn completion(
             const ttree = try ws.ensureAst(enum_target.doc_id);
             const tidx = try ws.ensureIndex(enum_target.doc_id);
             const tscope = tidx.scopes[@backingInt(enum_target.scope)];
-            const decls = tidx.decls[tscope.decls_start..][0..tscope.decls_len];
+            const decls = tidx.scopeDecls(enum_target.scope);
             const lazy_docs = decls.len > 16;
             const is_cross_file = enum_target.doc_id != doc_id;
 
@@ -339,7 +314,7 @@ pub fn completion(
                 if (maybe_sw) |sw| {
                     if (sw.in_case_pattern and sw.isTagCovered(decl.name)) continue;
                 }
-                if (ctx.prefix.len > 0 and !matchesPrefixCI(decl.name, ctx.prefix)) continue;
+                if (ctx.prefix.len > 0 and !std.ascii.startsWithIgnoreCase(decl.name, ctx.prefix)) continue;
                 if (seen.contains(decl.name)) continue;
                 try seen.put(arena, decl.name, {});
 
@@ -348,52 +323,25 @@ pub fn completion(
                     .field_enum, .decl_enum => true,
                     .container_decl => false,
                 };
-                const comp_kind: Transport.CompletionItemKind = if (is_enum_tag)
-                    .enum_member
-                else
-                    declKindToCompletionKind(decl.kind);
-                const rank: u8 = if (enum_target.kind == .enum_or_union and !is_enum_tag) '1' else '0';
-
-                const fmt_name = try common.formatZigIdent(arena, decl.name);
-                const needs_quoting = !std.mem.eql(u8, fmt_name, decl.name);
-                var insert_text: ?[]const u8 = null;
-                var insert_fmt: ?u8 = null;
-                if (opts.enable_snippets and !is_enum_tag and decl.kind == .function) {
-                    if (try formatFnCallSnippet(arena, ttree, decl, false)) |snip| {
-                        insert_text = snip;
-                        insert_fmt = 2;
-                    }
-                }
-                const text_edit: ?Transport.TextEdit = if (ctx.is_quoted_ident or needs_quoting) .{
-                    .range = quotedDotReplaceRange(doc, dot_off, offset, ctx.is_quoted_ident),
-                    .newText = insert_text orelse fmt_name,
-                } else null;
-                const filter_text: ?[]const u8 = if (ctx.is_quoted_ident and !needs_quoting)
-                    try arena.print("@\"{s}\"", .{decl.name})
-                else
-                    null;
-
-                const global_decl_idx: u32 = tscope.decls_start + @as(u32, @intCast(local_idx));
-                const doc_comment = if (!lazy_docs)
-                    try Workspace.extractDeclDocComment(arena, ttree, decl)
-                else
-                    null;
-                try items.append(arena, .{
-                    .label = fmt_name,
-                    .kind = comp_kind,
-                    .detail = try common.formatDeclSignature(arena, ttree, decl),
-                    .documentation = if (doc_comment) |dc| .{ .value = dc } else null,
-                    .sortText = try arena.print("{c}_{s}", .{ rank, decl.name }),
-                    .filterText = filter_text,
-                    .insertText = if (text_edit == null) insert_text else null,
-                    .insertTextFormat = insert_fmt,
-                    .textEdit = text_edit,
-                    .data = if (lazy_docs) .{
-                        .docId = @backingInt(enum_target.doc_id),
-                        .declIndex = global_decl_idx,
-                        .docRevision = tdoc.revision,
-                    } else null,
-                });
+                try appendDotDeclCompletionItem(
+                    arena,
+                    &items,
+                    doc,
+                    ctx,
+                    dot_off,
+                    offset,
+                    opts,
+                    enum_target.doc_id,
+                    tdoc,
+                    ttree,
+                    decl,
+                    tscope.decls_start + @as(u32, @intCast(local_idx)),
+                    if (is_enum_tag) .enum_member else declKindToCompletionKind(decl.kind),
+                    if (enum_target.kind == .enum_or_union and !is_enum_tag) '1' else '0',
+                    !is_enum_tag,
+                    false,
+                    lazy_docs,
+                );
             }
             return .{ .items = items.items };
         }
@@ -408,10 +356,10 @@ pub fn completion(
             .function, .block, .test_decl => '1',
             else => '2',
         };
-        const decls = index.decls[s.decls_start..][0..s.decls_len];
+        const decls = index.scopeDecls(sidx);
         for (decls, 0..) |decl, local_idx| {
             if (decl.kind == .test_block or decl.kind == .container_field or decl.kind == .enum_field) continue;
-            if (ctx.prefix.len > 0 and !matchesPrefixCI(decl.name, ctx.prefix)) continue;
+            if (ctx.prefix.len > 0 and !std.ascii.startsWithIgnoreCase(decl.name, ctx.prefix)) continue;
             if (seen.contains(decl.name)) continue;
             try seen.put(arena, decl.name, {});
 
@@ -476,7 +424,7 @@ pub fn completion(
         "f32",     "f64",       "f128",     "comptime_int", "comptime_float",
     };
     for (primitives) |prim| {
-        if (ctx.prefix.len > 0 and !matchesPrefixCI(prim, ctx.prefix)) continue;
+        if (ctx.prefix.len > 0 and !std.ascii.startsWithIgnoreCase(prim, ctx.prefix)) continue;
         if (seen.contains(prim)) continue;
         try seen.put(arena, prim, {});
         try items.append(arena, .{
@@ -489,7 +437,7 @@ pub fn completion(
 
     // Source keywords directly from `std.zig.Token.keywords` (Zig 0.17 lexer SSOT) + literal keywords.
     for (std.zig.Token.keywords.keys()) |kw| {
-        if (ctx.prefix.len > 0 and !matchesPrefixCI(kw, ctx.prefix)) continue;
+        if (ctx.prefix.len > 0 and !std.ascii.startsWithIgnoreCase(kw, ctx.prefix)) continue;
         if (seen.contains(kw)) continue;
         try seen.put(arena, kw, {});
         try items.append(arena, .{
@@ -499,7 +447,7 @@ pub fn completion(
         });
     }
     for ([_][]const u8{ "undefined", "null", "true", "false" }) |lit| {
-        if (ctx.prefix.len > 0 and !matchesPrefixCI(lit, ctx.prefix)) continue;
+        if (ctx.prefix.len > 0 and !std.ascii.startsWithIgnoreCase(lit, ctx.prefix)) continue;
         if (seen.contains(lit)) continue;
         try seen.put(arena, lit, {});
         try items.append(arena, .{
@@ -550,8 +498,8 @@ fn isInstanceMethod(
         .identifier => {
             const type_ident = ttree.tokenSlice(ttree.nodeMainToken(te));
             // 1. Matches the container's owning declaration name (e.g. `UserRepository`, `Session`, `Response`).
-            if (ownerDeclNameForScope(tidx, tscope)) |owner_name| {
-                if (std.mem.eql(u8, type_ident, owner_name)) return true;
+            if (Workspace.findDeclOwningScope(tidx, tscope)) |oidx| {
+                if (std.mem.eql(u8, type_ident, tidx.decls[@backingInt(oidx)].name)) return true;
             }
             // 2. Matches a `const Self = @This();` (or any `@This()` alias) inside `tscope`.
             if (Workspace.lookupMember(tidx, tscope, type_ident)) |alias_idx| {
@@ -595,8 +543,8 @@ fn isInstanceMethod(
             var cur: ?Workspace.ScopeIndex = tidx.scopes[@backingInt(tscope)].parent.unwrap();
             while (cur) |sidx| {
                 if (tidx.scopes[@backingInt(sidx)].kind == .function) {
-                    if (ownerDeclNameForScope(tidx, sidx)) |fn_name| {
-                        if (std.mem.eql(u8, cname, fn_name)) return true;
+                    if (Workspace.findDeclOwningScope(tidx, sidx)) |oidx| {
+                        if (std.mem.eql(u8, cname, tidx.decls[@backingInt(oidx)].name)) return true;
                     }
                     break;
                 }
@@ -608,13 +556,64 @@ fn isInstanceMethod(
     }
 }
 
-fn ownerDeclNameForScope(index: *const Workspace.DocumentIndex, target_scope: Workspace.ScopeIndex) ?[]const u8 {
-    const parent = index.scopes[@backingInt(target_scope)].parent.unwrap() orelse return null;
-    const ps = index.scopes[@backingInt(parent)];
-    for (index.decls[ps.decls_start..][0..ps.decls_len]) |d| {
-        if (d.body_scope.unwrap() == target_scope) return d.name;
+fn appendDotDeclCompletionItem(
+    arena: Allocator,
+    items: *std.ArrayList(Transport.CompletionItem),
+    doc: *const Workspace.Document,
+    ctx: CompletionContext,
+    dot_off: u32,
+    offset: u32,
+    opts: FeatureOptions,
+    target_doc_id: Workspace.DocId,
+    tdoc: *const Workspace.Document,
+    ttree: *const Ast,
+    decl: Workspace.Decl,
+    global_decl_idx: u32,
+    comp_kind: Transport.CompletionItemKind,
+    rank: u8,
+    allow_fn_snippet: bool,
+    skip_fn_receiver: bool,
+    lazy_docs: bool,
+) !void {
+    const doc_comment = if (!lazy_docs)
+        try Workspace.extractDeclDocComment(arena, ttree, decl)
+    else
+        null;
+    const fmt_name = try common.formatZigIdent(arena, decl.name);
+    const needs_quoting = !std.mem.eql(u8, fmt_name, decl.name);
+    var insert_text: ?[]const u8 = null;
+    var insert_fmt: ?u8 = null;
+    if (opts.enable_snippets and allow_fn_snippet and decl.kind == .function) {
+        if (try formatFnCallSnippet(arena, ttree, decl, skip_fn_receiver)) |snip| {
+            insert_text = snip;
+            insert_fmt = 2;
+        }
     }
-    return null;
+    const text_edit: ?Transport.TextEdit = if (ctx.is_quoted_ident or needs_quoting) .{
+        .range = quotedDotReplaceRange(doc, dot_off, offset, ctx.is_quoted_ident),
+        .newText = insert_text orelse fmt_name,
+    } else null;
+    const filter_text: ?[]const u8 = if (ctx.is_quoted_ident and !needs_quoting)
+        try arena.print("@\"{s}\"", .{decl.name})
+    else
+        null;
+
+    try items.append(arena, .{
+        .label = fmt_name,
+        .kind = comp_kind,
+        .detail = try common.formatDeclSignature(arena, ttree, decl),
+        .documentation = if (doc_comment) |dc| .{ .value = dc } else null,
+        .sortText = try arena.print("{c}_{s}", .{ rank, decl.name }),
+        .filterText = filter_text,
+        .insertText = if (text_edit == null) insert_text else null,
+        .insertTextFormat = insert_fmt,
+        .textEdit = text_edit,
+        .data = if (lazy_docs) .{
+            .docId = @backingInt(target_doc_id),
+            .declIndex = global_decl_idx,
+            .docRevision = tdoc.revision,
+        } else null,
+    });
 }
 
 fn appendPostfixCompletions(
@@ -648,7 +647,7 @@ fn appendPostfixCompletions(
     const escaped_expr = try escapeSnippetText(arena, expr);
 
     for (specs) |sp| {
-        if (prefix.len > 0 and !matchesPrefixCI(sp.label, prefix)) continue;
+        if (prefix.len > 0 and !std.ascii.startsWithIgnoreCase(sp.label, prefix)) continue;
         const new_text: []const u8 = if (std.mem.eql(u8, sp.label, "try"))
             try arena.print("try {s}$0", .{escaped_expr})
         else if (std.mem.eql(u8, sp.label, "orelse"))
@@ -969,7 +968,7 @@ fn appendErrorCompletionItem(
     maybe_sym: ?Workspace.SymbolRef,
     rank: u8,
 ) !void {
-    if (prefix.len > 0 and !matchesPrefixCI(ename, prefix)) return;
+    if (prefix.len > 0 and !std.ascii.startsWithIgnoreCase(ename, prefix)) return;
     if (seen.contains(ename)) return;
     try seen.put(arena, ename, {});
 
@@ -993,11 +992,6 @@ fn appendErrorCompletionItem(
         .documentation = if (doc_comment) |dc| .{ .value = dc } else null,
         .sortText = try arena.print("{c}_{s}", .{ rank, ename }),
     });
-}
-
-fn matchesPrefixCI(candidate: []const u8, prefix: []const u8) bool {
-    if (prefix.len > candidate.len) return false;
-    return std.ascii.eqlIgnoreCase(candidate[0..prefix.len], prefix);
 }
 
 fn declKindToCompletionKind(kind: Workspace.DeclKind) Transport.CompletionItemKind {
@@ -1037,7 +1031,7 @@ fn collectAutoImportCompletions(
     for (mod_cands) |mc| {
         if (emitted >= max_auto_imports) return;
         if (mc.kind != .scoped_module and mc.kind != .named_module and mc.kind != .stdlib) continue;
-        if (!common.isValidZigIdent(mc.label) or std.mem.startsWith(u8, mc.label, "@\"")) continue;
+        if (!common.isPlainZigIdent(mc.label)) continue;
         if (seen.contains(mc.label)) continue;
         try seen.put(arena, mc.label, {});
 
@@ -1057,62 +1051,710 @@ fn collectAutoImportCompletions(
     }
 
     // 2. Loaded workspace `.zig` files (file-as-struct stem or top-level `pub` declarations).
-    const doc_count = ws.docCount();
-    var cold_budget: usize = 8;
-    for (0..doc_count) |di| {
-        if (emitted >= max_auto_imports) return;
-        const other = ws.getDoc(ws.docIdAt(di));
-        if (other.id == doc_id or other.is_deleted or ws.isStdLibDoc(other.id)) continue;
-        if (!std.mem.endsWith(u8, other.path, ".zig")) continue;
+    for (try common.collectWorkspaceAutoImports(arena, ws, doc_id, prefix, false, max_auto_imports)) |m| {
+        if (emitted >= max_auto_imports) break;
+        if (seen.contains(m.name)) continue;
+        try seen.put(arena, m.name, {});
+        const add_edits = try arena.alloc(Transport.TextEdit, 1);
+        add_edits[0] = .{
+            .range = .{ .start = ins_pos, .end = ins_pos },
+            .newText = if (m.decl_kind == null)
+                try arena.print("{s}const {s} = @import(\"{s}\");{s}", .{ prefix_nl, m.name, m.specifier, nl })
+            else
+                try arena.print("{s}const {s} = @import(\"{s}\").{s};{s}", .{ prefix_nl, m.name, m.specifier, m.name, nl }),
+        };
+        try items.append(arena, .{
+            .label = m.name,
+            .kind = if (m.decl_kind) |dk| declKindToCompletionKind(dk) else .module,
+            .detail = try arena.print("auto-import from \"{s}\"", .{m.specifier}),
+            .sortText = try arena.print("3_{s}", .{m.name}),
+            .additionalTextEdits = add_edits,
+        });
+        emitted += 1;
+    }
+}
 
-        const base = std.Io.Dir.path.basename(other.path);
-        const stem = base[0 .. base.len - ".zig".len];
+test "features.completion: cursor-marker completion and OOM resilience" {
+    const test_util = @import("../test_util.zig");
+    const gpa = std.testing.allocator;
 
-        if (matchesPrefixCI(stem, prefix) and common.isValidZigIdent(stem) and !std.mem.startsWith(u8, stem, "@\"") and !seen.contains(stem)) {
-            if (try ws.bestImportSpecifierForTarget(arena, doc_id, other.id)) |spec| {
-                try seen.put(arena, stem, {});
-                const add_edits = try arena.alloc(Transport.TextEdit, 1);
-                add_edits[0] = .{
-                    .range = .{ .start = ins_pos, .end = ins_pos },
-                    .newText = try arena.print("{s}const {s} = @import(\"{s}\");{s}", .{ prefix_nl, stem, spec, nl }),
-                };
-                try items.append(arena, .{
-                    .label = stem,
-                    .kind = .module,
-                    .detail = try arena.print("auto-import from \"{s}\"", .{spec}),
-                    .sortText = try arena.print("3_{s}", .{stem}),
-                    .additionalTextEdits = add_edits,
-                });
-                emitted += 1;
+    const fx = try test_util.parseCursor(gpa,
+        \\pub const Widget = struct {
+        \\    width: u32,
+        \\    pub fn area(self: Widget) u32 { return self.width * self.width; }
+        \\};
+        \\pub fn use(w: Widget) void {
+        \\    _ = w.<|>
+        \\}
+    , "<|>");
+    defer fx.deinit(gpa);
+
+    const OomCase = struct {
+        source: []const u8,
+        offset: u32,
+
+        fn run(alloc: Allocator, source: []const u8, offset: u32) !void {
+            var arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            var ws = Workspace.init(alloc, null);
+            defer ws.deinit();
+            const id = try ws.openDocument("file:///tmp/comp_oom.zig", 1, source);
+            const pos = ws.getDoc(id).line_index.byteOffsetToPosition(source, offset);
+            const res = try completion(arena, &ws, id, pos, .{ .enable_snippets = true });
+            var saw_width = false;
+            var saw_area = false;
+            for (res.items) |it| {
+                if (std.mem.eql(u8, it.label, "width")) saw_width = true;
+                if (std.mem.eql(u8, it.label, "area")) saw_area = true;
+            }
+            try std.testing.expect(saw_width and saw_area);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(gpa, OomCase.run, .{ fx.source, fx.offset });
+}
+
+test "features.completion: auto-import additionalTextEdits, quoted struct-init field edit, and error.| fallback" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // 1. Auto-import completion with `additionalTextEdits` placed after `//!` + `// Copyright` banner, before `///` doc comment!
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        _ = try ws.openDocument("file:///proj/src/math_helper.zig", 1,
+            \\pub fn computeChecksum(data: []const u8) u32 {
+            \\    return @intCast(data.len);
+            \\}
+            \\
+        );
+        const main_src =
+            \\//! Main application module.
+            \\// Copyright 2026 Demo Corp.
+            \\
+            \\/// Entry point doc comment (must stay attached to `run`!).
+            \\pub fn run() u32 {
+            \\    return computeCh
+            \\}
+            \\
+        ;
+        const main_id = try ws.openDocument("file:///proj/src/main.zig", 1, main_src);
+        const main_doc = ws.getDoc(main_id);
+        const cur_off: u32 = @intCast(std.mem.find(u8, main_src, "computeCh").? + "computeCh".len);
+        const comp = try completion(arena, &ws, main_id, main_doc.line_index.byteOffsetToPosition(main_src, cur_off), .{});
+
+        var auto_item: ?Transport.CompletionItem = null;
+        for (comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "computeChecksum") and it.additionalTextEdits != null) {
+                auto_item = it;
+                break;
             }
         }
+        try std.testing.expect(auto_item != null);
+        try std.testing.expectEqualStrings("computeChecksum", auto_item.?.label);
+        const imp_edit = auto_item.?.additionalTextEdits.?[0];
+        // Inserted AFTER line 0 (`//!`) and line 1 (`// Copyright`), BEFORE line 3 (`/// Entry point`)!
+        try std.testing.expect(imp_edit.range.start.line >= 2 and imp_edit.range.start.line <= 3);
+        try std.testing.expectEqualStrings("const computeChecksum = @import(\"math_helper.zig\").computeChecksum;\n", imp_edit.newText);
+    }
 
-        if (other.index == null) {
-            if (cold_budget == 0) continue;
-            cold_budget -= 1;
+    // 2. Quoted struct-init field completion `.@"|` emits clean `textEdit` replacing `@"` without duplicating `.` or `@"`
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const src =
+            \\pub const Spec = struct {
+            \\    @"error": u32,
+            \\    normal: u32 = 0,
+            \\};
+            \\pub fn make() Spec {
+            \\    return .{ .@"err" };
+            \\}
+            \\
+        ;
+        const id = try ws.openDocument("file:///tmp/quoted_field_comp.zig", 1, src);
+        const doc = ws.getDoc(id);
+        const cur_off: u32 = @intCast(std.mem.find(u8, src, ".@\"err").? + ".@\"err".len);
+        const comp = try completion(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, cur_off), .{ .enable_snippets = true });
+
+        var err_item: ?Transport.CompletionItem = null;
+        for (comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "error")) {
+                err_item = it;
+                break;
+            }
         }
-        const oidx = try ws.ensureIndex(other.id);
-        for (oidx.scopeDecls(.root)) |od| {
-            if (emitted >= max_auto_imports) return;
-            if (!od.is_pub or od.kind == .test_block or od.kind == .container_field or od.kind == .enum_field) continue;
-            if (!matchesPrefixCI(od.name, prefix) or !common.isValidZigIdent(od.name) or std.mem.startsWith(u8, od.name, "@\"")) continue;
-            if (seen.contains(od.name)) continue;
+        try std.testing.expect(err_item != null);
+        try std.testing.expect(err_item.?.textEdit != null);
+        try std.testing.expectEqualStrings("@\"error\" = $1", err_item.?.textEdit.?.newText);
+    }
 
-            const spec = (try ws.bestImportSpecifierForTarget(arena, doc_id, other.id)) orelse break;
-            try seen.put(arena, od.name, {});
-            const add_edits = try arena.alloc(Transport.TextEdit, 1);
-            add_edits[0] = .{
-                .range = .{ .start = ins_pos, .end = ins_pos },
-                .newText = try arena.print("{s}const {s} = @import(\"{s}\").{s};{s}", .{ prefix_nl, od.name, spec, od.name, nl }),
-            };
-            try items.append(arena, .{
-                .label = od.name,
-                .kind = declKindToCompletionKind(od.kind),
-                .detail = try arena.print("auto-import from \"{s}\"", .{spec}),
-                .sortText = try arena.print("3_{s}", .{od.name}),
-                .additionalTextEdits = add_edits,
-            });
-            emitted += 1;
+    // 3. Quoted-identifier dot completion variants (`.@`, `.@"st`, `.@"st"`) and same-line `@"..."` lexer handling
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const base_decl = "pub const Info = union(enum) { @\"struct\": struct { field_names: u32, field_types: u32 } };\n";
+        const q_cases = [_]struct { tail: []const u8, marker: []const u8, expect_rep: []const u8 }{
+            .{ .tail = "fn f(i: Info) void { _ = i.@\n}\n", .marker = "i.@", .expect_rep = "@" },
+            .{ .tail = "fn f(i: Info) void { _ = i.@\"st\n}\n", .marker = "i.@\"st", .expect_rep = "@\"st" },
+            .{ .tail = "fn f(i: Info) void { _ = i.@\"st\"\n}\n", .marker = "i.@\"st", .expect_rep = "@\"st\"" },
+            .{ .tail = "fn f(i: Info) void { if (i != .@\"st\n) {} }\n", .marker = "!= .@\"st", .expect_rep = "@\"st" },
+        };
+        for (q_cases, 0..) |qc, ci| {
+            const qsrc = try arena.print("{s}{s}", .{ base_decl, qc.tail });
+            const qid = try ws.openDocument(try arena.print("file:///tmp/q_{d}.zig", .{ci}), 1, qsrc);
+            const qdoc = ws.getDoc(qid);
+            const off: u32 = @intCast(std.mem.find(u8, qsrc, qc.marker).? + qc.marker.len);
+            const list = try completion(arena, &ws, qid, qdoc.line_index.byteOffsetToPosition(qsrc, off), .{ .enable_snippets = true });
+            var te: ?Transport.TextEdit = null;
+            for (list.items) |it| {
+                if (std.mem.eql(u8, it.label, "@\"struct\"")) te = it.textEdit;
+            }
+            try std.testing.expectEqualStrings("@\"struct\"", te.?.newText);
+            const rs = qdoc.line_index.positionToByteOffset(qsrc, te.?.range.start);
+            const re = qdoc.line_index.positionToByteOffset(qsrc, te.?.range.end);
+            try std.testing.expectEqualStrings(qc.expect_rep, qsrc[rs..re]);
+        }
+
+        const line_src = try arena.print("{s}fn g(i: Info) void {{ _ = i.@\"struct\".field_names + i.@\"struct\".field_types; }}\n", .{base_decl});
+        const lid = try ws.openDocument("file:///tmp/q_line.zig", 1, line_src);
+        const ldoc = ws.getDoc(lid);
+        const second_off: u32 = @intCast(std.mem.find(u8, line_src, ".field_types").? + 1);
+        const lcomp = try completion(arena, &ws, lid, ldoc.line_index.byteOffsetToPosition(line_src, second_off), .{});
+        try std.testing.expect(lcomp.items.len >= 2);
+    }
+}
+
+test "features.completion: suppresses bare struct fields, .zon keywords, comments, and string literals" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+    // 5. Completion Context 3 skips bare struct fields (while keeping visible sibling locals) & skips Zig keywords in `.zon`.
+    const f_src = "pub const S = struct {\n    secret_field: u32,\n    pub fn m() void {\n        const sec_local: u32 = 1;\n        _ = sec_local;\n        sec\n    }\n};\n";
+    const f_id = try ws.openDocument("file:///tmp/r5_fields.zig", 1, f_src);
+    const f_comp = try completion(arena, &ws, f_id, .{ .line = 5, .character = 11 }, .{});
+    var saw_sec_local = false;
+    for (f_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "sec_local")) saw_sec_local = true;
+        try std.testing.expect(!std.mem.eql(u8, it.label, "secret_field"));
+    }
+    try std.testing.expect(saw_sec_local);
+    const zon_id = try ws.openDocument("file:///tmp/r5.zon", 1, ".{\n    .name = .foo,\n    co\n}\n");
+    const zon_comp = try completion(arena, &ws, zon_id, .{ .line = 2, .character = 6 }, .{});
+    for (zon_comp.items) |it| {
+        try std.testing.expect(!std.mem.eql(u8, it.label, "const"));
+    }
+
+    {
+        const ctx_src =
+            \\pub fn demo() void {
+            \\    // @"struct" con
+            \\    const s = "hello @\"world\" ";
+            \\    for (0..@as) |_| {}
+            \\    _ = s;
+            \\}
+        ;
+        const cid = try ws.openDocument("file:///tmp/comp_ctx_suppress.zig", 1, ctx_src);
+        try std.testing.expectEqual(@as(usize, 0), (try completion(arena, &ws, cid, .{ .line = 1, .character = 19 }, .{})).items.len);
+        try std.testing.expectEqual(@as(usize, 0), (try completion(arena, &ws, cid, .{ .line = 2, .character = 28 }, .{})).items.len);
+        const as_comp = try completion(arena, &ws, cid, .{ .line = 3, .character = 15 }, .{});
+        var saw_as = false;
+        for (as_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "@as")) saw_as = true;
+        }
+        try std.testing.expect(saw_as);
+
+        const bdoc = try ws.openDocument("file:///tmp/b.zig", 1, "const x = @ba");
+        const bcomp = try completion(arena, &ws, bdoc, .{ .line = 0, .character = 13 }, .{});
+        var saw_backing_int = false;
+        for (bcomp.items) |it| {
+            if (std.mem.eql(u8, it.label, "@backingInt")) saw_backing_int = true;
+        }
+        try std.testing.expect(saw_backing_int);
+
+        const cdoc = try ws.openDocument("file:///tmp/c.zig", 1, "const y = @c");
+        const ccomp = try completion(arena, &ws, cdoc, .{ .line = 0, .character = 12 }, .{});
+        try std.testing.expect(ccomp.items.len > 0);
+        for (ccomp.items) |it| {
+            try std.testing.expect(!std.mem.eql(u8, it.label, "@cImport"));
+        }
+    }
+}
+
+test "features.completion: sortText ranking, @import (module graph, scoped edges, live sibling files), and contextual .enum_tag" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Local `total` sorts ahead of keyword `true`; `@import("` suggests `std` and module graph roots.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        _ = try ws.setBuildRootModuleGraph("/tmp", &.{}, &.{
+            .{ .name = "my_mod", .root_source_path = "/tmp/my_mod.zig" },
+        }, &.{});
+
+        const src = "pub fn demo() i32 { var total: i32 = 1; return total; }\n";
+        const id = try ws.openDocument("file:///tmp/comp_rank.zig", 1, src);
+        const doc = ws.getDoc(id);
+        const ret_off: u32 = @intCast(std.mem.find(u8, src, "return total").? + "return t".len);
+        const ranked = try completion(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, ret_off), .{});
+        var total_sort: ?[]const u8 = null;
+        var true_sort: ?[]const u8 = null;
+        for (ranked.items) |it| {
+            if (std.mem.eql(u8, it.label, "total")) total_sort = it.sortText;
+            if (std.mem.eql(u8, it.label, "true")) true_sort = it.sortText;
+        }
+        try std.testing.expect(total_sort != null and true_sort != null);
+        try std.testing.expect(std.mem.order(u8, total_sort.?, true_sort.?) == .lt);
+
+        const imp_doc = try ws.openDocument("file:///tmp/imp.zig", 1, "const m = @import(\"");
+        const imp_comp = try completion(arena, &ws, imp_doc, .{ .line = 0, .character = 19 }, .{});
+        var saw_std = false;
+        var saw_my_mod = false;
+        for (imp_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "std")) saw_std = true;
+            if (std.mem.eql(u8, it.label, "my_mod")) saw_my_mod = true;
+        }
+        try std.testing.expect(saw_std and saw_my_mod);
+    }
+
+    // 2. File-scoped `@import("` edges isolate per package and never leak `build.zig`-only deps.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        _ = try ws.setBuildRootModuleGraph("/proj", &.{}, &.{}, &.{
+            .{ .owner_root_path = "/proj/pkg_a/src/root.zig", .import_name = "build_options", .target_root_path = "/cache/pkg_a_opts.zig" },
+            .{ .owner_root_path = "/proj/pkg_b/src/root.zig", .import_name = "build_options", .target_root_path = "/cache/pkg_b_opts.zig" },
+            .{ .owner_root_path = "/proj/pkg_a/build.zig", .import_name = "build_dep_only", .target_root_path = "/deps/foo/build.zig" },
+        });
+        const sib_a = try ws.openDocument("file:///proj/pkg_a/src/foo.zig", 1, "const opts = @import(\"build_options\");\nconst x = @import(\"");
+        try std.testing.expectEqualStrings("/cache/pkg_a_opts.zig", (try ws.resolveImportPath(arena, sib_a, "build_options", false)).?);
+
+        const sib_comp = try completion(arena, &ws, sib_a, .{ .line = 1, .character = 19 }, .{});
+        var saw_pkg_a_opts = false;
+        var saw_leaked_build_dep = false;
+        for (sib_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "build_options") and
+                it.detail != null and std.mem.eql(u8, it.detail.?, "/cache/pkg_a_opts.zig"))
+            {
+                saw_pkg_a_opts = true;
+            }
+            if (std.mem.eql(u8, it.label, "build_dep_only")) saw_leaked_build_dep = true;
+        }
+        try std.testing.expect(saw_pkg_a_opts and !saw_leaked_build_dep);
+    }
+
+    // 3. Sibling `.zig` file discovery via `std.testing.io` & contextual `.enum_tag` completion.
+    {
+        var live_ws = Workspace.init(gpa, std.testing.io);
+        defer live_ws.deinit();
+        const cwd = try std.process.currentPathAlloc(std.testing.io, gpa);
+        defer gpa.free(cwd);
+        const fake_src_path = try std.Io.Dir.path.join(gpa, &.{ cwd, "src", "main.zig" });
+        defer gpa.free(fake_src_path);
+        const fake_uri = try Transport.pathToUri(gpa, fake_src_path);
+        defer gpa.free(fake_uri);
+
+        const sib_doc = try live_ws.openDocument(fake_uri, 1, "const T = @import(\"Trans");
+        const sib_comp = try completion(arena, &live_ws, sib_doc, .{ .line = 0, .character = 24 }, .{});
+        var saw_transport = false;
+        for (sib_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "Transport.zig") and it.kind == .file) saw_transport = true;
+        }
+        try std.testing.expect(saw_transport);
+    }
+}
+
+test "features.completion: struct fields, pruned switch/error-set, postfix, snippets, fn-ptr, and lazy resolve" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Struct literal `.field = $1` (required < defaulted, assigned omitted).
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const st_src =
+            \\pub const ServerCfg = struct {
+            \\    host: []const u8,
+            \\    port: u16,
+            \\    timeout_ms: u32 = 5000,
+            \\};
+            \\pub fn make() ServerCfg {
+            \\    return .{ .host = "localhost", .
+            \\}
+        ;
+        const id = try ws.openDocument("file:///tmp/comp_struct.zig", 1, st_src);
+        const doc = ws.getDoc(id);
+        const dot_off: u32 = @intCast(std.mem.find(u8, st_src, ", .").? + 3);
+        const comp = try completion(arena, &ws, id, doc.line_index.byteOffsetToPosition(st_src, dot_off), .{ .enable_snippets = true });
+        var saw_host = false;
+        var port_sort: ?[]const u8 = null;
+        var timeout_sort: ?[]const u8 = null;
+        var saw_port_snip = false;
+        for (comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "host")) saw_host = true;
+            if (std.mem.eql(u8, it.label, "port")) {
+                port_sort = it.sortText;
+                if (it.insertText != null and std.mem.eql(u8, it.insertText.?, "port = $1")) saw_port_snip = true;
+            }
+            if (std.mem.eql(u8, it.label, "timeout_ms")) timeout_sort = it.sortText;
+        }
+        try std.testing.expect(!saw_host and saw_port_snip);
+        try std.testing.expect(port_sort != null and timeout_sort != null);
+        try std.testing.expect(std.mem.order(u8, port_sort.?, timeout_sort.?) == .lt);
+    }
+
+    // 2. Pruned `switch` `.tag`, `return error.`, and pruned `switch (err)` `error.` completion.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const sw_src =
+            \\pub const Msg = union(enum) { ping: void, data: []const u8, close: u16 };
+            \\pub fn handle(m: Msg) void {
+            \\    switch (m) {
+            \\        .ping => {},
+            \\        .
+            \\    }
+            \\}
+        ;
+        const sw_id = try ws.openDocument("file:///tmp/comp_sw.zig", 1, sw_src);
+        const sw_doc = ws.getDoc(sw_id);
+        const sw_dot: u32 = @intCast(std.mem.find(u8, sw_src, "        .\n").? + "        .".len);
+        const sw_comp = try completion(arena, &ws, sw_id, sw_doc.line_index.byteOffsetToPosition(sw_src, sw_dot), .{});
+        var saw_ping = false;
+        var saw_data = false;
+        var saw_close = false;
+        for (sw_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "ping")) saw_ping = true;
+            if (std.mem.eql(u8, it.label, "data")) saw_data = true;
+            if (std.mem.eql(u8, it.label, "close")) saw_close = true;
+        }
+        try std.testing.expect(!saw_ping and saw_data and saw_close);
+
+        const err_ret_src =
+            \\pub const NetErr = error{ Timeout, Refused, Reset };
+            \\pub fn dial() NetErr!void {
+            \\    return error.
+            \\}
+        ;
+        const err_ret_id = try ws.openDocument("file:///tmp/comp_err_ret.zig", 1, err_ret_src);
+        const err_ret_doc = ws.getDoc(err_ret_id);
+        const ret_off: u32 = @intCast(std.mem.find(u8, err_ret_src, "return error.").? + "return error.".len);
+        const ret_comp = try completion(arena, &ws, err_ret_id, err_ret_doc.line_index.byteOffsetToPosition(err_ret_src, ret_off), .{});
+        var saw_timeout = false;
+        var saw_refused = false;
+        for (ret_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "Timeout")) saw_timeout = true;
+            if (std.mem.eql(u8, it.label, "Refused")) saw_refused = true;
+        }
+        try std.testing.expect(saw_timeout and saw_refused);
+
+        const err_sw_src =
+            \\pub const NetErr = error{
+            \\    Timeout,
+            \\    Refused,
+            \\    /// Peer reset TCP stream.
+            \\    Reset,
+            \\};
+            \\pub fn dial() NetErr!void { return error.Timeout; }
+            \\pub fn handle() void {
+            \\    dial() catch |err| switch (err) {
+            \\        error.Timeout => {},
+            \\        error.
+            \\    };
+            \\}
+        ;
+        const err_sw_id = try ws.openDocument("file:///tmp/comp_err_sw.zig", 1, err_sw_src);
+        const err_sw_doc = ws.getDoc(err_sw_id);
+        const sw_err_off: u32 = @intCast(std.mem.find(u8, err_sw_src, "        error.\n").? + "        error.".len);
+        const sw_err_comp = try completion(arena, &ws, err_sw_id, err_sw_doc.line_index.byteOffsetToPosition(err_sw_src, sw_err_off), .{});
+        var saw_sw_timeout = false;
+        var saw_sw_reset = false;
+        for (sw_err_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "Timeout")) saw_sw_timeout = true;
+            if (std.mem.eql(u8, it.label, "Reset")) {
+                try std.testing.expectEqualStrings("NetErr", it.detail.?);
+                try std.testing.expect(std.mem.find(u8, it.documentation.?.value, "Peer reset TCP stream.") != null);
+                saw_sw_reset = true;
+            }
+        }
+        try std.testing.expect(!saw_sw_timeout and saw_sw_reset);
+    }
+
+    // 3. Postfix (`.try`, `.if`), method snippet skipping `self`, fn-ptr no-parens, and lazy resolve + revision check.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const pf_src =
+            \\pub const Box = struct {
+            \\    on_tick: *const fn (i32) void,
+            \\    pub fn add(self: Box, x: i32, y: i32) i32 { _ = self; return x + y; }
+            \\};
+            \\pub fn run(b: Box, opt: ?i32) void {
+            \\    _ = b.
+            \\    _ = opt.if
+            \\}
+        ;
+        const pf_id = try ws.openDocument("file:///tmp/comp_pf.zig", 1, pf_src);
+        const pf_doc = ws.getDoc(pf_id);
+        const b_dot_off: u32 = @intCast(std.mem.find(u8, pf_src, "b.\n").? + 2);
+        const b_comp = try completion(arena, &ws, pf_id, pf_doc.line_index.byteOffsetToPosition(pf_src, b_dot_off), .{ .enable_snippets = true });
+        var saw_add_snip = false;
+        var saw_try_postfix = false;
+        var saw_on_tick = false;
+        for (b_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "add") and it.insertText != null and std.mem.eql(u8, it.insertText.?, "add(${1:x}, ${2:y})$0")) saw_add_snip = true;
+            if (std.mem.eql(u8, it.label, "try") and it.textEdit != null and std.mem.eql(u8, it.textEdit.?.newText, "try b$0")) saw_try_postfix = true;
+            if (std.mem.eql(u8, it.label, "on_tick")) {
+                saw_on_tick = true;
+                try std.testing.expectEqual(@as(?[]const u8, null), it.insertText);
+            }
+        }
+        try std.testing.expect(saw_add_snip and saw_try_postfix and saw_on_tick);
+
+        const opt_if_off: u32 = @intCast(std.mem.find(u8, pf_src, "opt.if").? + "opt.if".len);
+        const pf_if_comp = try completion(arena, &ws, pf_id, pf_doc.line_index.byteOffsetToPosition(pf_src, opt_if_off), .{ .enable_snippets = true });
+        var saw_if_postfix = false;
+        for (pf_if_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "if") and it.textEdit != null and std.mem.startsWith(u8, it.textEdit.?.newText, "if (opt) |${1:v}|")) saw_if_postfix = true;
+        }
+        try std.testing.expect(saw_if_postfix);
+
+        const big_src =
+            \\pub const Big = struct {
+            \\    /// Documented field alpha.
+            \\    f01: i32, f02: i32, f03: i32, f04: i32, f05: i32, f06: i32,
+            \\    f07: i32, f08: i32, f09: i32, f10: i32, f11: i32, f12: i32,
+            \\    f13: i32, f14: i32, f15: i32, f16: i32, f17: i32,
+            \\};
+            \\pub fn use(b: Big) void { _ = b. }
+        ;
+        const big_id = try ws.openDocument("file:///tmp/comp_big.zig", 1, big_src);
+        const big_doc = ws.getDoc(big_id);
+        const big_dot: u32 = @intCast(std.mem.find(u8, big_src, "b. }").? + 2);
+        const big_comp = try completion(arena, &ws, big_id, big_doc.line_index.byteOffsetToPosition(big_src, big_dot), .{});
+        var f01_data: ?Transport.CompletionResolveData = null;
+        for (big_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "f01")) {
+                try std.testing.expectEqual(@as(?Transport.MarkupContent, null), it.documentation);
+                f01_data = it.data;
+            }
+        }
+        try std.testing.expect(f01_data != null);
+        const resolved_doc = (try completionItemResolve(arena, &ws, f01_data.?)).?;
+        try std.testing.expect(std.mem.find(u8, resolved_doc.value, "Documented field alpha.") != null);
+        _ = try ws.applyChanges("file:///tmp/comp_big.zig", 2, &.{.{ .text = "pub const Other = struct {};\n" }});
+        try std.testing.expectEqual(@as(?Transport.MarkupContent, null), try completionItemResolve(arena, &ws, f01_data.?));
+    }
+}
+
+test "features.completion: cross-file visibility, value-vs-type filtering, no lexical fallthrough, and FieldEnum/DeclEnum" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. Cross-file `is_pub`, value-vs-type, lowercase generic type ctor, and no lexical fallthrough.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const lib_src =
+            \\const hidden_import = @import("std");
+            \\pub const Repo = struct {
+            \\    const Self = @This();
+            \\    pub const Tag = enum { a, b };
+            \\    pool: u32,
+            \\    pub fn init(pool: u32) Repo { return .{ .pool = pool }; }
+            \\    pub fn find(self: *Repo, id: u64) u64 { _ = self; return id; }
+            \\    fn secretHelper(self: *Repo) void { _ = self; }
+            \\    fn privateStatic() void {}
+            \\};
+            \\pub fn model(comptime Schema: type) type {
+            \\    return struct {
+            \\        pub const Row = Schema;
+            \\        pub fn get(id: u64) ?Schema { _ = id; return null; }
+            \\        fn requirePk() void {}
+            \\    };
+            \\}
+        ;
+        _ = try ws.openDocument("file:///tmp/comp_lib.zig", 1, lib_src);
+
+        const caller_src =
+            \\const lib = @import("comp_lib.zig");
+            \\const UserRec = struct { id: u64, email: []const u8 };
+            \\const Users = lib.model(UserRec);
+            \\pub fn demo(repo: *lib.Repo, local_var: u32) void {
+            \\    _ = local_var;
+            \\    _ = repo.
+            \\    _ = lib.Repo.
+            \\    _ = Users.
+            \\    _ = unknown_xyz.zzz
+            \\}
+        ;
+        const caller_id = try ws.openDocument("file:///tmp/comp_caller.zig", 1, caller_src);
+        const caller_doc = ws.getDoc(caller_id);
+
+        const repo_dot: u32 = @intCast(std.mem.find(u8, caller_src, "repo.\n").? + "repo.".len);
+        const repo_comp = try completion(arena, &ws, caller_id, caller_doc.line_index.byteOffsetToPosition(caller_src, repo_dot), .{});
+        var saw_pool = false;
+        var saw_find = false;
+        var saw_init = false;
+        var saw_tag = false;
+        var saw_secret = false;
+        var saw_self = false;
+        for (repo_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "pool")) saw_pool = true;
+            if (std.mem.eql(u8, it.label, "find")) saw_find = true;
+            if (std.mem.eql(u8, it.label, "init")) saw_init = true;
+            if (std.mem.eql(u8, it.label, "Tag")) saw_tag = true;
+            if (std.mem.eql(u8, it.label, "secretHelper")) saw_secret = true;
+            if (std.mem.eql(u8, it.label, "Self")) saw_self = true;
+        }
+        try std.testing.expect(saw_pool and saw_find);
+        try std.testing.expect(!saw_init and !saw_tag and !saw_secret and !saw_self);
+
+        const type_dot: u32 = @intCast(std.mem.find(u8, caller_src, "lib.Repo.\n").? + "lib.Repo.".len);
+        const type_comp = try completion(arena, &ws, caller_id, caller_doc.line_index.byteOffsetToPosition(caller_src, type_dot), .{});
+        var t_saw_pool = false;
+        var t_saw_init = false;
+        var t_saw_tag = false;
+        var t_saw_priv = false;
+        for (type_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "pool")) t_saw_pool = true;
+            if (std.mem.eql(u8, it.label, "init")) t_saw_init = true;
+            if (std.mem.eql(u8, it.label, "Tag")) t_saw_tag = true;
+            if (std.mem.eql(u8, it.label, "privateStatic") or std.mem.eql(u8, it.label, "Self")) t_saw_priv = true;
+        }
+        try std.testing.expect(t_saw_init and t_saw_tag and !t_saw_pool and !t_saw_priv);
+
+        const users_dot: u32 = @intCast(std.mem.find(u8, caller_src, "Users.\n").? + "Users.".len);
+        const users_comp = try completion(arena, &ws, caller_id, caller_doc.line_index.byteOffsetToPosition(caller_src, users_dot), .{});
+        var u_saw_get = false;
+        var u_saw_row = false;
+        var u_saw_req_pk = false;
+        for (users_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "get")) u_saw_get = true;
+            if (std.mem.eql(u8, it.label, "Row")) u_saw_row = true;
+            if (std.mem.eql(u8, it.label, "requirePk")) u_saw_req_pk = true;
+        }
+        try std.testing.expect(u_saw_get and u_saw_row and !u_saw_req_pk);
+
+        const unk_off: u32 = @intCast(std.mem.find(u8, caller_src, "unknown_xyz.zzz").? + "unknown_xyz.zzz".len);
+        const unk_pos = caller_doc.line_index.byteOffsetToPosition(caller_src, unk_off);
+        try std.testing.expectEqual(@as(usize, 0), (try completion(arena, &ws, caller_id, unk_pos, .{ .enable_snippets = false })).items.len);
+        try std.testing.expectEqual(@as(usize, 0), (try completion(arena, &ws, caller_id, unk_pos, .{ .enable_snippets = true })).items.len);
+    }
+
+    // 2. `std.meta.FieldEnum` & `std.meta.DeclEnum` contextual `.tag` completion.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const meta_src =
+            \\const std = struct {
+            \\    pub const meta = struct {
+            \\        pub fn FieldEnum(comptime T: type) type { _ = T; return enum {}; }
+            \\        pub fn DeclEnum(comptime T: type) type { _ = T; return enum {}; }
+            \\    };
+            \\};
+            \\pub const UserRec = struct {
+            \\    id: u64,
+            \\    email: []const u8,
+            \\    pub fn helper() void {}
+            \\};
+            \\pub fn Query(comptime Model: type) type {
+            \\    return struct {
+            \\        const Self = @This();
+            \\        pub fn whereEq(self: Self, comptime field: std.meta.FieldEnum(Model)) Self { _ = field; return self; }
+            \\        pub fn pickDecl(self: Self, comptime d: std.meta.DeclEnum(Model)) Self { _ = d; return self; }
+            \\    };
+            \\}
+            \\pub fn run(q: Query(UserRec)) void {
+            \\    _ = q.whereEq(.
+            \\    _ = q.pickDecl(.
+            \\}
+        ;
+        const meta_id = try ws.openDocument("file:///tmp/comp_field_enum.zig", 1, meta_src);
+        const meta_doc = ws.getDoc(meta_id);
+
+        const fe_off: u32 = @intCast(std.mem.find(u8, meta_src, "whereEq(.\n").? + "whereEq(.".len);
+        const fe_comp = try completion(arena, &ws, meta_id, meta_doc.line_index.byteOffsetToPosition(meta_src, fe_off), .{});
+        var fe_saw_id = false;
+        var fe_saw_email = false;
+        var fe_saw_helper = false;
+        for (fe_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "id")) fe_saw_id = true;
+            if (std.mem.eql(u8, it.label, "email")) fe_saw_email = true;
+            if (std.mem.eql(u8, it.label, "helper")) fe_saw_helper = true;
+        }
+        try std.testing.expect(fe_saw_id and fe_saw_email and !fe_saw_helper);
+
+        const de_off: u32 = @intCast(std.mem.find(u8, meta_src, "pickDecl(.\n").? + "pickDecl(.".len);
+        const de_comp = try completion(arena, &ws, meta_id, meta_doc.line_index.byteOffsetToPosition(meta_src, de_off), .{});
+        var de_saw_helper = false;
+        var de_saw_id = false;
+        for (de_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "helper")) de_saw_helper = true;
+            if (std.mem.eql(u8, it.label, "id")) de_saw_id = true;
+        }
+        try std.testing.expect(de_saw_helper and !de_saw_id);
+
+        // Decl-literal filtering: struct value arg `.` offers static decls (`auto`, `exact`), hides fields/methods;
+        // enum value `.` includes static `defaultMode`, while `switch` pattern `.` excludes `defaultMode`.
+        const dl_src =
+            \\pub const Exec = struct {
+            \\    count: usize,
+            \\    pub const auto: Exec = .{ .count = 0 };
+            \\    pub fn exact(n: usize) Exec { return .{ .count = n }; }
+            \\    pub fn countVal(self: Exec) usize { return self.count; }
+            \\};
+            \\pub const Mode = enum {
+            \\    fast,
+            \\    pub fn defaultMode() Mode { return .fast; }
+            \\};
+            \\fn use(e: Exec) void { _ = e; }
+            \\fn run(m: Mode) void {
+            \\    use(.
+            \\    const x: Mode = .
+            \\    switch (m) {
+            \\        .
+            \\    }
+            \\}
+        ;
+        const dl_id = try ws.openDocument("file:///tmp/comp_decl_lit.zig", 1, dl_src);
+        const dl_doc = ws.getDoc(dl_id);
+        const use_off: u32 = @intCast(std.mem.find(u8, dl_src, "use(.\n").? + "use(.".len);
+        const use_comp = try completion(arena, &ws, dl_id, dl_doc.line_index.byteOffsetToPosition(dl_src, use_off), .{});
+        var saw_auto = false;
+        var saw_exact = false;
+        var saw_bad_member = false;
+        for (use_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "auto")) saw_auto = true;
+            if (std.mem.eql(u8, it.label, "exact")) saw_exact = true;
+            if (std.mem.eql(u8, it.label, "count") or std.mem.eql(u8, it.label, "countVal")) saw_bad_member = true;
+        }
+        try std.testing.expect(saw_auto and saw_exact and !saw_bad_member);
+
+        const mv_off: u32 = @intCast(std.mem.find(u8, dl_src, "Mode = .\n").? + "Mode = .".len);
+        const mv_comp = try completion(arena, &ws, dl_id, dl_doc.line_index.byteOffsetToPosition(dl_src, mv_off), .{});
+        var mv_default = false;
+        for (mv_comp.items) |it| {
+            if (std.mem.eql(u8, it.label, "defaultMode")) mv_default = true;
+        }
+        try std.testing.expect(mv_default);
+
+        const ms_off: u32 = @intCast(std.mem.find(u8, dl_src, "switch (m) {\n        .\n").? + "switch (m) {\n        .".len);
+        const ms_comp = try completion(arena, &ws, dl_id, dl_doc.line_index.byteOffsetToPosition(dl_src, ms_off), .{});
+        for (ms_comp.items) |it| {
+            try std.testing.expect(!std.mem.eql(u8, it.label, "defaultMode"));
         }
     }
 }

@@ -51,17 +51,30 @@ pub fn documentSymbols(
     return try collectScopeSymbols(arena, doc, index, .root);
 }
 
+fn declKindToSymbolKind(kind: Workspace.DeclKind) Transport.SymbolKind {
+    return switch (kind) {
+        .function => .function,
+        .constant => .constant,
+        .variable, .parameter, .capture => .variable,
+        .container_field => .field,
+        .enum_field => .enum_member,
+        .type_struct => .@"struct",
+        .type_enum => .@"enum",
+        .type_union => .interface,
+        .type_opaque => .class,
+        .import_alias => .namespace,
+        .test_block => .event,
+    };
+}
+
 fn collectScopeSymbols(
     arena: Allocator,
     doc: *const Workspace.Document,
     index: *const Workspace.DocumentIndex,
     scope_idx: Workspace.ScopeIndex,
 ) Allocator.Error![]Transport.DocumentSymbol {
-    const scope = index.scopes[@backingInt(scope_idx)];
-    const decls = index.decls[scope.decls_start..][0..scope.decls_len];
-
     var out: std.ArrayList(Transport.DocumentSymbol) = .empty;
-    for (decls) |decl| {
+    for (index.scopeDecls(scope_idx)) |decl| {
         const children: ?[]const Transport.DocumentSymbol = switch (decl.kind) {
             .type_struct, .type_enum, .type_union, .type_opaque, .container_field => if (decl.body_scope.unwrap()) |bs|
                 try collectScopeSymbols(arena, doc, index, bs)
@@ -78,7 +91,7 @@ fn collectScopeSymbols(
         };
         try out.append(arena, .{
             .name = decl.name,
-            .kind = common.declKindToSymbolKind(decl.kind),
+            .kind = declKindToSymbolKind(decl.kind),
             .range = range,
             .selectionRange = sel_range,
             .children = if (children) |ch| (if (ch.len > 0) ch else null) else null,
@@ -140,7 +153,7 @@ pub fn workspaceSymbols(
                     .rank = rank,
                     .info = .{
                         .name = decl.name,
-                        .kind = common.declKindToSymbolKind(decl.kind),
+                        .kind = declKindToSymbolKind(decl.kind),
                         .location = .{
                             .uri = doc.uri,
                             .range = doc.tokenRange(decl.name_token),
@@ -192,6 +205,36 @@ fn containsIdentifierWord(source: []const u8, name: []const u8) bool {
     return false;
 }
 
+fn canDocReferenceDecl(
+    ws: *const Workspace,
+    scan_doc: *const Workspace.Document,
+    sym: Workspace.SymbolRef,
+    target_decl: Workspace.Decl,
+    target_in_std: bool,
+) bool {
+    if (scan_doc.is_deleted) return false;
+    if (!target_decl.is_pub and scan_doc.id != sym.doc_id) return false;
+    if (!target_in_std and ws.isStdLibDoc(scan_doc.id)) return false;
+    return containsIdentifierWord(scan_doc.source, target_decl.name);
+}
+
+fn tokenResolvesToDecl(
+    ws: *Workspace,
+    doc_id: Workspace.DocId,
+    tree: *const Ast,
+    ti: Ast.TokenIndex,
+    target_name: []const u8,
+    sym: Workspace.SymbolRef,
+) !bool {
+    if (tree.tokenTag(ti) != .identifier) return false;
+    if (!std.mem.eql(u8, Workspace.stripQuotedIdent(tree.tokenSlice(ti)), target_name)) return false;
+    const resolved = (try ws.resolveSymbolAtToken(doc_id, ti)) orelse return false;
+    return switch (resolved) {
+        .decl => |rsym| rsym.doc_id == sym.doc_id and rsym.decl_index == sym.decl_index,
+        .file_root => false,
+    };
+}
+
 // -----------------------------------------------------------------------------
 // References & Safe Rename
 // -----------------------------------------------------------------------------
@@ -213,47 +256,23 @@ pub fn references(
 
     const tidx = try ws.ensureIndex(sym.doc_id);
     const target_decl = tidx.decls[@backingInt(sym.decl_index)];
-    const target_name = target_decl.name;
-
     var out: std.ArrayList(Transport.Location) = .empty;
 
     const target_in_std = ws.isStdLibDoc(sym.doc_id);
     const initial_doc_count = ws.docCount();
     for (0..initial_doc_count) |doc_idx| {
-        const scan_id = ws.docIdAt(doc_idx);
-        const scan_doc = ws.getDoc(scan_id);
-        if (scan_doc.is_deleted) continue;
-        // Local non-pub variables/params/captures cannot be referenced outside their defining file.
-        if (!target_decl.is_pub and scan_doc.id != sym.doc_id) continue;
-        // User symbols are never referenced by Zig's standard library.
-        if (!target_in_std and ws.isStdLibDoc(scan_doc.id)) continue;
-        // Fast word-boundary pre-filter avoids parsing unrelated workspace files!
-        if (!containsIdentifierWord(scan_doc.source, target_name)) continue;
+        const scan_doc = ws.getDoc(ws.docIdAt(doc_idx));
+        if (!canDocReferenceDecl(ws, scan_doc, sym, target_decl, target_in_std)) continue;
 
         const tree = try ws.ensureAst(scan_doc.id);
         for (0..tree.tokens.len) |ti_usize| {
             const ti: Ast.TokenIndex = @intCast(ti_usize);
-            if (tree.tokenTag(ti) != .identifier) continue;
-            if (!std.mem.eql(u8, Workspace.stripQuotedIdent(tree.tokenSlice(ti)), target_name)) continue;
-
-            if (!include_declaration and scan_doc.id == sym.doc_id and ti == target_decl.name_token) {
-                continue;
-            }
-
-            // Confirm token actually resolves to the exact same declaration (avoids false positives!).
-            const resolved = try ws.resolveSymbolAtToken(scan_doc.id, ti);
-            if (resolved) |res| {
-                switch (res) {
-                    .decl => |rsym| {
-                        if (rsym.doc_id == sym.doc_id and rsym.decl_index == sym.decl_index) {
-                            try out.append(arena, .{
-                                .uri = scan_doc.uri,
-                                .range = scan_doc.tokenRange(ti),
-                            });
-                        }
-                    },
-                    .file_root => {},
-                }
+            if (!include_declaration and scan_doc.id == sym.doc_id and ti == target_decl.name_token) continue;
+            if (try tokenResolvesToDecl(ws, scan_doc.id, tree, ti, target_decl.name, sym)) {
+                try out.append(arena, .{
+                    .uri = scan_doc.uri,
+                    .range = scan_doc.tokenRange(ti),
+                });
             }
         }
     }
@@ -336,8 +355,7 @@ pub fn rename(
     if (locs.len == 0) return null;
 
     // Collision check 2: for lexical symbols, reject if `clean_new` is shadowed at any unqualified reference site.
-    const is_lexical_symbol = target_decl.kind != .container_field and target_decl.kind != .enum_field;
-    if (is_lexical_symbol and !std.mem.eql(u8, clean_new, target_decl.name)) {
+    if (!is_field_or_variant and !std.mem.eql(u8, clean_new, target_decl.name)) {
         for (locs) |loc| {
             const rdoc_id = ws.findByUri(loc.uri) orelse continue;
             const rdoc = ws.getDoc(rdoc_id);
@@ -403,24 +421,13 @@ pub fn documentHighlight(
     var out: std.ArrayList(Transport.DocumentHighlight) = .empty;
     for (0..tree.tokens.len) |ti_usize| {
         const ti: Ast.TokenIndex = @intCast(ti_usize);
-        if (tree.tokenTag(ti) != .identifier) continue;
-        if (!std.mem.eql(u8, Workspace.stripQuotedIdent(tree.tokenSlice(ti)), target_name)) continue;
-
-        const resolved = try ws.resolveSymbolAtToken(doc_id, ti);
-        if (resolved) |res| {
-            switch (res) {
-                .decl => |rsym| {
-                    if (rsym.doc_id == sym.doc_id and rsym.decl_index == sym.decl_index) {
-                        const is_write = (doc_id == sym.doc_id and ti == target_decl.name_token) or
-                            isFollowedByAssignment(tree, ti);
-                        try out.append(arena, .{
-                            .range = doc.tokenRange(ti),
-                            .kind = if (is_write) .write else .read,
-                        });
-                    }
-                },
-                .file_root => {},
-            }
+        if (try tokenResolvesToDecl(ws, doc_id, tree, ti, target_name, sym)) {
+            const is_write = (doc_id == sym.doc_id and ti == target_decl.name_token) or
+                isFollowedByAssignment(tree, ti);
+            try out.append(arena, .{
+                .range = doc.tokenRange(ti),
+                .kind = if (is_write) .write else .read,
+            });
         }
     }
     return out.items;
@@ -656,6 +663,30 @@ pub fn selectionRange(
 // not render permanent underlines on every import string.
 // -----------------------------------------------------------------------------
 
+fn unquoteStringToken(tree: *const Ast, str_tok: Ast.TokenIndex) ?[]const u8 {
+    const raw = tree.tokenSlice(str_tok);
+    if (raw.len < 3 or raw[0] != '"' or raw[raw.len - 1] != '"') return null;
+    return raw[1 .. raw.len - 1];
+}
+
+fn appendResolvedDocLink(
+    arena: Allocator,
+    doc: *const Workspace.Document,
+    tree: *const Ast,
+    str_tok: Ast.TokenIndex,
+    resolved_path: []const u8,
+    label: []const u8,
+    out: *std.ArrayList(Transport.DocumentLink),
+) !void {
+    const tok_start = tree.tokenStart(str_tok);
+    const raw_len: u32 = @intCast(tree.tokenSlice(str_tok).len);
+    try out.append(arena, .{
+        .range = doc.byteRange(tok_start + 1, tok_start + raw_len - 1),
+        .target = try Transport.pathToUri(arena, resolved_path),
+        .tooltip = try arena.print("Open {s}", .{label}),
+    });
+}
+
 pub fn documentLink(
     arena: Allocator,
     ws: *Workspace,
@@ -677,20 +708,11 @@ pub fn documentLink(
                 tree.tokenTag(tok + 3) == .string_literal)
             {
                 const str_tok = tok + 3;
-                const raw = tree.tokenSlice(str_tok);
-                if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') continue;
-                const rel = raw[1 .. raw.len - 1];
-                if (rel.len == 0) continue;
+                const rel = unquoteStringToken(tree, str_tok) orelse continue;
                 const dep_build = try arena.print("{s}/build.zig", .{rel});
                 const resolved = (try ws.resolveImportPath(arena, doc_id, dep_build, true)) orelse
                     (try ws.resolveImportPath(arena, doc_id, rel, true)) orelse continue;
-                const uri = try Transport.pathToUri(arena, resolved);
-                const tok_start = tree.tokenStart(str_tok);
-                try out.append(arena, .{
-                    .range = doc.byteRange(tok_start + 1, tok_start + @as(u32, @intCast(raw.len)) - 1),
-                    .target = uri,
-                    .tooltip = try arena.print("Open {s}", .{rel}),
-                });
+                try appendResolvedDocLink(arena, doc, tree, str_tok, resolved, rel, &out);
             }
         }
         return out.items;
@@ -700,37 +722,20 @@ pub fn documentLink(
 
     for (1..tree.nodes.len) |ni_usize| {
         const node: Ast.Node.Index = @fromBackingInt(@as(u32, @intCast(ni_usize)));
-        const tag = tree.nodeTag(node);
-        switch (tag) {
+        switch (tree.nodeTag(node)) {
             .builtin_call_two, .builtin_call_two_comma => {},
             else => continue,
         }
-
-        const bname = tree.tokenSlice(tree.nodeMainToken(node));
-        if (!std.mem.eql(u8, bname, "@embedFile")) continue;
+        if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@embedFile")) continue;
 
         const arg0 = tree.nodeData(node).opt_node_and_opt_node[0].unwrap() orelse continue;
         if (tree.nodeTag(arg0) != .string_literal) continue;
         const str_tok = tree.nodeMainToken(arg0);
-        const raw = tree.tokenSlice(str_tok);
-        if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') continue;
-        const spec = raw[1 .. raw.len - 1];
-        if (spec.len == 0) continue;
+        const spec = unquoteStringToken(tree, str_tok) orelse continue;
 
         // Pure path resolution — zero disk file loading or workspace mutation on `documentLink`!
-        const target_uri: ?[]const u8 = if (try ws.resolveImportPath(arena, doc_id, spec, true)) |resolved_path|
-            try Transport.pathToUri(arena, resolved_path)
-        else
-            null;
-
-        const uri = target_uri orelse continue;
-        const tok_start = tree.tokenStart(str_tok);
-        const inner_range = doc.byteRange(tok_start + 1, tok_start + @as(u32, @intCast(raw.len)) - 1);
-        try out.append(arena, .{
-            .range = inner_range,
-            .target = uri,
-            .tooltip = try arena.print("Open {s}", .{spec}),
-        });
+        const resolved = (try ws.resolveImportPath(arena, doc_id, spec, true)) orelse continue;
+        try appendResolvedDocLink(arena, doc, tree, str_tok, resolved, spec, &out);
     }
 
     return out.items;
@@ -820,32 +825,18 @@ pub fn incomingCalls(
     const target_in_std = ws.isStdLibDoc(sym.doc_id);
     const initial_doc_count = ws.docCount();
     for (0..initial_doc_count) |doc_idx| {
-        const scan_id = ws.docIdAt(doc_idx);
-        const scan_doc = ws.getDoc(scan_id);
-        if (scan_doc.is_deleted) continue;
-        if (!target_decl.is_pub and scan_doc.id != sym.doc_id) continue;
-        if (!target_in_std and ws.isStdLibDoc(scan_doc.id)) continue;
-        if (!containsIdentifierWord(scan_doc.source, target_decl.name)) continue;
+        const scan_doc = ws.getDoc(ws.docIdAt(doc_idx));
+        if (!canDocReferenceDecl(ws, scan_doc, sym, target_decl, target_in_std)) continue;
         const tree = try ws.ensureAst(scan_doc.id);
         const sidx = try ws.ensureIndex(scan_doc.id);
 
         for (0..tree.tokens.len) |ti_usize| {
             const ti: Ast.TokenIndex = @intCast(ti_usize);
-            if (tree.tokenTag(ti) != .identifier) continue;
             if (ti + 1 >= tree.tokens.len or tree.tokenTag(ti + 1) != .l_paren) continue;
-            if (!std.mem.eql(u8, Workspace.stripQuotedIdent(tree.tokenSlice(ti)), target_decl.name)) continue;
             if (scan_doc.id == sym.doc_id and ti == target_decl.name_token) continue;
+            if (!try tokenResolvesToDecl(ws, scan_doc.id, tree, ti, target_decl.name, sym)) continue;
 
-            const tok_start = tree.tokenStart(ti);
-            const resolved = (try ws.resolveSymbolAtToken(scan_doc.id, ti)) orelse continue;
-            switch (resolved) {
-                .decl => |rsym| {
-                    if (rsym.doc_id != sym.doc_id or rsym.decl_index != sym.decl_index) continue;
-                },
-                .file_root => continue,
-            }
-
-            const caller_decl = findEnclosingCallableDecl(sidx, tok_start) orelse continue;
+            const caller_decl = findEnclosingCallableDecl(sidx, tree.tokenStart(ti)) orelse continue;
             const caller_ref: Workspace.SymbolRef = .{ .doc_id = scan_doc.id, .decl_index = caller_decl };
             const gop = try by_caller.getOrPut(arena, caller_ref);
             if (!gop.found_existing) gop.value_ptr.* = .empty;
@@ -982,16 +973,495 @@ fn findEnclosingCallableDecl(index: *const Workspace.DocumentIndex, byte_offset:
     while (cur) |sidx| {
         const s = index.scopes[@backingInt(sidx)];
         if (s.kind == .function or s.kind == .test_decl) {
-            if (s.parent.unwrap()) |parent_scope| {
-                const ps = index.scopes[@backingInt(parent_scope)];
-                for (index.scopeDecls(parent_scope), 0..) |d, local_i| {
-                    if (d.body_scope.unwrap() == sidx) {
-                        return @fromBackingInt(ps.decls_start + @as(u32, @intCast(local_i)));
-                    }
-                }
-            }
+            if (Workspace.findDeclOwningScope(index, sidx)) |didx| return didx;
         }
         cur = s.parent.unwrap();
     }
     return null;
+}
+
+test "features.navigation: Zig documentSymbols hierarchy, references exclude decl, cross-file incomingCalls, multi-cursor selectionRange" {
+    const test_util = @import("../test_util.zig");
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const lib_fixture = try test_util.parseCursor(gpa,
+        \\pub const Config = struct {
+        \\    port: u16,
+        \\    pub fn init(p: u16) Config {
+        \\        return .{ .port = p };
+        \\    }
+        \\};
+        \\pub fn <|>compute(c: Config) u16 {
+        \\    return c.port;
+        \\}
+    , "<|>");
+    defer lib_fixture.deinit(gpa);
+
+    const app_src =
+        \\const lib = @import("lib.zig");
+        \\pub fn run() u16 {
+        \\    const cfg = lib.Config.init(8080);
+        \\    return lib.compute(cfg);
+        \\}
+    ;
+    const lib_id = try ws.openDocument("file:///tmp/nav_pkg/lib.zig", 1, lib_fixture.source);
+    const app_id = try ws.openDocument("file:///tmp/nav_pkg/app.zig", 1, app_src);
+
+    // 1. Ordinary `.zig` documentSymbols returns nested struct -> field/method + top-level function.
+    const syms = try documentSymbols(arena, &ws, lib_id);
+    try std.testing.expectEqual(@as(usize, 2), syms.len);
+    try std.testing.expectEqualStrings("Config", syms[0].name);
+    try std.testing.expectEqual(Transport.SymbolKind.@"struct", syms[0].kind);
+    const children = syms[0].children.?;
+    try std.testing.expectEqual(@as(usize, 2), children.len);
+    try std.testing.expectEqualStrings("port", children[0].name);
+    try std.testing.expectEqualStrings("init", children[1].name);
+    try std.testing.expectEqualStrings("compute", syms[1].name);
+    try std.testing.expectEqual(Transport.SymbolKind.function, syms[1].kind);
+
+    // 2. references(..., include_decl = false) excludes the declaration itself while keeping call sites.
+    const lib_doc = ws.getDoc(lib_id);
+    const compute_pos = lib_doc.line_index.byteOffsetToPosition(lib_doc.source, lib_fixture.offset);
+    const refs_with = try references(arena, &ws, lib_id, compute_pos, true);
+    const refs_without = try references(arena, &ws, lib_id, compute_pos, false);
+    try std.testing.expectEqual(refs_with.len - 1, refs_without.len);
+    try std.testing.expectEqual(@as(usize, 1), refs_without.len);
+    try std.testing.expectEqualStrings("file:///tmp/nav_pkg/app.zig", refs_without[0].uri);
+
+    // 3. Cross-file incomingCalls finds `run()` in `app.zig` calling `compute()` in `lib.zig`.
+    const prep = try prepareCallHierarchy(arena, &ws, lib_id, compute_pos);
+    try std.testing.expectEqual(@as(usize, 1), prep.len);
+    const incoming = try incomingCalls(arena, &ws, lib_id, compute_pos);
+    try std.testing.expectEqual(@as(usize, 1), incoming.len);
+    try std.testing.expectEqualStrings("run", incoming[0].from.name);
+    try std.testing.expectEqualStrings("file:///tmp/nav_pkg/app.zig", incoming[0].from.uri);
+
+    // 4. Multi-cursor selectionRange returns one parent chain per requested position.
+    const app_doc = ws.getDoc(app_id);
+    const p1 = app_doc.line_index.byteOffsetToPosition(app_src, @intCast(std.mem.find(u8, app_src, "8080").?));
+    const p2 = app_doc.line_index.byteOffsetToPosition(app_src, @intCast(std.mem.find(u8, app_src, "compute").?));
+    const sel = try selectionRange(arena, &ws, app_id, &.{ p1, p2 });
+    try std.testing.expectEqual(@as(usize, 2), sel.len);
+    try std.testing.expect(sel[0].parent != null);
+    try std.testing.expect(sel[1].parent != null);
+}
+
+test "features.navigation: rename safety (keywords, stdlib, collisions, shadowing, field keyword quoting, quoted @\"type\")" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+    try ws.setStdDir("/fake/std");
+    // 3. rename rejects Zig keywords, `_`, and stdlib declarations.
+    const ren_src = "pub const val = 1;\n";
+    const ren_id = try ws.openDocument("file:///tmp/r5_ren.zig", 1, ren_src);
+    try std.testing.expectEqual(@as(?[]Transport.FileEdits, null), try rename(arena, &ws, ren_id, .{ .line = 0, .character = 11 }, "const"));
+    try std.testing.expectEqual(@as(?[]Transport.FileEdits, null), try rename(arena, &ws, ren_id, .{ .line = 0, .character = 11 }, "_"));
+    const std_id = try ws.openDocument("file:///fake/std/demo.zig", 1, "pub const std_sym = 1;\n");
+    try std.testing.expectEqual(@as(?Transport.PrepareRenameResult, null), try prepareRename(arena, &ws, std_id, .{ .line = 0, .character = 12 }));
+    try std.testing.expectEqual(@as(?[]Transport.FileEdits, null), try rename(arena, &ws, std_id, .{ .line = 0, .character = 12 }, "renamed"));
+
+    // 8. Quoted `@"type"` works across references, rename, documentHighlight, and captures!
+    {
+        const uri = "file:///tmp/r5_quoted.zig";
+        const src =
+            \\pub fn f(opt: ?u32) u32 {
+            \\    const @"type": u32 = 1;
+            \\    if (opt) |@"error"| return @"error" + @"type";
+            \\    return @"type";
+            \\}
+            \\
+        ;
+        const id = try ws.openDocument(uri, 1, src);
+        const doc = ws.getDoc(id);
+        const off: u32 = @intCast(std.mem.find(u8, src, "@\"type\"").?);
+        const pos = doc.line_index.byteOffsetToPosition(src, off);
+        const refs = try references(arena, &ws, id, pos, true);
+        try std.testing.expectEqual(@as(usize, 3), refs.len);
+        const hls = try documentHighlight(arena, &ws, id, pos);
+        try std.testing.expectEqual(@as(usize, 3), hls.len);
+        const ren = (try rename(arena, &ws, id, pos, "@\"kind\"")).?;
+        try std.testing.expectEqual(@as(usize, 3), ren[0].edits.len);
+    }
+
+    // 4. `rename` rejects duplicate declaration & lexical shadowing, while auto-quoting keyword names on struct/enum fields
+    {
+        var ren_ws = Workspace.init(gpa, null);
+        defer ren_ws.deinit();
+        const src =
+            \\pub const Packet = struct {
+            \\    code: u32,
+            \\    existing: u32,
+            \\};
+            \\pub const outer_val: u32 = 10;
+            \\pub const sibling_val: u32 = 20;
+            \\pub fn useIt() u32 {
+            \\    const inner_shadow: u32 = 99;
+            \\    _ = inner_shadow;
+            \\    return outer_val;
+            \\}
+            \\
+        ;
+        const id = try ren_ws.openDocument("file:///tmp/rename_safety.zig", 1, src);
+        const doc = ren_ws.getDoc(id);
+
+        // Duplicate top-level decl `outer_val` -> `sibling_val` rejected!
+        const outer_off: u32 = @intCast(std.mem.find(u8, src, "outer_val: u32").?);
+        const dup_res = try rename(arena, &ren_ws, id, doc.line_index.byteOffsetToPosition(src, outer_off), "sibling_val");
+        try std.testing.expect(dup_res == null);
+
+        // Lexical shadowing `outer_val` -> `inner_shadow` rejected because `useIt()` has local `inner_shadow`!
+        const shadow_res = try rename(arena, &ren_ws, id, doc.line_index.byteOffsetToPosition(src, outer_off), "inner_shadow");
+        try std.testing.expect(shadow_res == null);
+
+        // Duplicate struct field `code` -> `existing` rejected!
+        const field_off: u32 = @intCast(std.mem.find(u8, src, "code: u32").?);
+        const dup_field = try rename(arena, &ren_ws, id, doc.line_index.byteOffsetToPosition(src, field_off), "existing");
+        try std.testing.expect(dup_field == null);
+
+        // Keyword rename on struct field `code` -> `"error"` auto-quotes to `@"error"`!
+        const kw_field = (try rename(arena, &ren_ws, id, doc.line_index.byteOffsetToPosition(src, field_off), "error")).?;
+        try std.testing.expectEqual(@as(usize, 1), kw_field.len);
+        try std.testing.expectEqualStrings("@\"error\"", kw_field[0].edits[0].newText);
+    }
+}
+
+test "features.navigation: outgoingCalls excludes nested fns and test block callHierarchy" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+    // 4. outgoingCalls excludes calls inside nested `fn` declarations.
+    const call_src =
+        \\pub fn innerTarget() void {}
+        \\pub fn outerTarget() void {}
+        \\pub fn outer() void {
+        \\    const Helper = struct {
+        \\        fn nested() void { innerTarget(); }
+        \\    };
+        \\    _ = Helper;
+        \\    outerTarget();
+        \\}
+    ;
+    const call_id = try ws.openDocument("file:///tmp/r5_calls.zig", 1, call_src);
+    const out_calls = try outgoingCalls(arena, &ws, call_id, .{ .line = 2, .character = 8 });
+    try std.testing.expectEqual(@as(usize, 1), out_calls.len);
+    try std.testing.expectEqualStrings("outerTarget", out_calls[0].to.name);
+
+    // 9. Call hierarchy on `test "..."` block discovers outgoing calls.
+    {
+        const uri = "file:///tmp/r5_test_ch.zig";
+        const src =
+            \\fn helper() void {}
+            \\test "my unit test" {
+            \\    helper();
+            \\}
+            \\
+        ;
+        const id = try ws.openDocument(uri, 1, src);
+        const prep = try prepareCallHierarchy(arena, &ws, id, .{ .line = 1, .character = 6 });
+        try std.testing.expectEqual(@as(usize, 1), prep.len);
+        const outs = try outgoingCalls(arena, &ws, id, .{ .line = 1, .character = 6 });
+        try std.testing.expectEqual(@as(usize, 1), outs.len);
+        try std.testing.expectEqualStrings("helper", outs[0].to.name);
+
+        // Decltest `test Widget {}` preserves both `definition` on `Widget` and `prepareCallHierarchy`/`outgoingCalls`.
+        const dt_src =
+            \\test Widget {
+            \\    var w: Widget = .{};
+            \\    w.run();
+            \\}
+            \\pub const Widget = struct {
+            \\    pub fn run(self: *Widget) void { _ = self; }
+            \\};
+        ;
+        const dt_id = try ws.openDocument("file:///tmp/decltest_ch.zig", 1, dt_src);
+        const dt_pos: Transport.Position = .{ .line = 0, .character = 5 };
+        try std.testing.expectEqual(@as(u32, 4), (try definition(&ws, dt_id, dt_pos)).?.range.start.line);
+        const dt_items = try prepareCallHierarchy(arena, &ws, dt_id, dt_pos);
+        try std.testing.expectEqual(@as(usize, 1), dt_items.len);
+        try std.testing.expectEqual(Transport.SymbolKind.event, dt_items[0].kind);
+        const dt_out = try outgoingCalls(arena, &ws, dt_id, dt_items[0].selectionRange.start);
+        try std.testing.expectEqual(@as(usize, 1), dt_out.len);
+        try std.testing.expectEqualStrings("run", dt_out[0].to.name);
+    }
+}
+
+test "features.navigation: workspaceSymbols ranking, .zon documentLink, and unnamed test codeLens" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. `workspaceSymbols` ranks Exact > Prefix > Subsequence and excludes function-local decls.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        _ = try ws.openDocument("file:///tmp/r7_ws1.zig", 1,
+            \\pub const MyUserRecord = struct {};
+            \\pub const User = struct {};
+            \\pub const UserService = struct {};
+            \\pub fn helper() void {
+            \\    const UserLocal = 1;
+            \\    _ = UserLocal;
+            \\}
+            \\
+        );
+        const syms = try workspaceSymbols(arena, &ws, "User");
+        try std.testing.expectEqual(@as(usize, 3), syms.len);
+        try std.testing.expectEqualStrings("User", syms[0].name);
+        try std.testing.expectEqualStrings("UserService", syms[1].name);
+        try std.testing.expectEqualStrings("MyUserRecord", syms[2].name);
+    }
+
+    // 5. `.zon` `documentLink` resolves `.path = "dep"` to existing sibling directory/build.zig
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const tmp_abs = try @import("../test_util.zig").tmpDirRealPath(gpa, io, &tmp);
+        defer gpa.free(tmp_abs);
+
+        try tmp.dir.createDirPath(io, "sub_dep");
+        try tmp.dir.writeFile(io, .{ .sub_path = "sub_dep/build.zig", .data = "pub fn build() void {}\n" });
+        const zon_abs = try std.Io.Dir.path.resolve(gpa, &.{ tmp_abs, "build.zig.zon" });
+        defer gpa.free(zon_abs);
+        const zon_uri = try Transport.pathToUri(gpa, zon_abs);
+        defer gpa.free(zon_uri);
+
+        var ws = Workspace.init(gpa, io);
+        defer ws.deinit();
+        const zid = try ws.openDocument(zon_uri, 1,
+            \\.{
+            \\    .name = .demo,
+            \\    .dependencies = .{
+            \\        .sub = .{ .path = "sub_dep" },
+            \\    },
+            \\}
+            \\
+        );
+        const links = try documentLink(arena, &ws, zid);
+        try std.testing.expectEqual(@as(usize, 1), links.len);
+        try std.testing.expect(std.mem.endsWith(u8, links[0].target.?, "sub_dep/build.zig"));
+    }
+
+    // Unnamed `test {}` codeLens omits filter arg while named test includes filter arg.
+    {
+        var lws = Workspace.init(gpa, null);
+        defer lws.deinit();
+        const lsrc =
+            \\pub fn demo() void {}
+            \\test { demo(); }
+            \\test "named case" { demo(); }
+        ;
+        const lid = try lws.openDocument("file:///tmp/lens_unnamed.zig", 1, lsrc);
+        const lenses = try codeLens(arena, &lws, lid);
+        try std.testing.expectEqual(@as(usize, 2), lenses.len);
+        try std.testing.expectEqual(@as(usize, 1), lenses[0].command.?.arguments.?.len);
+        try std.testing.expectEqual(@as(usize, 2), lenses[1].command.?.arguments.?.len);
+        try std.testing.expectEqualStrings("named case", lenses[1].command.?.arguments.?[1]);
+    }
+}
+
+test "features.navigation: typeDefinition, prepareRename, documentHighlight, foldingRange, selectionRange, and .zon documentSymbols" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. typeDefinition, prepareRename, documentHighlight (read/write), foldingRange, selectionRange.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const src =
+            \\// Header comment line 1
+            \\// Header comment line 2
+            \\pub const Point = struct {
+            \\    x: i32,
+            \\    y: i32,
+            \\    pub fn origin() Point {
+            \\        return .{ .x = 0, .y = 0 };
+            \\    }
+            \\    pub fn scale(self: Point, factor: i32) Point {
+            \\        return .{ .x = self.x * factor, .y = self.y * factor };
+            \\    }
+            \\};
+            \\pub fn demo() i32 {
+            \\    const p = Point.origin();
+            \\    var total: i32 = 10;
+            \\    total = total + p.scale(2).x;
+            \\    return total;
+            \\}
+        ;
+        const id = try ws.openDocument("file:///tmp/nav_core.zig", 1, src);
+        const doc = ws.getDoc(id);
+
+        // typeDefinition on `p` jumps to `Point` declaration (line 2).
+        const p_off: u32 = @intCast(std.mem.find(u8, src, "p.scale").?);
+        const tdef = (try typeDefinition(&ws, id, doc.line_index.byteOffsetToPosition(src, p_off))).?;
+        try std.testing.expectEqual(@as(u32, 2), tdef.range.start.line);
+
+        // prepareRename on `total` succeeds; on primitive `i32` returns null.
+        const total_off: u32 = @intCast(std.mem.find(u8, src, "var total").? + 4);
+        const prep = (try prepareRename(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, total_off))).?;
+        try std.testing.expectEqualStrings("total", prep.placeholder);
+        const i32_off: u32 = @intCast(std.mem.find(u8, src, "i32").?);
+        try std.testing.expectEqual(@as(?Transport.PrepareRenameResult, null), try prepareRename(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, i32_off)));
+
+        // documentHighlight on `total` distinguishes 2 writes and 2 reads.
+        const hls = try documentHighlight(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, total_off));
+        var writes: usize = 0;
+        var reads: usize = 0;
+        for (hls) |hl| {
+            if (hl.kind == .write) writes += 1;
+            if (hl.kind == .read) reads += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), writes);
+        try std.testing.expectEqual(@as(usize, 2), reads);
+
+        // foldingRange finds comment block + struct.
+        const folds = try foldingRange(arena, &ws, id);
+        var saw_comment_fold = false;
+        var saw_struct_fold = false;
+        for (folds) |f| {
+            if (f.kind != null and std.mem.eql(u8, f.kind.?, "comment") and f.startLine == 0 and f.endLine == 1) saw_comment_fold = true;
+            if (f.startLine == 2 and f.endLine == 11) saw_struct_fold = true;
+        }
+        try std.testing.expect(saw_comment_fold and saw_struct_fold);
+    }
+
+    // 2. `.zon` hierarchical `documentSymbols` with range enclosing selectionRange.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        const zon_src =
+            \\.{
+            \\    .name = .demo,
+            \\    .version = "0.1.0",
+            \\    .dependencies = .{
+            \\        .foo = .{
+            \\            .path = "../foo",
+            \\        },
+            \\    },
+            \\}
+        ;
+        const zon_id = try ws.openDocument("file:///tmp/build.zig.zon", 1, zon_src);
+        const zon_syms = try documentSymbols(arena, &ws, zon_id);
+        try std.testing.expect(zon_syms.len >= 3);
+        var saw_deps_nested_path = false;
+        for (zon_syms) |sym| {
+            try std.testing.expect(sym.range.start.line <= sym.selectionRange.start.line);
+            if (std.mem.eql(u8, sym.name, "dependencies")) {
+                const deps_children = sym.children orelse continue;
+                for (deps_children) |dep| {
+                    if (std.mem.eql(u8, dep.name, "foo")) {
+                        const foo_children = dep.children orelse continue;
+                        for (foo_children) |fc| {
+                            if (std.mem.eql(u8, fc.name, "path")) saw_deps_nested_path = true;
+                        }
+                    }
+                }
+            }
+        }
+        try std.testing.expect(saw_deps_nested_path);
+    }
+}
+
+test "features.navigation: documentLink (@embedFile only), callHierarchy incoming+outgoing, and references lazy-load safety" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. documentLink emits @embedFile links (leaving @import to definition) and callHierarchy tracks incoming + outgoing.
+    {
+        var ws = Workspace.init(gpa, null);
+        defer ws.deinit();
+        try ws.setStdDir("/opt/zig/std");
+        _ = try ws.setBuildRootModuleGraph("/tmp", &.{}, &.{
+            .{ .name = "helper", .root_source_path = "/tmp/helper.zig" },
+        }, &.{});
+        const src =
+            \\const std = @import("std");
+            \\const helper = @import("helper");
+            \\const data = @embedFile("data.txt");
+            \\pub fn leaf(v: i32) i32 { return v + 1; }
+            \\pub fn mid(a: i32) i32 { return leaf(a) + leaf(a + 1); }
+            \\pub fn entry() i32 { return mid(10); }
+        ;
+        const id = try ws.openDocument("file:///tmp/nav_ch.zig", 1, src);
+        const doc = ws.getDoc(id);
+
+        const links = try documentLink(arena, &ws, id);
+        try std.testing.expectEqual(@as(usize, 1), links.len);
+        try std.testing.expectEqualStrings("file:///tmp/data.txt", links[0].target.?);
+
+        const mid_off: u32 = @intCast(std.mem.find(u8, src, "pub fn mid").? + "pub fn ".len);
+        const items = try prepareCallHierarchy(arena, &ws, id, doc.line_index.byteOffsetToPosition(src, mid_off));
+        try std.testing.expectEqual(@as(usize, 1), items.len);
+        try std.testing.expectEqualStrings("mid", items[0].name);
+
+        const incoming = try incomingCalls(arena, &ws, ws.findByUri(items[0].uri).?, items[0].selectionRange.start);
+        try std.testing.expectEqual(@as(usize, 1), incoming.len);
+        try std.testing.expectEqualStrings("entry", incoming[0].from.name);
+        try std.testing.expectEqual(@as(usize, 1), incoming[0].fromRanges.len);
+
+        const outgoing = try outgoingCalls(arena, &ws, ws.findByUri(items[0].uri).?, items[0].selectionRange.start);
+        try std.testing.expectEqual(@as(usize, 1), outgoing.len);
+        try std.testing.expectEqualStrings("leaf", outgoing[0].to.name);
+        try std.testing.expectEqual(@as(usize, 2), outgoing[0].fromRanges.len);
+    }
+
+    // 2. references does not UAF when lazy @import loading reallocates ws.docs.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        const target_src = "pub fn ping() void {}\n";
+        const a_src = "const t = @import(\"target.zig\");\npub fn runA() void { t.ping(); }\n";
+        const b_src = "const extra1 = @import(\"extra1.zig\");\nconst t = @import(\"target.zig\");\npub fn runB() void { _ = extra1.v; t.ping(); }\n";
+        try tmp.dir.writeFile(io, .{ .sub_path = "target.zig", .data = target_src });
+        try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = a_src });
+        try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = b_src });
+        try tmp.dir.writeFile(io, .{ .sub_path = "extra1.zig", .data = "pub const v: i32 = 1;\n" });
+
+        const root_path = try @import("../test_util.zig").tmpDirRealPath(gpa, io, &tmp);
+        defer gpa.free(root_path);
+
+        var ws = Workspace.init(gpa, io);
+        defer ws.deinit();
+        try ws.setRootPath(root_path);
+
+        const target_path = try std.Io.Dir.path.resolve(gpa, &.{ root_path, "target.zig" });
+        defer gpa.free(target_path);
+        const a_path = try std.Io.Dir.path.resolve(gpa, &.{ root_path, "a.zig" });
+        defer gpa.free(a_path);
+        const b_path = try std.Io.Dir.path.resolve(gpa, &.{ root_path, "b.zig" });
+        defer gpa.free(b_path);
+        const target_uri = try Transport.pathToUri(gpa, target_path);
+        defer gpa.free(target_uri);
+        const a_uri = try Transport.pathToUri(gpa, a_path);
+        defer gpa.free(a_uri);
+        const b_uri = try Transport.pathToUri(gpa, b_path);
+        defer gpa.free(b_uri);
+
+        // Open target, a, b — leaving extra1.zig unloaded so references() triggers lazy disk load & realloc.
+        const target_id = try ws.openDocument(target_uri, 1, target_src);
+        _ = try ws.openDocument(a_uri, 1, a_src);
+        _ = try ws.openDocument(b_uri, 1, b_src);
+
+        const locs = try references(arena, &ws, target_id, .{ .line = 0, .character = 7 }, true);
+        try std.testing.expect(locs.len >= 3);
+    }
 }

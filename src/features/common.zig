@@ -15,42 +15,6 @@ pub const FeatureOptions = struct {
     inlay_hints_show_capture_types: bool = true,
 };
 
-pub const CodeActionContext = struct {
-    diagnostics: []const Transport.Diagnostic = &.{},
-    only_kinds: []const []const u8 = &.{},
-};
-
-pub fn formatCleanTypeDisplay(arena: Allocator, raw: []const u8) ![]const u8 {
-    if (!std.mem.endsWith(u8, raw, ".zig")) return raw;
-    // Preserve leading type prefix (`!`, `?`, `*`, `[]`, `const `, etc.) before the path token.
-    var prefix_end: usize = 0;
-    while (prefix_end < raw.len) {
-        if (std.mem.startsWith(u8, raw[prefix_end..], "const ")) {
-            prefix_end += "const ".len;
-        } else if (std.mem.startsWith(u8, raw[prefix_end..], "volatile ")) {
-            prefix_end += "volatile ".len;
-        } else if (std.mem.startsWith(u8, raw[prefix_end..], "allowzero ")) {
-            prefix_end += "allowzero ".len;
-        } else if (raw[prefix_end] == '*' or raw[prefix_end] == '?' or raw[prefix_end] == '!' or
-            raw[prefix_end] == '[' or raw[prefix_end] == ']' or raw[prefix_end] == ' ')
-        {
-            prefix_end += 1;
-        } else {
-            break;
-        }
-    }
-    const base_with_ext = raw[prefix_end..];
-    if (!std.mem.endsWith(u8, base_with_ext, ".zig")) return raw;
-    const without_ext = base_with_ext[0 .. base_with_ext.len - ".zig".len];
-    const stem = if (std.mem.findLastAny(u8, without_ext, "/\\")) |sep|
-        without_ext[sep + 1 ..]
-    else
-        without_ext;
-    if (stem.len == 0) return raw;
-    if (prefix_end == 0) return stem;
-    return try arena.print("{s}{s}", .{ raw[0..prefix_end], stem });
-}
-
 pub fn formatDeclSignature(arena: Allocator, tree: *const Ast, decl: Workspace.Decl) ![]const u8 {
     if (Workspace.isErrorSetMember(tree, decl)) {
         return try arena.print("error.{s}", .{try formatZigIdent(arena, decl.name)});
@@ -111,29 +75,8 @@ pub fn isIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
 }
 
-pub fn declKindToSymbolKind(kind: Workspace.DeclKind) Transport.SymbolKind {
-    return switch (kind) {
-        .function => .function,
-        .constant => .constant,
-        .variable, .parameter, .capture => .variable,
-        .container_field => .field,
-        .enum_field => .enum_member,
-        .type_struct, .type_opaque => .@"struct",
-        .type_enum => .@"enum",
-        .type_union => .interface,
-        .import_alias => .module,
-        .test_block => .event,
-    };
-}
-
-fn isPlainZigIdent(name: []const u8) bool {
-    if (name.len == 0 or std.mem.eql(u8, name, "_")) return false;
-    if (std.zig.Token.keywords.get(name) != null) return false;
-    if (!(std.ascii.isAlphabetic(name[0]) or name[0] == '_')) return false;
-    for (name[1..]) |c| {
-        if (!isIdentChar(c)) return false;
-    }
-    return true;
+pub fn isPlainZigIdent(name: []const u8) bool {
+    return !std.mem.eql(u8, name, "_") and std.zig.isValidId(name);
 }
 
 pub fn isValidZigIdent(name: []const u8) bool {
@@ -187,15 +130,6 @@ pub fn extractImportSpecifierUnwrapped(tree: *const Ast, start_node: Ast.Node.In
         break;
     }
     return null;
-}
-
-fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0 or needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
 }
 
 /// Finds the line immediately after the file's top-level import block, skipping leading `//!`
@@ -252,10 +186,10 @@ pub fn findTopImportInsertPos(doc: *const Workspace.Document, tree: *const Ast) 
                     !std.mem.startsWith(u8, t, "///") and
                     !std.mem.startsWith(u8, t, "//!"))
                 {
-                    if (containsAsciiIgnoreCase(t, "copyright") or
-                        containsAsciiIgnoreCase(t, "license") or
-                        containsAsciiIgnoreCase(t, "spdx-") or
-                        containsAsciiIgnoreCase(t, "author") or
+                    if (std.ascii.findIgnoreCase(t, "copyright") != null or
+                        std.ascii.findIgnoreCase(t, "license") != null or
+                        std.ascii.findIgnoreCase(t, "spdx-") != null or
+                        std.ascii.findIgnoreCase(t, "author") != null or
                         banner_end == 0)
                     {
                         has_banner_keyword = true;
@@ -273,4 +207,72 @@ pub fn findTopImportInsertPos(doc: *const Workspace.Document, tree: *const Ast) 
         }
     }
     return .{ .line = line, .character = 0 };
+}
+
+pub const AutoImportMatch = struct {
+    name: []const u8,
+    specifier: []const u8,
+    /// `null` for file-as-struct/module import (`const Foo = @import("Foo.zig");`),
+    /// non-null for top-level `pub` declaration import (`const foo = @import("bar.zig").foo;`).
+    decl_kind: ?Workspace.DeclKind,
+};
+
+/// Scans loaded user `.zig` files for file-as-struct stems or top-level `pub` declarations
+/// matching `query` (exact when `exact_only == true`, case-insensitive prefix otherwise).
+pub fn collectWorkspaceAutoImports(
+    arena: Allocator,
+    ws: *Workspace,
+    from_doc_id: Workspace.DocId,
+    query: []const u8,
+    exact_only: bool,
+    max_results: usize,
+) ![]AutoImportMatch {
+    if (max_results == 0 or query.len == 0) return &.{};
+    var out: std.ArrayList(AutoImportMatch) = .empty;
+    const doc_count = ws.docCount();
+    var cold_budget: usize = 8;
+
+    for (0..doc_count) |di| {
+        if (out.items.len >= max_results) break;
+        const other = ws.getDoc(ws.docIdAt(di));
+        if (other.id == from_doc_id or other.is_deleted or ws.isStdLibDoc(other.id)) continue;
+        if (!std.mem.endsWith(u8, other.path, ".zig")) continue;
+
+        const base = std.Io.Dir.path.basename(other.path);
+        const stem = base[0 .. base.len - ".zig".len];
+        const stem_matches = if (exact_only) std.mem.eql(u8, stem, query) else std.ascii.startsWithIgnoreCase(stem, query);
+        if (stem_matches and isPlainZigIdent(stem)) {
+            if (try ws.bestImportSpecifierForTarget(arena, from_doc_id, other.id)) |spec| {
+                try out.append(arena, .{ .name = stem, .specifier = spec, .decl_kind = null });
+                if (exact_only or out.items.len >= max_results) continue;
+            }
+        }
+
+        if (exact_only and std.mem.find(u8, other.source, query) == null) continue;
+        if (other.index == null) {
+            if (cold_budget == 0) continue;
+            cold_budget -= 1;
+        }
+        const oidx = try ws.ensureIndex(other.id);
+        if (exact_only) {
+            if (Workspace.lookupMember(oidx, .root, query)) |didx| {
+                const od = oidx.decls[@backingInt(didx)];
+                if (od.is_pub and od.kind != .test_block and od.kind != .container_field and od.kind != .enum_field and isPlainZigIdent(od.name)) {
+                    if (try ws.bestImportSpecifierForTarget(arena, from_doc_id, other.id)) |spec| {
+                        try out.append(arena, .{ .name = od.name, .specifier = spec, .decl_kind = od.kind });
+                    }
+                }
+            }
+            continue;
+        }
+
+        for (oidx.scopeDecls(.root)) |od| {
+            if (out.items.len >= max_results) break;
+            if (!od.is_pub or od.kind == .test_block or od.kind == .container_field or od.kind == .enum_field) continue;
+            if (!std.ascii.startsWithIgnoreCase(od.name, query) or !isPlainZigIdent(od.name)) continue;
+            const spec = (try ws.bestImportSpecifierForTarget(arena, from_doc_id, other.id)) orelse break;
+            try out.append(arena, .{ .name = od.name, .specifier = spec, .decl_kind = od.kind });
+        }
+    }
+    return out.items;
 }

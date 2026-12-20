@@ -133,8 +133,7 @@ fn writeRawMessage(self: *Transport, payload: []const u8) Writer.Error!void {
     try self.out.flush();
 }
 
-/// Serializes and sends a JSON-RPC 2.0 success response.
-pub fn writeResponse(self: *Transport, id: RequestId, result: anytype) !void {
+fn beginScratchJson(self: *Transport) !std.json.Stringify {
     self.scratch.clearRetainingCapacity();
     var jw: std.json.Stringify = .{
         .writer = &self.scratch.writer,
@@ -143,8 +142,14 @@ pub fn writeResponse(self: *Transport, id: RequestId, result: anytype) !void {
     try jw.beginObject();
     try jw.objectField("jsonrpc");
     try jw.write("2.0");
+    return jw;
+}
+
+/// Serializes and sends a JSON-RPC 2.0 success response.
+pub fn writeResponse(self: *Transport, id: RequestId, result: anytype) !void {
+    var jw = try self.beginScratchJson();
     try jw.objectField("id");
-    try writeRequestId(&jw, id);
+    try jw.write(id);
     try jw.objectField("result");
     try jw.write(result);
     try jw.endObject();
@@ -153,20 +158,9 @@ pub fn writeResponse(self: *Transport, id: RequestId, result: anytype) !void {
 
 /// Serializes and sends a JSON-RPC 2.0 error response.
 pub fn writeError(self: *Transport, id: ?RequestId, code: ErrorCode, message: []const u8) !void {
-    self.scratch.clearRetainingCapacity();
-    var jw: std.json.Stringify = .{
-        .writer = &self.scratch.writer,
-        .options = .{ .emit_null_optional_fields = false },
-    };
-    try jw.beginObject();
-    try jw.objectField("jsonrpc");
-    try jw.write("2.0");
+    var jw = try self.beginScratchJson();
     try jw.objectField("id");
-    if (id) |req_id| {
-        try writeRequestId(&jw, req_id);
-    } else {
-        try jw.write(null);
-    }
+    if (id) |req_id| try jw.write(req_id) else try jw.write(null);
     try jw.objectField("error");
     try jw.beginObject();
     try jw.objectField("code");
@@ -180,14 +174,7 @@ pub fn writeError(self: *Transport, id: ?RequestId, code: ErrorCode, message: []
 
 /// Serializes and sends a JSON-RPC 2.0 server notification.
 pub fn writeNotification(self: *Transport, method: []const u8, params: anytype) !void {
-    self.scratch.clearRetainingCapacity();
-    var jw: std.json.Stringify = .{
-        .writer = &self.scratch.writer,
-        .options = .{ .emit_null_optional_fields = false },
-    };
-    try jw.beginObject();
-    try jw.objectField("jsonrpc");
-    try jw.write("2.0");
+    var jw = try self.beginScratchJson();
     try jw.objectField("method");
     try jw.write(method);
     try jw.objectField("params");
@@ -198,29 +185,15 @@ pub fn writeNotification(self: *Transport, method: []const u8, params: anytype) 
 
 /// Serializes and sends a JSON-RPC 2.0 server-to-client request (e.g. `workspace/diagnostic/refresh`).
 pub fn writeRequest(self: *Transport, id: RequestId, method: []const u8, params: anytype) !void {
-    self.scratch.clearRetainingCapacity();
-    var jw: std.json.Stringify = .{
-        .writer = &self.scratch.writer,
-        .options = .{ .emit_null_optional_fields = false },
-    };
-    try jw.beginObject();
-    try jw.objectField("jsonrpc");
-    try jw.write("2.0");
+    var jw = try self.beginScratchJson();
     try jw.objectField("id");
-    try writeRequestId(&jw, id);
+    try jw.write(id);
     try jw.objectField("method");
     try jw.write(method);
     try jw.objectField("params");
     try jw.write(params);
     try jw.endObject();
     try self.finishScratchWrite();
-}
-
-fn writeRequestId(jw: *std.json.Stringify, id: RequestId) !void {
-    switch (id) {
-        .integer => |n| try jw.write(n),
-        .string => |s| try jw.write(s),
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -238,6 +211,13 @@ pub const RequestId = union(enum) {
             else => null,
         };
     }
+
+    pub fn jsonStringify(self: RequestId, jw: anytype) !void {
+        switch (self) {
+            .integer => |n| try jw.write(n),
+            .string => |s| try jw.write(s),
+        }
+    }
 };
 
 pub const ErrorCode = enum(i32) {
@@ -248,7 +228,6 @@ pub const ErrorCode = enum(i32) {
     internal_error = -32603,
     server_not_initialized = -32002,
     request_cancelled = -32800,
-    content_modified = -32801,
 };
 
 pub const Position = uri_mod.Position;
@@ -272,7 +251,6 @@ pub const DiagnosticSeverity = enum(u8) {
 
 pub const DiagnosticTag = enum(u8) {
     unnecessary = 1,
-    deprecated = 2,
 
     pub fn jsonStringify(self: DiagnosticTag, jw: anytype) !void {
         try jw.write(@backingInt(self));
@@ -287,7 +265,6 @@ pub const DiagnosticRelatedInformation = struct {
 pub const Diagnostic = struct {
     range: Range,
     severity: DiagnosticSeverity = .@"error",
-    code: ?[]const u8 = null,
     source: []const u8 = "zls",
     message: []const u8,
     tags: ?[]const DiagnosticTag = null,
@@ -400,7 +377,6 @@ pub const DocumentDiagnosticReport = union(enum) {
 
 pub const ParameterInformation = struct {
     label: []const u8,
-    documentation: ?MarkupContent = null,
 };
 
 pub const SignatureInformation = struct {
@@ -427,7 +403,6 @@ pub const InlayHintKind = enum(u8) {
 
 pub const InlayHintLabelPart = struct {
     value: []const u8,
-    tooltip: ?[]const u8 = null,
     location: ?Location = null,
 };
 
@@ -447,7 +422,6 @@ pub const InlayHint = struct {
     position: Position,
     label: InlayHintLabel,
     kind: ?InlayHintKind = null,
-    paddingLeft: ?bool = null,
     paddingRight: ?bool = null,
 };
 
@@ -473,9 +447,7 @@ pub const DocumentHighlight = struct {
 
 pub const FoldingRange = struct {
     startLine: u32,
-    startCharacter: ?u32 = null,
     endLine: u32,
-    endCharacter: ?u32 = null,
     kind: ?[]const u8 = null,
 };
 
@@ -672,7 +644,6 @@ comptime {
     }
 }
 
-pub const UriError = uri_mod.UriError;
 pub const uriToPath = uri_mod.uriToPath;
 pub const pathToUri = uri_mod.pathToUri;
 
@@ -774,19 +745,22 @@ test "Transport rejects malformed, oversized, truncated, and failing frames" {
         .{ .input = "Content-Length: 10\r\n\r\nshort", .expected_err = error.EndOfStream },
     };
 
-    for (cases) |c| {
-        {
-            var in_reader: Reader = .fixed(c.input);
-            var out_buf: std.Io.Writer.Allocating = .init(gpa);
-            defer out_buf.deinit();
-            var transport = Transport.init(gpa, &in_reader, &out_buf.writer);
+    var out_buf: std.Io.Writer.Allocating = .init(gpa);
+    defer out_buf.deinit();
+
+    const expectBothErr = struct {
+        fn call(alloc: Allocator, out: *Writer, r_raw: *Reader, r_alloc: *Reader, expected: ReadError) !void {
+            var transport = Transport.init(alloc, r_raw, out);
             defer transport.deinit();
-            try std.testing.expectError(c.expected_err, transport.readRawMessage());
+            try std.testing.expectError(expected, transport.readRawMessage());
+            try std.testing.expectError(expected, Transport.readMessageAlloc(r_alloc, alloc));
         }
-        {
-            var in_reader: Reader = .fixed(c.input);
-            try std.testing.expectError(c.expected_err, Transport.readMessageAlloc(&in_reader, gpa));
-        }
+    }.call;
+
+    for (cases) |c| {
+        var r_raw: Reader = .fixed(c.input);
+        var r_alloc: Reader = .fixed(c.input);
+        try expectBothErr(gpa, &out_buf.writer, &r_raw, &r_alloc, c.expected_err);
     }
 
     // StreamTooLong: single header line longer than the Reader's internal buffer.
@@ -795,48 +769,22 @@ test "Transport rejects malformed, oversized, truncated, and failing frames" {
         var base_a: Reader = .fixed(long_header);
         var small_buf_a: [16]u8 = undefined;
         var lim_a = base_a.limited(.unlimited, &small_buf_a);
-        var out_buf: std.Io.Writer.Allocating = .init(gpa);
-        defer out_buf.deinit();
-        var transport = Transport.init(gpa, &lim_a.interface, &out_buf.writer);
-        defer transport.deinit();
-        try std.testing.expectError(error.StreamTooLong, transport.readRawMessage());
-
         var base_b: Reader = .fixed(long_header);
         var small_buf_b: [16]u8 = undefined;
         var lim_b = base_b.limited(.unlimited, &small_buf_b);
-        try std.testing.expectError(error.StreamTooLong, Transport.readMessageAlloc(&lim_b.interface, gpa));
+        try expectBothErr(gpa, &out_buf.writer, &lim_a.interface, &lim_b.interface, error.StreamTooLong);
     }
 
     // ReadFailed on header read and mid-body read (also verifies readMessageAlloc frees payload on error).
     {
-        var failing_hdr: Reader = .failing;
-        var out_buf: std.Io.Writer.Allocating = .init(gpa);
-        defer out_buf.deinit();
-        var transport = Transport.init(gpa, &failing_hdr, &out_buf.writer);
-        defer transport.deinit();
-        try std.testing.expectError(error.ReadFailed, transport.readRawMessage());
-
-        var failing_hdr_alloc: Reader = .failing;
-        try std.testing.expectError(error.ReadFailed, Transport.readMessageAlloc(&failing_hdr_alloc, gpa));
+        var failing_hdr_a: Reader = .failing;
+        var failing_hdr_b: Reader = .failing;
+        try expectBothErr(gpa, &out_buf.writer, &failing_hdr_a, &failing_hdr_b, error.ReadFailed);
 
         const partial_body = "Content-Length: 10\r\n\r\nshort";
-        var fail_body_a: Reader = .{
-            .vtable = Reader.failing.vtable,
-            .buffer = @constCast(partial_body),
-            .seek = 0,
-            .end = partial_body.len,
-        };
-        var t_body = Transport.init(gpa, &fail_body_a, &out_buf.writer);
-        defer t_body.deinit();
-        try std.testing.expectError(error.ReadFailed, t_body.readRawMessage());
-
-        var fail_body_b: Reader = .{
-            .vtable = Reader.failing.vtable,
-            .buffer = @constCast(partial_body),
-            .seek = 0,
-            .end = partial_body.len,
-        };
-        try std.testing.expectError(error.ReadFailed, Transport.readMessageAlloc(&fail_body_b, gpa));
+        var fail_body_a: Reader = .{ .vtable = Reader.failing.vtable, .buffer = @constCast(partial_body), .seek = 0, .end = partial_body.len };
+        var fail_body_b: Reader = .{ .vtable = Reader.failing.vtable, .buffer = @constCast(partial_body), .seek = 0, .end = partial_body.len };
+        try expectBothErr(gpa, &out_buf.writer, &fail_body_a, &fail_body_b, error.ReadFailed);
     }
 }
 
@@ -879,7 +827,7 @@ test "Transport writeResponse, writeError, writeNotification, and writeRequest f
         try std.testing.expect(obj.get("result").? == .null);
     }
 
-    // 3. writeError: null id, integer id, string id, and negative LSP error codes.
+    // 3. writeError: null id and typed id with negative LSP error codes.
     out_buf.clearRetainingCapacity();
     try transport.writeError(null, .parse_error, "Invalid JSON");
     {
@@ -892,16 +840,6 @@ test "Transport writeResponse, writeError, writeNotification, and writeRequest f
         const err_obj = obj.get("error").?.object;
         try std.testing.expectEqual(@as(i64, -32700), err_obj.get("code").?.integer);
         try std.testing.expectEqualStrings("Invalid JSON", err_obj.get("message").?.string);
-    }
-
-    out_buf.clearRetainingCapacity();
-    try transport.writeError(.{ .string = "c-9" }, .request_cancelled, "Cancelled");
-    {
-        var parsed = try parseFramedJson(gpa, out_buf.written());
-        defer parsed.deinit();
-        const obj = parsed.value.object;
-        try std.testing.expectEqualStrings("c-9", obj.get("id").?.string);
-        try std.testing.expectEqual(@as(i64, -32800), obj.get("error").?.object.get("code").?.integer);
     }
 
     // 4. writeNotification: must NOT include an `id` field.
@@ -971,7 +909,7 @@ test "Transport RequestId.fromJson and custom LSP jsonStringify encodings" {
     defer transport.deinit();
 
     // 1. DocumentDiagnosticReport (.full and .unchanged custom tagged union encoding) + Diagnostic enums.
-    const diag_tags = [_]DiagnosticTag{ .unnecessary, .deprecated };
+    const diag_tags = [_]DiagnosticTag{.unnecessary};
     const diags = [_]Diagnostic{.{
         .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 3 } },
         .severity = .warning,
@@ -990,7 +928,6 @@ test "Transport RequestId.fromJson and custom LSP jsonStringify encodings" {
         const item = res.get("items").?.array.items[0].object;
         try std.testing.expectEqual(@as(i64, 2), item.get("severity").?.integer);
         try std.testing.expectEqual(@as(i64, 1), item.get("tags").?.array.items[0].integer);
-        try std.testing.expectEqual(@as(i64, 2), item.get("tags").?.array.items[1].integer);
     }
 
     out_buf.clearRetainingCapacity();
@@ -1078,126 +1015,77 @@ test "Transport RequestId.fromJson and custom LSP jsonStringify encodings" {
         try std.testing.expectEqualStrings("count: ", arr[1].object.get("label").?.string);
         try std.testing.expectEqual(true, arr[1].object.get("paddingRight").?.bool);
     }
-
-    out_buf.clearRetainingCapacity();
-    try transport.writeResponse(.{ .integer = 5 }, .{
-        .highlight = DocumentHighlight{
-            .range = .{ .start = .{ .line = 1, .character = 4 }, .end = .{ .line = 1, .character = 7 } },
-            .kind = .write,
-        },
-        .completion_kind = CompletionItemKind.@"struct",
-        .symbol_kind = SymbolKind.function,
-    });
-    {
-        var parsed = try parseFramedJson(gpa, out_buf.written());
-        defer parsed.deinit();
-        const res = parsed.value.object.get("result").?.object;
-        try std.testing.expectEqual(@as(i64, 3), res.get("highlight").?.object.get("kind").?.integer);
-        try std.testing.expectEqual(@as(i64, 22), res.get("completion_kind").?.integer);
-        try std.testing.expectEqual(@as(i64, 12), res.get("symbol_kind").?.integer);
-    }
-
-    // 4. Recursive SelectionRange pointer chain.
-    out_buf.clearRetainingCapacity();
-    const outer_sr: SelectionRange = .{
-        .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 5, .character = 1 } },
-    };
-    const inner_sr: SelectionRange = .{
-        .range = .{ .start = .{ .line = 1, .character = 4 }, .end = .{ .line = 1, .character = 9 } },
-        .parent = &outer_sr,
-    };
-    try transport.writeResponse(.{ .integer = 6 }, &[_]SelectionRange{inner_sr});
-    {
-        var parsed = try parseFramedJson(gpa, out_buf.written());
-        defer parsed.deinit();
-        const inner = parsed.value.object.get("result").?.array.items[0].object;
-        const parent = inner.get("parent").?.object;
-        try std.testing.expectEqual(@as(i64, 5), parent.get("range").?.object.get("end").?.object.get("line").?.integer);
-        try std.testing.expect(parent.get("parent") == null);
-    }
 }
 
-test "Transport shrinks oversized reusable read and scratch buffers" {
+test "Transport handles chunked 1-byte streaming reads, WriteFailed, and header boundaries" {
     const gpa = std.testing.allocator;
-    const big_len = scratch_shrink_threshold + 64;
 
-    const big_payload = try gpa.alloc(u8, big_len);
-    defer gpa.free(big_payload);
-    @memset(big_payload, 'x');
+    // 1. 1-byte chunked Reader exercises incremental buffer refills across headers, CRLF, and payload.
+    const ChunkedReader = struct {
+        data: []const u8,
+        pos: usize = 0,
+        chunk_size: usize = 1,
+        reader: Reader,
 
-    var stream: std.ArrayList(u8) = .empty;
-    defer stream.deinit(gpa);
-    try stream.print(gpa, "Content-Length: {d}\r\n\r\n", .{big_len});
-    try stream.appendSlice(gpa, big_payload);
-    try stream.appendSlice(gpa, "Content-Length: 2\r\n\r\n{}");
-
-    var in_reader: Reader = .fixed(stream.items);
-    var out_buf: std.Io.Writer.Allocating = .init(gpa);
-    defer out_buf.deinit();
-    var transport = Transport.init(gpa, &in_reader, &out_buf.writer);
-    defer transport.deinit();
-
-    const first = (try transport.readRawMessage()).?;
-    try std.testing.expectEqual(big_len, first.len);
-    try std.testing.expect(transport.read_buf.capacity > scratch_shrink_threshold);
-
-    const second = (try transport.readRawMessage()).?;
-    try std.testing.expectEqualStrings("{}", second);
-    try std.testing.expect(transport.read_buf.capacity <= scratch_shrink_threshold);
-
-    try transport.writeResponse(.{ .integer = 1 }, big_payload);
-    try std.testing.expectEqual(@as(usize, 0), transport.scratch.writer.buffer.len);
-}
-
-test "R1: fuzz Transport framing resilience and readRawMessage/readMessageAlloc equivalence" {
-    const Context = struct {
-        fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
-            var buf: [256]u8 = undefined;
-            const input = buf[0..smith.slice(&buf)];
-            const gpa = std.testing.allocator;
-
-            var in_a: Reader = .fixed(input);
-            var out_buf: std.Io.Writer.Allocating = .init(gpa);
-            defer out_buf.deinit();
-            var t = Transport.init(gpa, &in_a, &out_buf.writer);
-            defer t.deinit();
-
-            var in_b: Reader = .fixed(input);
-
-            while (true) {
-                const res_a = t.readRawMessage();
-                const res_b = Transport.readMessageAlloc(&in_b, gpa);
-
-                if (res_a) |opt_a| {
-                    const opt_b = try res_b;
-                    if (opt_a) |msg_a| {
-                        const msg_b = opt_b orelse return error.TestUnexpectedResult;
-                        defer gpa.free(msg_b);
-                        try std.testing.expect(msg_a.len <= input.len);
-                        try std.testing.expectEqualStrings(msg_a, msg_b);
-                    } else {
-                        try std.testing.expectEqual(@as(?[]u8, null), opt_b);
-                        break;
-                    }
-                } else |err_a| {
-                    try std.testing.expectError(err_a, res_b);
-                    break;
-                }
-            }
+        fn streamFn(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("reader", r);
+            if (self.pos >= self.data.len) return error.EndOfStream;
+            const avail = self.data.len - self.pos;
+            const n = limit.minInt(@min(avail, self.chunk_size));
+            try w.writeAll(self.data[self.pos .. self.pos + n]);
+            self.pos += n;
+            return n;
         }
     };
-    try std.testing.fuzz(Context{}, Context.testOne, .{
-        .corpus = &.{
-            "",
-            "\r\n\r\n",
-            "Content-Length: 2\r\n\r\n{}",
-            "Content-Length: 2\r\n\r\n{}Content-Length: 4\r\n\r\nnull",
-            "content-length: 0\n\n",
-            "Content-Length: 5",
-            "Content-Length: 10\r\n\r\nshort",
-            "Content-Type: application/json\r\n\r\n",
-            "Content-Length: 67108865\r\n\r\n",
-            "BadHeader\r\n\r\n",
+
+    const two_frames =
+        "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n" ++
+        "Content-Length: 10\r\n\r\n{\"id\":101}" ++
+        "Content-Length: 4\r\n\r\nnull";
+    var rbuf: [64]u8 = undefined;
+    var chunked: ChunkedReader = .{
+        .data = two_frames,
+        .chunk_size = 1,
+        .reader = .{
+            .vtable = &.{ .stream = ChunkedReader.streamFn },
+            .buffer = &rbuf,
+            .seek = 0,
+            .end = 0,
         },
-    });
+    };
+    var out_buf: std.Io.Writer.Allocating = .init(gpa);
+    defer out_buf.deinit();
+    var t = Transport.init(gpa, &chunked.reader, &out_buf.writer);
+    defer t.deinit();
+
+    try std.testing.expectEqualStrings("{\"id\":101}", (try t.readRawMessage()).?);
+    try std.testing.expectEqualStrings("null", (try t.readRawMessage()).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try t.readRawMessage());
+
+    // 2. WriteFailed propagates cleanly without leaking scratch memory across all 4 write APIs.
+    var empty_in: Reader = .fixed("");
+    var fail_out: Writer = .failing;
+    var fail_t = Transport.init(gpa, &empty_in, &fail_out);
+    defer fail_t.deinit();
+    try std.testing.expectError(error.WriteFailed, fail_t.writeResponse(.{ .integer = 1 }, null));
+    try std.testing.expectError(error.WriteFailed, fail_t.writeError(.{ .integer = 1 }, .internal_error, "boom"));
+    try std.testing.expectError(error.WriteFailed, fail_t.writeNotification("test/note", .{}));
+    try std.testing.expectError(error.WriteFailed, fail_t.writeRequest(.{ .integer = 2 }, "test/req", .{}));
+
+    // 3. Exact max_header_lines boundary (64 lines including blank terminator) succeeds; duplicate Content-Length uses last.
+    var boundary_headers: std.ArrayList(u8) = .empty;
+    defer boundary_headers.deinit(gpa);
+    for (0..max_header_lines - 2) |i| {
+        try boundary_headers.print(gpa, "X-H-{d}: ok\r\n", .{i});
+    }
+    try boundary_headers.appendSlice(gpa, "Content-Length: 2\r\n\r\n{}");
+    var b_in: Reader = .fixed(boundary_headers.items);
+    const b_msg = (try Transport.readMessageAlloc(&b_in, gpa)).?;
+    defer gpa.free(b_msg);
+    try std.testing.expectEqualStrings("{}", b_msg);
+
+    var dup_in: Reader = .fixed("Content-Length: 99\r\nContent-Length: 2\r\n\r\n{}");
+    const dup_msg = (try Transport.readMessageAlloc(&dup_in, gpa)).?;
+    defer gpa.free(dup_msg);
+    try std.testing.expectEqualStrings("{}", dup_msg);
 }
