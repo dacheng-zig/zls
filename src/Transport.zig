@@ -1,7 +1,7 @@
 //! Deep module: JSON-RPC 2.0 over LSP Content-Length framing and wire types.
 //!
 //! Hides all HTTP-style header parsing, framing limits, JSON encoding/decoding,
-//! and LSP wire representations behind a narrow 4-operation interface over
+//! and LSP wire representations behind a narrow interface over
 //! `std.Io.Reader` / `std.Io.Writer` (works identically on stdio and in-memory).
 
 const std = @import("std");
@@ -62,7 +62,7 @@ fn readContentLength(in: *Reader) ReadError!?usize {
 
         const line = in.takeDelimiterInclusive('\n') catch |err| switch (err) {
             error.EndOfStream => {
-                if (!saw_any_header) return null;
+                if (!saw_any_header and in.bufferedLen() == 0) return null;
                 return error.EndOfStream;
             },
             error.StreamTooLong => return error.StreamTooLong,
@@ -680,58 +680,167 @@ pub const pathToUri = uri_mod.pathToUri;
 // Unit Tests
 // -----------------------------------------------------------------------------
 
-test "Transport round-trip framing and JSON-RPC responses" {
-    const gpa = std.testing.allocator;
-
-    const frame = "Content-Length: 27\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1}\r\n!";
-    var in_reader: Reader = .fixed(frame);
-    var out_buf: std.Io.Writer.Allocating = .init(gpa);
-    defer out_buf.deinit();
-
-    var transport = Transport.init(gpa, &in_reader, &out_buf.writer);
-    defer transport.deinit();
-
-    const msg = (try transport.readRawMessage()).?;
-    try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":1}\r\n!", msg);
-
-    // Clean EOF returns null
-    try std.testing.expectEqual(@as(?[]const u8, null), try transport.readRawMessage());
-
-    // Write a structured response and verify it parses cleanly back through Transport
-    try transport.writeResponse(.{ .integer = 42 }, Hover{
-        .contents = .{ .value = "**ok**" },
-    });
-
-    var resp_reader: Reader = .fixed(out_buf.written());
-    var dummy_out: std.Io.Writer.Allocating = .init(gpa);
-    defer dummy_out.deinit();
-    var verify_t = Transport.init(gpa, &resp_reader, &dummy_out.writer);
-    defer verify_t.deinit();
-
-    const resp_json = (try verify_t.readRawMessage()).?;
-    try std.testing.expect(std.mem.find(u8, resp_json, "\"id\":42") != null);
-    try std.testing.expect(std.mem.find(u8, resp_json, "**ok**") != null);
+/// Independently verifies `Content-Length: <n>\r\n\r\n<payload>` wire framing
+/// and parses the JSON payload without going back through `Transport.readRawMessage`.
+fn parseFramedJson(gpa: Allocator, wire: []const u8) !std.json.Parsed(std.json.Value) {
+    const prefix = "Content-Length: ";
+    try std.testing.expect(std.mem.startsWith(u8, wire, prefix));
+    const sep = std.mem.find(u8, wire, "\r\n\r\n") orelse return error.TestExpectedEqual;
+    const len_str = wire[prefix.len..sep];
+    const declared_len = try std.fmt.parseInt(usize, len_str, 10);
+    const payload = wire[sep + 4 ..];
+    try std.testing.expectEqual(declared_len, payload.len);
+    return try std.json.parseFromSlice(std.json.Value, gpa, payload, .{});
 }
 
-test "URI path conversion preserves percent encoding and rejects non-file schemes" {
+test "Transport reads single, multi-frame, lenient headers, zero-length body, and clean EOF" {
     const gpa = std.testing.allocator;
-    const path = try uriToPath(gpa, "file:///Users/gdc/my%20project/src/main.zig");
-    defer gpa.free(path);
-    try std.testing.expectEqualStrings("/Users/gdc/my project/src/main.zig", path);
 
-    const localhost_path = try uriToPath(gpa, "file://localhost/Users/gdc/a.zig");
-    defer gpa.free(localhost_path);
-    try std.testing.expectEqualStrings("/Users/gdc/a.zig", localhost_path);
+    const stream =
+        "Content-Length: 27\r\n" ++
+        "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n" ++
+        "\r\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":1}\r\n!" ++
+        "\r\n\r\n" ++ // stray blank lines between frames
+        "content-length\t:\t 4 \n" ++ // case-insensitive, tabs/spaces, LF-only, shorter than frame 1
+        "\n" ++
+        "null" ++
+        "Content-Length: 0\r\n\r\n" ++ // zero-length payload
+        "\r\n\r\n"; // trailing blank lines before clean EOF
 
-    try std.testing.expectError(error.UnsupportedUriScheme, uriToPath(gpa, "untitled:Untitled-1"));
-    try std.testing.expectError(error.UnsupportedUriScheme, uriToPath(gpa, "git:/src/main.zig"));
+    const expected = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1}\r\n!",
+        "null",
+        "",
+    };
 
-    const uri = try pathToUri(gpa, path);
-    defer gpa.free(uri);
-    try std.testing.expectEqualStrings("file:///Users/gdc/my%20project/src/main.zig", uri);
+    // 1. Stateful reusable-buffer path (`readRawMessage`).
+    {
+        var in_reader: Reader = .fixed(stream);
+        var out_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var transport = Transport.init(gpa, &in_reader, &out_buf.writer);
+        defer transport.deinit();
+
+        for (expected) |exp| {
+            const msg = (try transport.readRawMessage()) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(exp, msg);
+        }
+        try std.testing.expectEqual(@as(?[]const u8, null), try transport.readRawMessage());
+    }
+
+    // 2. Stateless cross-thread allocating path (`readMessageAlloc`).
+    {
+        var in_reader: Reader = .fixed(stream);
+        for (expected) |exp| {
+            const msg = (try Transport.readMessageAlloc(&in_reader, gpa)) orelse return error.TestUnexpectedResult;
+            defer gpa.free(msg);
+            try std.testing.expectEqualStrings(exp, msg);
+        }
+        try std.testing.expectEqual(@as(?[]u8, null), try Transport.readMessageAlloc(&in_reader, gpa));
+    }
 }
 
-test "Transport serializes WorkspaceEdit, CodeAction, InlayHint, DocumentHighlight, and SignatureHelp" {
+test "Transport rejects malformed, oversized, truncated, and failing frames" {
+    const gpa = std.testing.allocator;
+
+    const Case = struct {
+        input: []const u8,
+        expected_err: ReadError,
+    };
+
+    var too_many_lines: [(max_header_lines + 1) * 2]u8 = undefined;
+    for (0..max_header_lines + 1) |i| {
+        @memcpy(too_many_lines[i * 2 ..][0..2], "\r\n");
+    }
+
+    const cases = [_]Case{
+        // InvalidHeader
+        .{ .input = "NotAHeaderLine\r\n\r\n", .expected_err = error.InvalidHeader },
+        .{ .input = "Content-Length: abc\r\n\r\n", .expected_err = error.InvalidHeader },
+        .{ .input = "Content-Length: -5\r\n\r\n", .expected_err = error.InvalidHeader },
+        .{ .input = "Content-Length: 999999999999999999999999999\r\n\r\n", .expected_err = error.InvalidHeader },
+        .{ .input = &too_many_lines, .expected_err = error.InvalidHeader },
+        // MissingContentLength
+        .{ .input = "Content-Type: application/json\r\n\r\n", .expected_err = error.MissingContentLength },
+        // MessageTooLarge (max_message_bytes + 1 = 67108865)
+        .{ .input = "Content-Length: 67108865\r\n\r\n", .expected_err = error.MessageTooLarge },
+        // EndOfStream: truncated first line without newline (must NOT masquerade as clean EOF)
+        .{ .input = "Content-Length: 5", .expected_err = error.EndOfStream },
+        .{ .input = "garbage", .expected_err = error.EndOfStream },
+        .{ .input = "\r\nContent-Length: 5", .expected_err = error.EndOfStream },
+        // EndOfStream: truncated mid-headers and truncated body
+        .{ .input = "Content-Length: 5\r\nContent-Type: x", .expected_err = error.EndOfStream },
+        .{ .input = "Content-Length: 10\r\n\r\nshort", .expected_err = error.EndOfStream },
+    };
+
+    for (cases) |c| {
+        {
+            var in_reader: Reader = .fixed(c.input);
+            var out_buf: std.Io.Writer.Allocating = .init(gpa);
+            defer out_buf.deinit();
+            var transport = Transport.init(gpa, &in_reader, &out_buf.writer);
+            defer transport.deinit();
+            try std.testing.expectError(c.expected_err, transport.readRawMessage());
+        }
+        {
+            var in_reader: Reader = .fixed(c.input);
+            try std.testing.expectError(c.expected_err, Transport.readMessageAlloc(&in_reader, gpa));
+        }
+    }
+
+    // StreamTooLong: single header line longer than the Reader's internal buffer.
+    {
+        const long_header = "X-Long-Header: 012345678901234567890123456789\r\n\r\n";
+        var base_a: Reader = .fixed(long_header);
+        var small_buf_a: [16]u8 = undefined;
+        var lim_a = base_a.limited(.unlimited, &small_buf_a);
+        var out_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var transport = Transport.init(gpa, &lim_a.interface, &out_buf.writer);
+        defer transport.deinit();
+        try std.testing.expectError(error.StreamTooLong, transport.readRawMessage());
+
+        var base_b: Reader = .fixed(long_header);
+        var small_buf_b: [16]u8 = undefined;
+        var lim_b = base_b.limited(.unlimited, &small_buf_b);
+        try std.testing.expectError(error.StreamTooLong, Transport.readMessageAlloc(&lim_b.interface, gpa));
+    }
+
+    // ReadFailed on header read and mid-body read (also verifies readMessageAlloc frees payload on error).
+    {
+        var failing_hdr: Reader = .failing;
+        var out_buf: std.Io.Writer.Allocating = .init(gpa);
+        defer out_buf.deinit();
+        var transport = Transport.init(gpa, &failing_hdr, &out_buf.writer);
+        defer transport.deinit();
+        try std.testing.expectError(error.ReadFailed, transport.readRawMessage());
+
+        var failing_hdr_alloc: Reader = .failing;
+        try std.testing.expectError(error.ReadFailed, Transport.readMessageAlloc(&failing_hdr_alloc, gpa));
+
+        const partial_body = "Content-Length: 10\r\n\r\nshort";
+        var fail_body_a: Reader = .{
+            .vtable = Reader.failing.vtable,
+            .buffer = @constCast(partial_body),
+            .seek = 0,
+            .end = partial_body.len,
+        };
+        var t_body = Transport.init(gpa, &fail_body_a, &out_buf.writer);
+        defer t_body.deinit();
+        try std.testing.expectError(error.ReadFailed, t_body.readRawMessage());
+
+        var fail_body_b: Reader = .{
+            .vtable = Reader.failing.vtable,
+            .buffer = @constCast(partial_body),
+            .seek = 0,
+            .end = partial_body.len,
+        };
+        try std.testing.expectError(error.ReadFailed, Transport.readMessageAlloc(&fail_body_b, gpa));
+    }
+}
+
+test "Transport writeResponse, writeError, writeNotification, and writeRequest follow JSON-RPC 2.0 framing" {
     const gpa = std.testing.allocator;
     var empty_in: Reader = .fixed("");
     var out_buf: std.Io.Writer.Allocating = .init(gpa);
@@ -740,40 +849,206 @@ test "Transport serializes WorkspaceEdit, CodeAction, InlayHint, DocumentHighlig
     var transport = Transport.init(gpa, &empty_in, &out_buf.writer);
     defer transport.deinit();
 
-    const edits = [_]TextEdit{.{
-        .range = .{
-            .start = .{ .line = 1, .character = 0 },
-            .end = .{ .line = 1, .character = 0 },
-        },
+    // 1. writeResponse: integer id, UTF-8 + escaped content, null optional fields omitted.
+    try transport.writeResponse(.{ .integer = 42 }, Hover{
+        .contents = .{ .value = "**ok** \"你好\"\nline2" },
+    });
+    {
+        var parsed = try parseFramedJson(gpa, out_buf.written());
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("2.0", obj.get("jsonrpc").?.string);
+        try std.testing.expectEqual(@as(i64, 42), obj.get("id").?.integer);
+        try std.testing.expect(obj.get("error") == null);
+        const res = obj.get("result").?.object;
+        try std.testing.expect(res.get("range") == null); // emit_null_optional_fields = false
+        const contents = res.get("contents").?.object;
+        try std.testing.expectEqualStrings("markdown", contents.get("kind").?.string);
+        try std.testing.expectEqualStrings("**ok** \"你好\"\nline2", contents.get("value").?.string);
+    }
+
+    // 2. writeResponse: string id + null result.
+    out_buf.clearRetainingCapacity();
+    try transport.writeResponse(.{ .string = "req-1" }, null);
+    {
+        var parsed = try parseFramedJson(gpa, out_buf.written());
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("2.0", obj.get("jsonrpc").?.string);
+        try std.testing.expectEqualStrings("req-1", obj.get("id").?.string);
+        try std.testing.expect(obj.get("result").? == .null);
+    }
+
+    // 3. writeError: null id, integer id, string id, and negative LSP error codes.
+    out_buf.clearRetainingCapacity();
+    try transport.writeError(null, .parse_error, "Invalid JSON");
+    {
+        var parsed = try parseFramedJson(gpa, out_buf.written());
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("2.0", obj.get("jsonrpc").?.string);
+        try std.testing.expect(obj.get("id").? == .null);
+        try std.testing.expect(obj.get("result") == null);
+        const err_obj = obj.get("error").?.object;
+        try std.testing.expectEqual(@as(i64, -32700), err_obj.get("code").?.integer);
+        try std.testing.expectEqualStrings("Invalid JSON", err_obj.get("message").?.string);
+    }
+
+    out_buf.clearRetainingCapacity();
+    try transport.writeError(.{ .string = "c-9" }, .request_cancelled, "Cancelled");
+    {
+        var parsed = try parseFramedJson(gpa, out_buf.written());
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("c-9", obj.get("id").?.string);
+        try std.testing.expectEqual(@as(i64, -32800), obj.get("error").?.object.get("code").?.integer);
+    }
+
+    // 4. writeNotification: must NOT include an `id` field.
+    out_buf.clearRetainingCapacity();
+    try transport.writeNotification("textDocument/publishDiagnostics", PublishDiagnosticsParams{
+        .uri = "file:///tmp/a.zig",
+        .version = 3,
+        .diagnostics = &.{},
+    });
+    {
+        var parsed = try parseFramedJson(gpa, out_buf.written());
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("2.0", obj.get("jsonrpc").?.string);
+        try std.testing.expect(obj.get("id") == null);
+        try std.testing.expectEqualStrings("textDocument/publishDiagnostics", obj.get("method").?.string);
+        const params = obj.get("params").?.object;
+        try std.testing.expectEqualStrings("file:///tmp/a.zig", params.get("uri").?.string);
+        try std.testing.expectEqual(@as(i64, 3), params.get("version").?.integer);
+        try std.testing.expectEqual(@as(usize, 0), params.get("diagnostics").?.array.items.len);
+    }
+
+    // 5. writeRequest + consecutive multi-frame round-trip through Transport.readRawMessage.
+    out_buf.clearRetainingCapacity();
+    try transport.writeRequest(.{ .integer = 7 }, "workspace/diagnostic/refresh", null);
+    try transport.writeNotification("window/logMessage", .{ .type = 3, .message = "ready" });
+
+    var round_in: Reader = .fixed(out_buf.written());
+    var dummy_out: std.Io.Writer.Allocating = .init(gpa);
+    defer dummy_out.deinit();
+    var verify_t = Transport.init(gpa, &round_in, &dummy_out.writer);
+    defer verify_t.deinit();
+
+    const frame1 = (try verify_t.readRawMessage()).?;
+    {
+        var p1 = try std.json.parseFromSlice(std.json.Value, gpa, frame1, .{});
+        defer p1.deinit();
+        try std.testing.expectEqual(@as(i64, 7), p1.value.object.get("id").?.integer);
+        try std.testing.expectEqualStrings("workspace/diagnostic/refresh", p1.value.object.get("method").?.string);
+        try std.testing.expect(p1.value.object.get("params").? == .null);
+    }
+    const frame2 = (try verify_t.readRawMessage()).?;
+    {
+        var p2 = try std.json.parseFromSlice(std.json.Value, gpa, frame2, .{});
+        defer p2.deinit();
+        try std.testing.expect(p2.value.object.get("id") == null);
+        try std.testing.expectEqualStrings("window/logMessage", p2.value.object.get("method").?.string);
+    }
+    try std.testing.expectEqual(@as(?[]const u8, null), try verify_t.readRawMessage());
+}
+
+test "Transport RequestId.fromJson and custom LSP jsonStringify encodings" {
+    const gpa = std.testing.allocator;
+
+    // RequestId.fromJson accepts integer and string; rejects all other JSON value kinds.
+    try std.testing.expectEqual(RequestId{ .integer = 99 }, RequestId.fromJson(.{ .integer = 99 }).?);
+    try std.testing.expectEqualStrings("abc", RequestId.fromJson(.{ .string = "abc" }).?.string);
+    try std.testing.expectEqual(@as(?RequestId, null), RequestId.fromJson(.null));
+    try std.testing.expectEqual(@as(?RequestId, null), RequestId.fromJson(.{ .bool = true }));
+    try std.testing.expectEqual(@as(?RequestId, null), RequestId.fromJson(.{ .float = 1.5 }));
+    try std.testing.expectEqual(@as(?RequestId, null), RequestId.fromJson(.{ .number_string = "99999999999999999999" }));
+
+    var empty_in: Reader = .fixed("");
+    var out_buf: std.Io.Writer.Allocating = .init(gpa);
+    defer out_buf.deinit();
+    var transport = Transport.init(gpa, &empty_in, &out_buf.writer);
+    defer transport.deinit();
+
+    // 1. DocumentDiagnosticReport (.full and .unchanged custom tagged union encoding) + Diagnostic enums.
+    const diag_tags = [_]DiagnosticTag{ .unnecessary, .deprecated };
+    const diags = [_]Diagnostic{.{
+        .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 3 } },
+        .severity = .warning,
+        .message = "unused",
+        .tags = &diag_tags,
+    }};
+    try transport.writeResponse(.{ .integer = 1 }, DocumentDiagnosticReport{
+        .full = .{ .resultId = "rev-5", .items = &diags },
+    });
+    {
+        var parsed = try parseFramedJson(gpa, out_buf.written());
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expectEqualStrings("full", res.get("kind").?.string);
+        try std.testing.expectEqualStrings("rev-5", res.get("resultId").?.string);
+        const item = res.get("items").?.array.items[0].object;
+        try std.testing.expectEqual(@as(i64, 2), item.get("severity").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), item.get("tags").?.array.items[0].integer);
+        try std.testing.expectEqual(@as(i64, 2), item.get("tags").?.array.items[1].integer);
+    }
+
+    out_buf.clearRetainingCapacity();
+    try transport.writeResponse(.{ .integer = 2 }, DocumentDiagnosticReport{
+        .unchanged = .{ .resultId = "rev-5" },
+    });
+    {
+        var parsed = try parseFramedJson(gpa, out_buf.written());
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expectEqualStrings("unchanged", res.get("kind").?.string);
+        try std.testing.expectEqualStrings("rev-5", res.get("resultId").?.string);
+        try std.testing.expect(res.get("items") == null);
+    }
+
+    // 2. WorkspaceEdit (empty and multi-file custom object map encoding) inside CodeAction.
+    out_buf.clearRetainingCapacity();
+    try transport.writeResponse(.{ .integer = 3 }, WorkspaceEdit{ .files = &.{} });
+    {
+        var parsed = try parseFramedJson(gpa, out_buf.written());
+        defer parsed.deinit();
+        const changes = parsed.value.object.get("result").?.object.get("changes").?.object;
+        try std.testing.expectEqual(@as(usize, 0), changes.count());
+    }
+
+    out_buf.clearRetainingCapacity();
+    const edits_a = [_]TextEdit{.{
+        .range = .{ .start = .{ .line = 1, .character = 0 }, .end = .{ .line = 1, .character = 0 } },
         .newText = "    _ = x;\n",
     }};
-    const files = [_]FileEdits{.{
-        .uri = "file:///tmp/a.zig",
-        .edits = &edits,
+    const edits_b = [_]TextEdit{.{
+        .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 1 } },
+        .newText = "b",
     }};
+    const files = [_]FileEdits{
+        .{ .uri = "file:///tmp/a.zig", .edits = &edits_a },
+        .{ .uri = "file:///tmp/b.zig", .edits = &edits_b },
+    };
     const actions = [_]CodeAction{.{
         .title = "Discard unused 'x'",
         .kind = "quickfix",
         .isPreferred = true,
         .edit = .{ .files = &files },
     }};
-    try transport.writeResponse(.{ .string = "req-1" }, &actions);
-    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"changes\":{\"file:///tmp/a.zig\"") != null);
-    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"isPreferred\":true") != null);
+    try transport.writeResponse(.{ .string = "req-ca" }, &actions);
+    {
+        var parsed = try parseFramedJson(gpa, out_buf.written());
+        defer parsed.deinit();
+        const action = parsed.value.object.get("result").?.array.items[0].object;
+        try std.testing.expectEqual(true, action.get("isPreferred").?.bool);
+        try std.testing.expect(action.get("diagnostics") == null);
+        const changes = action.get("edit").?.object.get("changes").?.object;
+        try std.testing.expectEqual(@as(usize, 2), changes.count());
+        try std.testing.expectEqualStrings("    _ = x;\n", changes.get("file:///tmp/a.zig").?.array.items[0].object.get("newText").?.string);
+        try std.testing.expectEqualStrings("b", changes.get("file:///tmp/b.zig").?.array.items[0].object.get("newText").?.string);
+    }
 
-    // Verify recursive SelectionRange & CallHierarchy serialization
-    out_buf.clearRetainingCapacity();
-    const outer_sr: SelectionRange = .{
-        .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 5, .character = 1 } },
-    };
-    const inner_sr: SelectionRange = .{
-        .range = .{ .start = .{ .line = 1, .character = 4 }, .end = .{ .line = 1, .character = 9 } },
-        .parent = &outer_sr,
-    };
-    try transport.writeResponse(.{ .integer = 7 }, &[_]SelectionRange{inner_sr});
-    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"parent\":{\"range\":") != null);
-
-    // Verify InlayHint (both string & clickable parts), DocumentHighlight, SignatureHelp, and CallHierarchyItem
+    // 3. InlayHintLabel (string vs clickable parts) + InlayHintKind, DocumentHighlightKind, CompletionItemKind, SymbolKind.
     out_buf.clearRetainingCapacity();
     const parts = [_]InlayHintLabelPart{
         .{ .value = ": " },
@@ -786,79 +1061,143 @@ test "Transport serializes WorkspaceEdit, CodeAction, InlayHint, DocumentHighlig
         },
     };
     const hints = [_]InlayHint{
-        .{
-            .position = .{ .line = 2, .character = 10 },
-            .label = .{ .parts = &parts },
-            .kind = .type,
-        },
-        .{
-            .position = .{ .line = 3, .character = 12 },
-            .label = .{ .string = "count: " },
-            .kind = .parameter,
-            .paddingRight = true,
-        },
+        .{ .position = .{ .line = 2, .character = 10 }, .label = .{ .parts = &parts }, .kind = .type },
+        .{ .position = .{ .line = 3, .character = 12 }, .label = .{ .string = "count: " }, .kind = .parameter, .paddingRight = true },
     };
-    try transport.writeResponse(.{ .integer = 8 }, &hints);
-    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"kind\":1") != null);
-    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"kind\":2") != null);
-    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"value\":\"User\"") != null);
-    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"label\":\"count: \"") != null);
+    try transport.writeResponse(.{ .integer = 4 }, &hints);
+    {
+        var parsed = try parseFramedJson(gpa, out_buf.written());
+        defer parsed.deinit();
+        const arr = parsed.value.object.get("result").?.array.items;
+        try std.testing.expectEqual(@as(i64, 1), arr[0].object.get("kind").?.integer);
+        const label_parts = arr[0].object.get("label").?.array.items;
+        try std.testing.expectEqualStrings("User", label_parts[1].object.get("value").?.string);
+        try std.testing.expectEqualStrings("file:///tmp/user.zig", label_parts[1].object.get("location").?.object.get("uri").?.string);
+
+        try std.testing.expectEqual(@as(i64, 2), arr[1].object.get("kind").?.integer);
+        try std.testing.expectEqualStrings("count: ", arr[1].object.get("label").?.string);
+        try std.testing.expectEqual(true, arr[1].object.get("paddingRight").?.bool);
+    }
 
     out_buf.clearRetainingCapacity();
-    const highlights = [_]DocumentHighlight{
-        .{
+    try transport.writeResponse(.{ .integer = 5 }, .{
+        .highlight = DocumentHighlight{
             .range = .{ .start = .{ .line = 1, .character = 4 }, .end = .{ .line = 1, .character = 7 } },
             .kind = .write,
         },
-    };
-    try transport.writeResponse(.{ .integer = 9 }, &highlights);
-    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"kind\":3") != null);
+        .completion_kind = CompletionItemKind.@"struct",
+        .symbol_kind = SymbolKind.function,
+    });
+    {
+        var parsed = try parseFramedJson(gpa, out_buf.written());
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expectEqual(@as(i64, 3), res.get("highlight").?.object.get("kind").?.integer);
+        try std.testing.expectEqual(@as(i64, 22), res.get("completion_kind").?.integer);
+        try std.testing.expectEqual(@as(i64, 12), res.get("symbol_kind").?.integer);
+    }
 
+    // 4. Recursive SelectionRange pointer chain.
     out_buf.clearRetainingCapacity();
-    const params_info = [_]ParameterInformation{
-        .{ .label = "a: i32" },
-        .{ .label = "b: i32", .documentation = .{ .value = "second arg" } },
+    const outer_sr: SelectionRange = .{
+        .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 5, .character = 1 } },
     };
-    const sigs = [_]SignatureInformation{.{
-        .label = "fn add(a: i32, b: i32) i32",
-        .parameters = &params_info,
-        .activeParameter = 1,
-    }};
-    const sig_help: SignatureHelp = .{
-        .signatures = &sigs,
-        .activeSignature = 0,
-        .activeParameter = 1,
+    const inner_sr: SelectionRange = .{
+        .range = .{ .start = .{ .line = 1, .character = 4 }, .end = .{ .line = 1, .character = 9 } },
+        .parent = &outer_sr,
     };
-    try transport.writeResponse(.{ .integer = 10 }, sig_help);
-    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"activeParameter\":1") != null);
-    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"parameters\":[{\"label\":\"a: i32\"}") != null);
-
-    out_buf.clearRetainingCapacity();
-    const ch_items = [_]CallHierarchyItem{.{
-        .name = "dispatch",
-        .kind = .function,
-        .uri = "file:///tmp/server.zig",
-        .range = .{ .start = .{ .line = 10, .character = 0 }, .end = .{ .line = 20, .character = 1 } },
-        .selectionRange = .{ .start = .{ .line = 10, .character = 3 }, .end = .{ .line = 10, .character = 11 } },
-    }};
-    try transport.writeResponse(.{ .integer = 11 }, &ch_items);
-    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"name\":\"dispatch\"") != null);
-    try std.testing.expect(std.mem.find(u8, out_buf.written(), "\"kind\":12") != null);
+    try transport.writeResponse(.{ .integer = 6 }, &[_]SelectionRange{inner_sr});
+    {
+        var parsed = try parseFramedJson(gpa, out_buf.written());
+        defer parsed.deinit();
+        const inner = parsed.value.object.get("result").?.array.items[0].object;
+        const parent = inner.get("parent").?.object;
+        try std.testing.expectEqual(@as(i64, 5), parent.get("range").?.object.get("end").?.object.get("line").?.integer);
+        try std.testing.expect(parent.get("parent") == null);
+    }
 }
 
-test "R1: fuzz Transport.readRawMessage framing resilience" {
+test "Transport shrinks oversized reusable read and scratch buffers" {
+    const gpa = std.testing.allocator;
+    const big_len = scratch_shrink_threshold + 64;
+
+    const big_payload = try gpa.alloc(u8, big_len);
+    defer gpa.free(big_payload);
+    @memset(big_payload, 'x');
+
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    try stream.print(gpa, "Content-Length: {d}\r\n\r\n", .{big_len});
+    try stream.appendSlice(gpa, big_payload);
+    try stream.appendSlice(gpa, "Content-Length: 2\r\n\r\n{}");
+
+    var in_reader: Reader = .fixed(stream.items);
+    var out_buf: std.Io.Writer.Allocating = .init(gpa);
+    defer out_buf.deinit();
+    var transport = Transport.init(gpa, &in_reader, &out_buf.writer);
+    defer transport.deinit();
+
+    const first = (try transport.readRawMessage()).?;
+    try std.testing.expectEqual(big_len, first.len);
+    try std.testing.expect(transport.read_buf.capacity > scratch_shrink_threshold);
+
+    const second = (try transport.readRawMessage()).?;
+    try std.testing.expectEqualStrings("{}", second);
+    try std.testing.expect(transport.read_buf.capacity <= scratch_shrink_threshold);
+
+    try transport.writeResponse(.{ .integer = 1 }, big_payload);
+    try std.testing.expectEqual(@as(usize, 0), transport.scratch.writer.buffer.len);
+}
+
+test "R1: fuzz Transport framing resilience and readRawMessage/readMessageAlloc equivalence" {
     const Context = struct {
         fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
             var buf: [256]u8 = undefined;
             const input = buf[0..smith.slice(&buf)];
             const gpa = std.testing.allocator;
-            var in_reader: Reader = .fixed(input);
+
+            var in_a: Reader = .fixed(input);
             var out_buf: std.Io.Writer.Allocating = .init(gpa);
             defer out_buf.deinit();
-            var t = Transport.init(gpa, &in_reader, &out_buf.writer);
+            var t = Transport.init(gpa, &in_a, &out_buf.writer);
             defer t.deinit();
-            if (t.readRawMessage()) |_| {} else |_| {}
+
+            var in_b: Reader = .fixed(input);
+
+            while (true) {
+                const res_a = t.readRawMessage();
+                const res_b = Transport.readMessageAlloc(&in_b, gpa);
+
+                if (res_a) |opt_a| {
+                    const opt_b = try res_b;
+                    if (opt_a) |msg_a| {
+                        const msg_b = opt_b orelse return error.TestUnexpectedResult;
+                        defer gpa.free(msg_b);
+                        try std.testing.expect(msg_a.len <= input.len);
+                        try std.testing.expectEqualStrings(msg_a, msg_b);
+                    } else {
+                        try std.testing.expectEqual(@as(?[]u8, null), opt_b);
+                        break;
+                    }
+                } else |err_a| {
+                    try std.testing.expectError(err_a, res_b);
+                    break;
+                }
+            }
         }
     };
-    try std.testing.fuzz(Context{}, Context.testOne, .{});
+    try std.testing.fuzz(Context{}, Context.testOne, .{
+        .corpus = &.{
+            "",
+            "\r\n\r\n",
+            "Content-Length: 2\r\n\r\n{}",
+            "Content-Length: 2\r\n\r\n{}Content-Length: 4\r\n\r\nnull",
+            "content-length: 0\n\n",
+            "Content-Length: 5",
+            "Content-Length: 10\r\n\r\nshort",
+            "Content-Type: application/json\r\n\r\n",
+            "Content-Length: 67108865\r\n\r\n",
+            "BadHeader\r\n\r\n",
+        },
+    });
 }

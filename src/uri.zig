@@ -84,3 +84,55 @@ pub fn pathToUri(gpa: Allocator, path: []const u8) ![]u8 {
     }
     return out.toOwnedSlice(gpa);
 }
+
+test "uriToPath and pathToUri preserve percent encoding and reject non-file schemes" {
+    const gpa = std.testing.allocator;
+
+    const path = try uriToPath(gpa, "file:///Users/gdc/my%20project/src/main.zig");
+    defer gpa.free(path);
+    try std.testing.expectEqualStrings("/Users/gdc/my project/src/main.zig", path);
+
+    const localhost_path = try uriToPath(gpa, "file://localhost/Users/gdc/a.zig");
+    defer gpa.free(localhost_path);
+    try std.testing.expectEqualStrings("/Users/gdc/a.zig", localhost_path);
+
+    try std.testing.expectError(error.UnsupportedUriScheme, uriToPath(gpa, "untitled:Untitled-1"));
+    try std.testing.expectError(error.UnsupportedUriScheme, uriToPath(gpa, "git:/src/main.zig"));
+    try std.testing.expectError(error.UnsupportedUriScheme, uriToPath(gpa, "http://example.com/a.zig"));
+    try std.testing.expectError(error.UnsupportedUriScheme, uriToPath(gpa, ""));
+
+    const uri = try pathToUri(gpa, path);
+    defer gpa.free(uri);
+    try std.testing.expectEqualStrings("file:///Users/gdc/my%20project/src/main.zig", uri);
+
+    // Reserved characters and multi-byte UTF-8 round-trip cleanly.
+    const special_path = "/tmp/100% #1?项目/main.zig";
+    const special_uri = try pathToUri(gpa, special_path);
+    defer gpa.free(special_uri);
+    try std.testing.expectEqualStrings("file:///tmp/100%25%20%231%3F%E9%A1%B9%E7%9B%AE/main.zig", special_uri);
+
+    const special_decoded = try uriToPath(gpa, special_uri);
+    defer gpa.free(special_decoded);
+    try std.testing.expectEqualStrings(special_path, special_decoded);
+}
+
+test "uriToPath and pathToUri handle Windows drive letters and malformed percent escapes" {
+    const gpa = std.testing.allocator;
+
+    const win_path = try uriToPath(gpa, "file:///C:/Users/my%20repo/main.zig");
+    defer gpa.free(win_path);
+    try std.testing.expectEqualStrings("C:/Users/my repo/main.zig", win_path);
+
+    const encoded_colon = try uriToPath(gpa, "file:///c%3A/foo/bar.zig");
+    defer gpa.free(encoded_colon);
+    try std.testing.expectEqualStrings("c:/foo/bar.zig", encoded_colon);
+
+    const win_uri = try pathToUri(gpa, "C:\\Users\\my repo\\main.zig");
+    defer gpa.free(win_uri);
+    try std.testing.expectEqualStrings("file:///C:/Users/my%20repo/main.zig", win_uri);
+
+    // Malformed or truncated percent sequences are preserved literally without panicking.
+    const malformed = try uriToPath(gpa, "file:///tmp/a%ZZb%2/end%");
+    defer gpa.free(malformed);
+    try std.testing.expectEqualStrings("/tmp/a%ZZb%2/end%", malformed);
+}

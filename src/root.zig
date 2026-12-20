@@ -5,7 +5,7 @@
 //!   Features -> Transport, Workspace, BuildHost
 //!   Workspace -> uri, workspace/{store,sema,error_sets,layout} (zero JSON-RPC / Transport deps)
 //!   BuildHost -> std.zig.Client / Server + std.Build.Configuration (zero internal deps)
-//!   Transport -> JSON-RPC 2.0 + LSP wire types over std.Io.Reader / Writer (zero internal deps)
+//!   Transport -> JSON-RPC 2.0 + LSP wire types over std.Io.Reader / Writer (imports only uri)
 
 pub const Transport = @import("Transport.zig");
 pub const Workspace = @import("Workspace.zig");
