@@ -483,19 +483,12 @@ test "Features Wave 2: semanticTokensRange, selectionRange, documentLink, codeLe
     }
     try std.testing.expect(depth >= 4);
 
-    // 3. documentLink finds `@import("std")`, `@import("helper")`, and `@embedFile("data.txt")`
+    // 3. documentLink emits links for `@embedFile("data.txt")`, leaving `@import("...")` to `definition`
     const links = try documentLink(arena, &ws, id);
-    try std.testing.expectEqual(@as(usize, 3), links.len);
-    var saw_std_link = false;
-    var saw_helper_link = false;
-    var saw_embed_link = false;
-    for (links) |lnk| {
-        const t = lnk.target orelse continue;
-        if (std.mem.eql(u8, t, "file:///opt/zig/std/std.zig")) saw_std_link = true;
-        if (std.mem.eql(u8, t, "file:///tmp/helper.zig")) saw_helper_link = true;
-        if (std.mem.eql(u8, t, "file:///tmp/data.txt")) saw_embed_link = true;
-    }
-    try std.testing.expect(saw_std_link and saw_helper_link and saw_embed_link);
+    try std.testing.expectEqual(@as(usize, 1), links.len);
+    try std.testing.expectEqualStrings("file:///tmp/data.txt", links[0].target.?);
+    try std.testing.expectEqualStrings("/opt/zig/std/std.zig", (try ws.resolveImportPath(arena, id, "std", false)).?);
+    try std.testing.expectEqualStrings("/tmp/helper.zig", (try ws.resolveImportPath(arena, id, "helper", false)).?);
 
     // 4. codeLens emits runnable `zls.runTest` lens on `test "leaf math works"`
     const lenses = try codeLens(arena, &ws, id);
@@ -520,16 +513,16 @@ test "Features Wave 2: semanticTokensRange, selectionRange, documentLink, codeLe
     try std.testing.expectEqualStrings("leaf", outgoing[0].to.name);
     try std.testing.expectEqual(@as(usize, 2), outgoing[0].fromRanges.len);
 
-    // 6. Sibling-file `@import("` completion & `documentLink` match non-`build.zig` file-scoped edges
-    //    (and do NOT leak `build.zig`-only dep edges into sibling files!).
+    // 6. Sibling-file `@import("` completion & `resolveImportPath` match non-`build.zig` file-scoped edges
+    //    (and do NOT leak `build.zig`-only dep edges into sibling files; `@import` produces no `documentLink`).
     try ws.setModuleImportEdge("/proj/pkg_a/src/root.zig", "build_options", "/cache/pkg_a_opts.zig");
     try ws.setModuleImportEdge("/proj/pkg_b/src/root.zig", "build_options", "/cache/pkg_b_opts.zig");
     try ws.setModuleImportEdge("/proj/pkg_a/build.zig", "build_dep_only", "/deps/foo/build.zig");
 
     const sib_a = try ws.openDocument("file:///proj/pkg_a/src/foo.zig", 1, "const opts = @import(\"build_options\");\nconst x = @import(\"");
     const sib_links = try documentLink(arena, &ws, sib_a);
-    try std.testing.expectEqual(@as(usize, 1), sib_links.len);
-    try std.testing.expectEqualStrings("file:///cache/pkg_a_opts.zig", sib_links[0].target.?);
+    try std.testing.expectEqual(@as(usize, 0), sib_links.len);
+    try std.testing.expectEqualStrings("/cache/pkg_a_opts.zig", (try ws.resolveImportPath(arena, sib_a, "build_options", false)).?);
 
     const sib_comp = try completion(arena, &ws, sib_a, .{ .line = 1, .character = 19 }, .{});
     var saw_pkg_a_opts = false;

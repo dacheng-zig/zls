@@ -3990,7 +3990,7 @@ test "End-to-end LSP Wave 2: semanticTokens/range, selectionRange, documentLink,
     try appendFrame(&client_stream, gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
     try appendFrame(&client_stream, gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
     try appendFrame(&client_stream, gpa,
-        \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/w2.zig","languageId":"zig","version":1,"text":"const a = @import(\"other.zig\");\npub fn leaf(x: i32) i32 {\n    return x + 1;\n}\npub fn caller() i32 {\n    return leaf(5);\n}\ntest \"smoke\" {\n    _ = caller();\n}\n"}}}
+        \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/w2.zig","languageId":"zig","version":1,"text":"const a = @import(\"other.zig\"); const data = @embedFile(\"data.txt\");\npub fn leaf(x: i32) i32 {\n    return x + 1;\n}\npub fn caller() i32 {\n    return leaf(5);\n}\ntest \"smoke\" {\n    _ = caller();\n}\n"}}}
     );
     try appendFrame(&client_stream, gpa,
         \\{"jsonrpc":"2.0","id":2,"method":"textDocument/semanticTokens/range","params":{"textDocument":{"uri":"file:///tmp/w2.zig"},"range":{"start":{"line":1,"character":0},"end":{"line":3,"character":1}}}}
@@ -4057,7 +4057,9 @@ test "End-to-end LSP Wave 2: semanticTokens/range, selectionRange, documentLink,
         }
         if (std.mem.find(u8, msg, "\"id\":2") != null and std.mem.find(u8, msg, "\"data\":[1,") != null) saw_sem_range = true;
         if (std.mem.find(u8, msg, "\"id\":3") != null and std.mem.find(u8, msg, "\"parent\":") != null) saw_sel_range = true;
-        if (std.mem.find(u8, msg, "\"id\":4") != null and std.mem.find(u8, msg, "file:///tmp/other.zig") != null) saw_doc_link = true;
+        if (std.mem.find(u8, msg, "\"id\":4") != null and
+            std.mem.find(u8, msg, "file:///tmp/data.txt") != null and
+            std.mem.find(u8, msg, "file:///tmp/other.zig") == null) saw_doc_link = true;
         if (std.mem.find(u8, msg, "\"id\":5") != null and std.mem.find(u8, msg, "\"zls.runTest\"") != null) saw_code_lens = true;
         if (std.mem.find(u8, msg, "\"id\":6") != null and std.mem.find(u8, msg, "\"name\":\"leaf\"") != null) saw_prep_ch = true;
         if (std.mem.find(u8, msg, "\"id\":7") != null and std.mem.find(u8, msg, "\"name\":\"caller\"") != null) saw_incoming = true;

@@ -651,7 +651,9 @@ pub fn selectionRange(
 }
 
 // -----------------------------------------------------------------------------
-// Document Links (`@import("...")` & `@embedFile("...")`)
+// Document Links (`@embedFile("...")` & `.zon` `.path`)
+// Note: `@import("...")` navigation is handled by `definition` so editors do
+// not render permanent underlines on every import string.
 // -----------------------------------------------------------------------------
 
 pub fn documentLink(
@@ -705,9 +707,7 @@ pub fn documentLink(
         }
 
         const bname = tree.tokenSlice(tree.nodeMainToken(node));
-        const is_import = std.mem.eql(u8, bname, "@import");
-        const is_embed = !is_import and std.mem.eql(u8, bname, "@embedFile");
-        if (!is_import and !is_embed) continue;
+        if (!std.mem.eql(u8, bname, "@embedFile")) continue;
 
         const arg0 = tree.nodeData(node).opt_node_and_opt_node[0].unwrap() orelse continue;
         if (tree.nodeTag(arg0) != .string_literal) continue;
@@ -718,7 +718,7 @@ pub fn documentLink(
         if (spec.len == 0) continue;
 
         // Pure path resolution — zero disk file loading or workspace mutation on `documentLink`!
-        const target_uri: ?[]const u8 = if (try ws.resolveImportPath(arena, doc_id, spec, !is_import)) |resolved_path|
+        const target_uri: ?[]const u8 = if (try ws.resolveImportPath(arena, doc_id, spec, true)) |resolved_path|
             try Transport.pathToUri(arena, resolved_path)
         else
             null;

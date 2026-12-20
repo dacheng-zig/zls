@@ -2089,6 +2089,7 @@ const SessionImpl = struct {
 
                 try self.in_memory_modules.ensureUnusedCapacity(self.gpa, 1);
                 try seen_virtual_paths.put(arena, vpath, {});
+                self.materializeOptionsFile(vpath, contents);
                 self.in_memory_modules.appendAssumeCapacity(.{
                     .name = name_copy,
                     .virtual_path = vpath,
@@ -2119,6 +2120,7 @@ const SessionImpl = struct {
 
                 try self.in_memory_modules.ensureUnusedCapacity(self.gpa, 1);
                 try seen_virtual_paths.put(arena, vpath, {});
+                self.materializeOptionsFile(vpath, contents);
                 self.in_memory_modules.appendAssumeCapacity(.{
                     .name = name_copy,
                     .virtual_path = vpath,
@@ -2136,9 +2138,31 @@ const SessionImpl = struct {
         index: Configuration.GeneratedFileIndex,
         mod_name: []const u8,
     ) ![]u8 {
-        const fname = try gpa.print("{d}-{s}.zig", .{ @backingInt(index), mod_name });
+        const safe_name = try gpa.alloc(u8, mod_name.len);
+        defer gpa.free(safe_name);
+        for (mod_name, 0..) |c, i| {
+            safe_name[i] = if (std.ascii.isAlphanumeric(c) or c == '_' or c == '-') c else '_';
+        }
+        const fname = try gpa.print("{d}-{s}.zig", .{ @backingInt(index), safe_name });
         defer gpa.free(fname);
         return try std.Io.Dir.path.resolve(gpa, &.{ self.local_cache_dir, "bsp-options", fname });
+    }
+
+    /// Materializes `Step.Options.contents` into `<local_cache_dir>/bsp-options/`
+    /// so LSP clients opening `file://` targets from `definition`/`typeDefinition`
+    /// find a real on-disk file immediately on cold start (without running any build step).
+    /// Skips writing when identical bytes are already on disk; falls back to in-memory-only
+    /// mode if the cache directory is not writable.
+    fn materializeOptionsFile(self: *const SessionImpl, vpath: []const u8, contents: []const u8) void {
+        if (Io.Dir.cwd().readFileAlloc(self.io, vpath, self.gpa, .limited(16 * 1024 * 1024))) |existing| {
+            defer self.gpa.free(existing);
+            if (std.mem.eql(u8, existing, contents)) return;
+        } else |_| {}
+
+        if (std.Io.Dir.path.dirname(vpath)) |dir| {
+            Io.Dir.cwd().createDirPath(self.io, dir) catch return;
+        }
+        Io.Dir.cwd().writeFile(self.io, .{ .sub_path = vpath, .data = contents }) catch return;
     }
 
     fn recordPackage(
@@ -4244,11 +4268,16 @@ test "PersistentSession live BSP: cold-start Step.Options, available_options, bu
 
     try std.testing.expect(session.isConfigured());
 
-    // 1. Cold-start `Step.Options.contents` available BEFORE running any build step!
+    // 1. Cold-start `Step.Options.contents` available BEFORE running any build step,
+    //    AND materialized on disk so IDE clients can open `definition` `file://` targets!
     var saw_cold_opts = false;
     for (session.inMemoryModuleSlice()) |im| {
         if (std.mem.eql(u8, im.name, "build_options")) {
             try std.testing.expect(std.mem.find(u8, im.source, "pub const feature_x: bool = true;") != null);
+            try std.testing.expect(fileExists(io, im.virtual_path));
+            const disk_bytes = try Io.Dir.cwd().readFileAlloc(io, im.virtual_path, gpa, .limited(1024 * 1024));
+            defer gpa.free(disk_bytes);
+            try std.testing.expectEqualStrings(im.source, disk_bytes);
             saw_cold_opts = true;
         }
     }
