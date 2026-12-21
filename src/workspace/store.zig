@@ -310,12 +310,13 @@ pub const DeclKind = enum(u8) {
     type_opaque,
     import_alias,
     test_block,
+    comptime_block,
 
     /// Whether declarations of this kind participate in Zig lexical/container name lookup.
-    /// `test` / decltest (`test Foo {}`) blocks exist in the AST for outline, codeLens, and
-    /// call hierarchy, but are never addressable members or identifiers in Zig namespaces.
+    /// `test` / decltest (`test Foo {}`) and `comptime { ... }` blocks exist in the AST for
+    /// outline, codeLens, and call hierarchy, but are never addressable members or identifiers.
     pub fn isLookupable(self: DeclKind) bool {
-        return self != .test_block;
+        return self != .test_block and self != .comptime_block;
     }
 };
 
@@ -1546,6 +1547,9 @@ root_path: ?[]u8 = null,
 std_dir: ?[]u8 = null,
 /// Incremented on any document mutation or module-graph update.
 revision: u64 = 1,
+/// When `false`, cross-file import resolution only hits already-loaded in-memory documents
+/// and never performs synchronous disk I/O (used on latency-sensitive outline/symbol paths).
+allow_disk_load: bool = true,
 
 docs: std.ArrayList(*Document) = .empty,
 uri_to_id: std.StringHashMapUnmanaged(DocId) = .empty,
@@ -2599,6 +2603,7 @@ fn replaceDocumentSource(self: *Store, doc: *Document, text: []const u8) !void {
 /// active `TypeEnvId` handles and revision caches during cross-file type resolution.
 pub fn loadFileFromDisk(self: *Store, abs_path: []const u8) Allocator.Error!?DocId {
     if (self.path_to_id.get(abs_path)) |id| return id;
+    if (!self.allow_disk_load) return null;
     const io = self.io orelse return null;
 
     const bytes = Io.Dir.cwd().readFileAlloc(io, abs_path, self.gpa, .limited(16 * 1024 * 1024)) catch return null;
@@ -2906,12 +2911,25 @@ const IndexBuilder = struct {
                     }
                     if (cf.ast.tuple_like and parent_kind == .container_struct) {
                         self.markVisited(member);
+                        var body_scope: OptionalScope = .none;
+                        var indexed_type = false;
+                        if (cf.ast.type_expr.unwrap()) |te| {
+                            const te_tag = self.tree.nodeTag(te);
+                            if (isContainerDeclTag(te_tag)) {
+                                body_scope = (try self.indexContainerNode(scope, te)).toOptional();
+                                indexed_type = true;
+                            } else if (te_tag == .error_set_decl) {
+                                body_scope = (try self.indexErrorSetNode(scope, te)).toOptional();
+                                indexed_type = true;
+                            }
+                        }
                         if (tuple_idx < tuple_field_names.len) {
                             try self.addDecl(scope, .{
                                 .name = tuple_field_names[tuple_idx],
                                 .kind = .container_field,
                                 .is_pub = !self.isInsideTestScope(scope),
                                 .scope = scope,
+                                .body_scope = body_scope,
                                 .node = member,
                                 .name_token = cf.ast.main_token,
                                 .type_node = cf.ast.type_expr,
@@ -2919,11 +2937,34 @@ const IndexBuilder = struct {
                             });
                         }
                         tuple_idx += 1;
-                        if (cf.ast.type_expr.unwrap()) |te| try self.indexExpr(scope, te);
+                        if (!indexed_type) {
+                            if (cf.ast.type_expr.unwrap()) |te| try self.indexExpr(scope, te);
+                        }
                         if (cf.ast.value_expr.unwrap()) |ve| try self.indexExpr(scope, ve);
                         continue;
                     }
                 }
+            }
+            if (tag == .@"comptime") {
+                self.markVisited(member);
+                const body = self.tree.nodeData(member).node;
+                const before_scopes = self.scopes.items.len;
+                try self.indexExpr(scope, body);
+                const bscope: OptionalScope = if (self.scopes.items.len > before_scopes)
+                    @fromBackingInt(@as(u32, @intCast(before_scopes)))
+                else
+                    .none;
+                try self.addDecl(scope, .{
+                    .name = "comptime",
+                    .kind = .comptime_block,
+                    .is_pub = false,
+                    .scope = scope,
+                    .body_scope = bscope,
+                    .node = member,
+                    .name_token = self.tree.nodeMainToken(member),
+                    .init_node = body.toOptional(),
+                });
+                continue;
             }
             try self.indexNode(scope, member);
         }
@@ -3027,20 +3068,37 @@ const IndexBuilder = struct {
                         cf.convertToNonTupleLike(tree);
                     }
                     const name_tok = cf.ast.main_token;
+                    var indexed_type = false;
                     if (!cf.ast.tuple_like and tree.tokenTag(name_tok) == .identifier) {
                         const kind: DeclKind = if (parent_kind == .container_enum) .enum_field else .container_field;
+                        var body_scope: OptionalScope = .none;
+                        if (kind == .container_field) {
+                            if (cf.ast.type_expr.unwrap()) |t| {
+                                const t_tag = tree.nodeTag(t);
+                                if (isContainerDeclTag(t_tag)) {
+                                    body_scope = (try self.indexContainerNode(scope, t)).toOptional();
+                                    indexed_type = true;
+                                } else if (t_tag == .error_set_decl) {
+                                    body_scope = (try self.indexErrorSetNode(scope, t)).toOptional();
+                                    indexed_type = true;
+                                }
+                            }
+                        }
                         try self.addDecl(scope, .{
                             .name = stripQuotedIdent(tree.tokenSlice(name_tok)),
                             .kind = kind,
                             .is_pub = !self.isInsideTestScope(scope),
                             .scope = scope,
+                            .body_scope = body_scope,
                             .node = node,
                             .name_token = name_tok,
                             .type_node = cf.ast.type_expr,
                             .init_node = cf.ast.value_expr,
                         });
                     }
-                    if (cf.ast.type_expr.unwrap()) |t| try self.indexExpr(scope, t);
+                    if (!indexed_type) {
+                        if (cf.ast.type_expr.unwrap()) |t| try self.indexExpr(scope, t);
+                    }
                     if (cf.ast.value_expr.unwrap()) |v| try self.indexExpr(scope, v);
                 }
             },
@@ -3181,7 +3239,44 @@ const IndexBuilder = struct {
 
     fn indexContainerNode(self: *IndexBuilder, parent_scope: ScopeIndex, node: Ast.Node.Index) Allocator.Error!ScopeIndex {
         const tree = self.tree;
-        const span = self.nodeSpanBytes(node);
+        var span = self.nodeSpanBytes(node);
+        if (tree.errors.len > 0) {
+            const first_tok = tree.firstToken(node);
+            var lb_tok: ?Ast.TokenIndex = null;
+            var scan_lb = first_tok;
+            var steps: usize = 0;
+            while (scan_lb < tree.tokens.len and steps < 24) : ({
+                scan_lb += 1;
+                steps += 1;
+            }) {
+                if (tree.tokenTag(scan_lb) == .l_brace) {
+                    lb_tok = scan_lb;
+                    break;
+                }
+            }
+            if (lb_tok) |lbrace| {
+                var depth: i32 = 0;
+                var scan = lbrace;
+                var last_tok = lbrace;
+                while (scan < tree.tokens.len) : (scan += 1) {
+                    const tt = tree.tokenTag(scan);
+                    if (tt == .eof) break;
+                    last_tok = scan;
+                    if (tt == .l_brace) {
+                        depth += 1;
+                    } else if (tt == .r_brace) {
+                        depth -= 1;
+                        if (depth == 0) break;
+                    }
+                }
+                const parent_end = self.scopes.items[@backingInt(parent_scope)].end_byte;
+                const recovered_end = @min(
+                    tree.tokenStart(last_tok) + @as(u32, @intCast(tree.tokenSlice(last_tok).len)),
+                    parent_end,
+                );
+                if (recovered_end > span.end) span.end = recovered_end;
+            }
+        }
         const cscope = try self.pushScope(.{
             .parent = parent_scope.toOptional(),
             .kind = containerKindFromToken(tree, node),

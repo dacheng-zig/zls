@@ -314,6 +314,14 @@ pub fn isDeclTypeOrNamespace(self: *Workspace, doc_id: DocId, decl_idx: DeclInde
     return try sema_mod.isDeclTypeOrNamespace(&self.store, doc_id, index.decls[@backingInt(decl_idx)], 0);
 }
 
+/// Temporarily enables/disables synchronous disk I/O during cross-file import resolution,
+/// returning the previous setting so callers can restore it with `defer`.
+pub fn setAllowDiskLoad(self: *Workspace, allow: bool) bool {
+    const prev = self.store.allow_disk_load;
+    self.store.allow_disk_load = allow;
+    return prev;
+}
+
 pub fn resolveTypeTarget(self: *Workspace, ty: ResolvedType) Allocator.Error!?CursorTarget {
     return try sema_mod.resolveTypeTarget(&self.store, ty);
 }

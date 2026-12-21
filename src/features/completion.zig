@@ -225,7 +225,7 @@ pub fn completion(
                 const is_value_recv = recv_info.kind == .value or is_zon;
 
                 for (decls, 0..) |decl, local_idx| {
-                    if (decl.kind == .test_block) continue;
+                    if (!decl.kind.isLookupable()) continue;
                     // Cross-file visibility: hide private non-field declarations from other files.
                     if (is_cross_file and !decl.is_pub and decl.kind != .container_field and decl.kind != .enum_field) {
                         continue;
@@ -237,7 +237,7 @@ pub fn completion(
                         switch (decl.kind) {
                             .container_field => {},
                             .function => {
-                                if (!isInstanceMethod(ttree, tidx, tdoc, target.scope, decl)) continue;
+                                if (!common.isInstanceMethod(ttree, tidx, tdoc, target.scope, decl)) continue;
                             },
                             else => continue,
                         }
@@ -261,7 +261,7 @@ pub fn completion(
                         ttree,
                         decl,
                         tscope.decls_start + @as(u32, @intCast(local_idx)),
-                        if (decl.kind == .function and is_value_recv) .method else declKindToCompletionKind(decl.kind),
+                        declToCompletionKind(tdoc, ttree, tidx, target.scope, decl),
                         '0',
                         true,
                         is_value_recv,
@@ -298,7 +298,7 @@ pub fn completion(
 
             for (decls, 0..) |decl, local_idx| {
                 const is_value_decl_lit = (decl.kind == .constant or decl.kind == .variable or
-                    (decl.kind == .function and !isInstanceMethod(ttree, tidx, tdoc, enum_target.scope, decl))) and
+                    (decl.kind == .function and !common.isInstanceMethod(ttree, tidx, tdoc, enum_target.scope, decl))) and
                     (!is_cross_file or decl.is_pub);
                 const include = switch (enum_target.kind) {
                     .enum_or_union => (decl.kind == .enum_field or decl.kind == .container_field) or
@@ -307,7 +307,7 @@ pub fn completion(
                     .field_enum => decl.kind == .container_field,
                     .decl_enum => decl.kind != .container_field and
                         decl.kind != .enum_field and
-                        decl.kind != .test_block and
+                        decl.kind.isLookupable() and
                         (!is_cross_file or decl.is_pub),
                 };
                 if (!include) continue;
@@ -336,7 +336,7 @@ pub fn completion(
                     ttree,
                     decl,
                     tscope.decls_start + @as(u32, @intCast(local_idx)),
-                    if (is_enum_tag) .enum_member else declKindToCompletionKind(decl.kind),
+                    if (is_enum_tag) .enum_member else declToCompletionKind(tdoc, ttree, tidx, enum_target.scope, decl),
                     if (enum_target.kind == .enum_or_union and !is_enum_tag) '1' else '0',
                     !is_enum_tag,
                     false,
@@ -358,7 +358,7 @@ pub fn completion(
         };
         const decls = index.scopeDecls(sidx);
         for (decls, 0..) |decl, local_idx| {
-            if (decl.kind == .test_block or decl.kind == .container_field or decl.kind == .enum_field) continue;
+            if (!decl.kind.isLookupable() or decl.kind == .container_field or decl.kind == .enum_field) continue;
             if (ctx.prefix.len > 0 and !std.ascii.startsWithIgnoreCase(decl.name, ctx.prefix)) continue;
             if (seen.contains(decl.name)) continue;
             try seen.put(arena, decl.name, {});
@@ -393,7 +393,7 @@ pub fn completion(
 
             try items.append(arena, .{
                 .label = decl.name,
-                .kind = declKindToCompletionKind(decl.kind),
+                .kind = declToCompletionKind(doc, tree, index, sidx, decl),
                 .detail = try common.formatDeclSignature(arena, tree, decl),
                 .sortText = try arena.print("{c}_{s}", .{ rank, decl.name }),
                 .filterText = decl.name,
@@ -458,102 +458,6 @@ pub fn completion(
     }
 
     return .{ .items = items.items };
-}
-
-/// Returns true if `decl` is an instance method on container `tscope` (i.e. its first parameter
-/// accepts `Self` / `@This()` / the owning container type / `anytype` named `self` or `_`).
-fn isInstanceMethod(
-    ttree: *const Ast,
-    tidx: *const Workspace.DocumentIndex,
-    tdoc: *const Workspace.Document,
-    tscope: Workspace.ScopeIndex,
-    decl: Workspace.Decl,
-) bool {
-    var pbuf: [1]Ast.Node.Index = undefined;
-    const proto = Workspace.declFnProto(ttree, decl, &pbuf) orelse return false;
-    var it = proto.iterate(ttree);
-    const first_param = it.next() orelse return false;
-
-    const param_name: ?[]const u8 = if (first_param.name_token) |nt| ttree.tokenSlice(nt) else null;
-
-    // `anytype` receiver (e.g. `self: anytype`, `_: anytype` on generic mixins/scopes).
-    if (first_param.type_expr == null and first_param.anytype_ellipsis3 != null) {
-        if (param_name) |pn| {
-            return std.mem.eql(u8, pn, "self") or std.mem.eql(u8, pn, "_");
-        }
-        return false;
-    }
-
-    const raw_te = first_param.type_expr orelse return false;
-    // Unwrap single-item pointer (`*T`, `*const T`, `*align(N) T`, etc.) — slices/multi-ptrs are not receivers.
-    const te = if (ttree.fullPtrType(raw_te)) |pt|
-        (if (pt.size == .one) pt.ast.child_type else return false)
-    else
-        raw_te;
-
-    switch (ttree.nodeTag(te)) {
-        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
-            return std.mem.eql(u8, ttree.tokenSlice(ttree.nodeMainToken(te)), "@This");
-        },
-        .identifier => {
-            const type_ident = ttree.tokenSlice(ttree.nodeMainToken(te));
-            // 1. Matches the container's owning declaration name (e.g. `UserRepository`, `Session`, `Response`).
-            if (Workspace.findDeclOwningScope(tidx, tscope)) |oidx| {
-                if (std.mem.eql(u8, type_ident, tidx.decls[@backingInt(oidx)].name)) return true;
-            }
-            // 2. Matches a `const Self = @This();` (or any `@This()` alias) inside `tscope`.
-            if (Workspace.lookupMember(tidx, tscope, type_ident)) |alias_idx| {
-                const ad = tidx.decls[@backingInt(alias_idx)];
-                if (ad.kind == .constant) {
-                    if (ad.init_node.unwrap()) |init_n| {
-                        switch (ttree.nodeTag(init_n)) {
-                            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
-                                if (std.mem.eql(u8, ttree.tokenSlice(ttree.nodeMainToken(init_n)), "@This")) return true;
-                            },
-                            else => {},
-                        }
-                    }
-                }
-            }
-            // 3. File-as-struct (`tscope == .root`, e.g. `Allocator.zig`, `Io.zig`, `Workspace.zig`).
-            if (tscope == .root) {
-                const base = std.Io.Dir.path.basename(tdoc.path);
-                if (std.mem.endsWith(u8, base, ".zig")) {
-                    const stem = base[0 .. base.len - ".zig".len];
-                    if (std.mem.eql(u8, type_ident, stem)) return true;
-                }
-            }
-            // 4. Conventional `"Self"` or explicit `self: <non-primitive>` receiver alias.
-            if (std.mem.eql(u8, type_ident, "Self")) return true;
-            if (param_name) |pn| {
-                if (std.mem.eql(u8, pn, "self") and !std.zig.primitives.isPrimitive(type_ident)) {
-                    // Guard against static helper taking an unrelated type named `self` unless in file-root.
-                    if (tscope == .root) return true;
-                }
-            }
-            return false;
-        },
-        .call_one, .call_one_comma, .call, .call_comma => {
-            // Generic struct method taking `self: *Box(T)` where enclosing fn is `fn Box(...) type`.
-            var cbuf: [1]Ast.Node.Index = undefined;
-            const call = ttree.fullCall(&cbuf, te) orelse return false;
-            const ctok = ttree.lastToken(call.ast.fn_expr);
-            if (ttree.tokenTag(ctok) != .identifier) return false;
-            const cname = ttree.tokenSlice(ctok);
-            var cur: ?Workspace.ScopeIndex = tidx.scopes[@backingInt(tscope)].parent.unwrap();
-            while (cur) |sidx| {
-                if (tidx.scopes[@backingInt(sidx)].kind == .function) {
-                    if (Workspace.findDeclOwningScope(tidx, sidx)) |oidx| {
-                        if (std.mem.eql(u8, cname, tidx.decls[@backingInt(oidx)].name)) return true;
-                    }
-                    break;
-                }
-                cur = tidx.scopes[@backingInt(sidx)].parent.unwrap();
-            }
-            return false;
-        },
-        else => return false,
-    }
 }
 
 fn appendDotDeclCompletionItem(
@@ -994,6 +898,23 @@ fn appendErrorCompletionItem(
     });
 }
 
+fn declToCompletionKind(
+    doc: *const Workspace.Document,
+    tree: *const Ast,
+    index: *const Workspace.DocumentIndex,
+    scope_idx: Workspace.ScopeIndex,
+    decl: Workspace.Decl,
+) Transport.CompletionItemKind {
+    if (decl.kind == .function) {
+        return if (common.isInstanceMethod(tree, index, doc, scope_idx, decl)) .method else .function;
+    }
+    if (common.isErrorSetDecl(index, decl)) return .@"enum";
+    if (decl.kind == .type_union) {
+        return if (common.isTaggedUnionDecl(tree, decl)) .@"enum" else .@"struct";
+    }
+    return declKindToCompletionKind(decl.kind);
+}
+
 fn declKindToCompletionKind(kind: Workspace.DeclKind) Transport.CompletionItemKind {
     return switch (kind) {
         .function => .function,
@@ -1001,11 +922,10 @@ fn declKindToCompletionKind(kind: Workspace.DeclKind) Transport.CompletionItemKi
         .variable, .parameter, .capture => .variable,
         .container_field => .field,
         .enum_field => .enum_member,
-        .type_struct, .type_opaque => .@"struct",
+        .type_struct, .type_opaque, .type_union => .@"struct",
         .type_enum => .@"enum",
-        .type_union => .interface,
         .import_alias => .module,
-        .test_block => .event,
+        .test_block, .comptime_block => .function,
     };
 }
 
@@ -1757,4 +1677,51 @@ test "features.completion: cross-file visibility, value-vs-type filtering, no le
             try std.testing.expect(!std.mem.eql(u8, it.label, "defaultMode"));
         }
     }
+}
+
+test "features.completion: type-receiver and lexical completions align method vs function kinds" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const src =
+        \\pub const Conn = struct {
+        \\    fd: i32,
+        \\    pub fn init(fd: i32) Conn { return .{ .fd = fd }; }
+        \\    pub fn close(self: *Conn) void {
+        \\        _ = self;
+        \\        clo
+        \\    }
+        \\};
+        \\pub fn use() void {
+        \\    _ = Conn.
+        \\}
+    ;
+    const doc_id = try ws.openDocument("file:///tmp/comp_method_kind.zig", 1, src);
+    const doc = ws.getDoc(doc_id);
+
+    // 1. Type-receiver `Conn.` reports `close` as `.method` and `init` as `.function`.
+    const type_off: u32 = @intCast(std.mem.find(u8, src, "Conn.\n").? + "Conn.".len);
+    const type_comp = try completion(arena, &ws, doc_id, doc.line_index.byteOffsetToPosition(src, type_off), .{});
+    var type_close_kind: ?Transport.CompletionItemKind = null;
+    var type_init_kind: ?Transport.CompletionItemKind = null;
+    for (type_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "close")) type_close_kind = it.kind;
+        if (std.mem.eql(u8, it.label, "init")) type_init_kind = it.kind;
+    }
+    try std.testing.expectEqual(Transport.CompletionItemKind.method, type_close_kind.?);
+    try std.testing.expectEqual(Transport.CompletionItemKind.function, type_init_kind.?);
+
+    // 2. Lexical completion inside `Conn` also reports `close` as `.method`.
+    const lex_off: u32 = @intCast(std.mem.find(u8, src, "        clo\n").? + "        clo".len);
+    const lex_comp = try completion(arena, &ws, doc_id, doc.line_index.byteOffsetToPosition(src, lex_off), .{});
+    var lex_close_kind: ?Transport.CompletionItemKind = null;
+    for (lex_comp.items) |it| {
+        if (std.mem.eql(u8, it.label, "close")) lex_close_kind = it.kind;
+    }
+    try std.testing.expectEqual(Transport.CompletionItemKind.method, lex_close_kind.?);
 }

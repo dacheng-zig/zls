@@ -80,9 +80,15 @@ lib_dir: ?[]u8 = null,
 global_cache_dir: ?[]u8 = null,
 lifecycle: Lifecycle = .uninitialized,
 client_snippet_support: bool = false,
+client_definition_link_support: bool = false,
+client_declaration_link_support: bool = false,
+client_type_definition_link_support: bool = false,
 client_pull_diagnostics: bool = false,
 client_diag_refresh_support: bool = false,
 client_work_done_progress: bool = false,
+client_hierarchical_document_symbol: bool = false,
+client_document_symbol_kinds_mask: u32 = Features.lsp_baseline_symbol_kind_mask,
+client_document_symbol_deprecated_tag: bool = false,
 bsp_gen: u64 = 0,
 config_epoch: u64 = 1,
 next_server_req_id: i64 = 1,
@@ -707,13 +713,43 @@ fn dispatch(self: *Server, arena: Allocator, obj: std.json.ObjectMap, req_id: ?T
         return;
     }
     if (std.mem.eql(u8, method, "textDocument/definition") or std.mem.eql(u8, method, "textDocument/declaration")) {
-        const dp = (try self.requireDocPos(id, params, null)) orelse return;
-        try self.transport.writeResponse(id, try Features.definition(&self.workspace, dp.doc_id, dp.pos));
+        const want_link = if (std.mem.eql(u8, method, "textDocument/definition"))
+            self.client_definition_link_support
+        else
+            self.client_declaration_link_support;
+        if (want_link) {
+            const dp = (try self.requireDocPos(id, params, &[_]Transport.LocationLink{})) orelse return;
+            if (try Features.definitionLink(&self.workspace, dp.doc_id, dp.pos)) |link| {
+                try self.transport.writeResponse(id, &[_]Transport.LocationLink{link});
+            } else {
+                try self.transport.writeResponse(id, &[_]Transport.LocationLink{});
+            }
+        } else {
+            const dp = (try self.requireDocPos(id, params, &[_]Transport.Location{})) orelse return;
+            if (try Features.definition(&self.workspace, dp.doc_id, dp.pos)) |loc| {
+                try self.transport.writeResponse(id, &[_]Transport.Location{loc});
+            } else {
+                try self.transport.writeResponse(id, &[_]Transport.Location{});
+            }
+        }
         return;
     }
     if (std.mem.eql(u8, method, "textDocument/typeDefinition")) {
-        const dp = (try self.requireDocPos(id, params, null)) orelse return;
-        try self.transport.writeResponse(id, try Features.typeDefinition(&self.workspace, dp.doc_id, dp.pos));
+        if (self.client_type_definition_link_support) {
+            const dp = (try self.requireDocPos(id, params, &[_]Transport.LocationLink{})) orelse return;
+            if (try Features.typeDefinitionLink(&self.workspace, dp.doc_id, dp.pos)) |link| {
+                try self.transport.writeResponse(id, &[_]Transport.LocationLink{link});
+            } else {
+                try self.transport.writeResponse(id, &[_]Transport.LocationLink{});
+            }
+        } else {
+            const dp = (try self.requireDocPos(id, params, &[_]Transport.Location{})) orelse return;
+            if (try Features.typeDefinition(&self.workspace, dp.doc_id, dp.pos)) |loc| {
+                try self.transport.writeResponse(id, &[_]Transport.Location{loc});
+            } else {
+                try self.transport.writeResponse(id, &[_]Transport.Location{});
+            }
+        }
         return;
     }
     if (std.mem.eql(u8, method, "textDocument/completion")) {
@@ -760,7 +796,15 @@ fn dispatch(self: *Server, arena: Allocator, obj: std.json.ObjectMap, req_id: ?T
     }
     if (std.mem.eql(u8, method, "textDocument/documentSymbol")) {
         const doc_id = (try self.requireDoc(id, params, &[_]Transport.DocumentSymbol{})) orelse return;
-        try self.transport.writeResponse(id, try Features.documentSymbols(arena, &self.workspace, doc_id));
+        const sym_opts: Features.DocumentSymbolOptions = .{
+            .supported_kinds_mask = self.client_document_symbol_kinds_mask,
+            .support_deprecated_tag = self.client_document_symbol_deprecated_tag,
+        };
+        if (self.client_hierarchical_document_symbol) {
+            try self.transport.writeResponse(id, try Features.documentSymbolsWithOptions(arena, &self.workspace, doc_id, sym_opts));
+        } else {
+            try self.transport.writeResponse(id, try Features.documentSymbolsFlat(arena, &self.workspace, doc_id, sym_opts));
+        }
         return;
     }
     if (std.mem.eql(u8, method, "workspace/symbol")) {
@@ -918,9 +962,39 @@ fn handleInitialize(self: *Server, arena: Allocator, req_id: ?Transport.RequestI
             }
             // Negotiate client `snippetSupport`, pull-diagnostics, refreshSupport, and workDoneProgress.
             self.client_snippet_support = jsonBoolPath(p, &.{ "capabilities", "textDocument", "completion", "completionItem", "snippetSupport" }) orelse false;
+            self.client_definition_link_support = jsonBoolPath(p, &.{ "capabilities", "textDocument", "definition", "linkSupport" }) orelse false;
+            self.client_declaration_link_support = jsonBoolPath(p, &.{ "capabilities", "textDocument", "declaration", "linkSupport" }) orelse false;
+            self.client_type_definition_link_support = jsonBoolPath(p, &.{ "capabilities", "textDocument", "typeDefinition", "linkSupport" }) orelse false;
             self.client_pull_diagnostics = if (jsonGetPath(p, &.{ "capabilities", "textDocument", "diagnostic" })) |d| d == .object else false;
             self.client_diag_refresh_support = jsonBoolPath(p, &.{ "capabilities", "workspace", "diagnostics", "refreshSupport" }) orelse false;
             self.client_work_done_progress = jsonBoolPath(p, &.{ "capabilities", "window", "workDoneProgress" }) orelse false;
+            self.client_hierarchical_document_symbol = jsonBoolPath(p, &.{ "capabilities", "textDocument", "documentSymbol", "hierarchicalDocumentSymbolSupport" }) orelse false;
+            self.client_document_symbol_kinds_mask = blk: {
+                if (jsonGetPath(p, &.{ "capabilities", "textDocument", "documentSymbol", "symbolKind", "valueSet" })) |vs| {
+                    if (vs == .array) {
+                        var mask: u32 = 0;
+                        for (vs.array.items) |item| {
+                            if (item == .integer and item.integer >= 1 and item.integer <= 26) {
+                                mask |= @as(u32, 1) << @intCast(item.integer);
+                            }
+                        }
+                        break :blk if (mask != 0) mask else Features.lsp_baseline_symbol_kind_mask;
+                    }
+                }
+                break :blk Features.lsp_baseline_symbol_kind_mask;
+            };
+            self.client_document_symbol_deprecated_tag = blk: {
+                if (jsonGetPath(p, &.{ "capabilities", "textDocument", "documentSymbol", "tagSupport", "valueSet" })) |vs| {
+                    if (vs == .array) {
+                        for (vs.array.items) |item| {
+                            if (item == .integer and item.integer == @backingInt(Transport.SymbolTag.deprecated)) {
+                                break :blk true;
+                            }
+                        }
+                    }
+                }
+                break :blk false;
+            };
             // Apply optional `initializationOptions` into lean `Server.Config`.
             if (p.object.get("initializationOptions")) |init_opts| {
                 const cfg_chg = try self.applyConfigJson(init_opts);
@@ -2321,8 +2395,8 @@ test "Server LSP JSON-RPC dispatch & wire contracts across all methods" {
     try std.testing.expect(sess.responseById(7).?.get("result").?.array.items.len >= 2);
     try std.testing.expect(sess.responseById(8).?.get("result").?.array.items.len >= 2);
     try std.testing.expectEqualStrings("source.organizeImports", sess.responseById(9).?.get("result").?.array.items[0].object.get("kind").?.string);
-    try std.testing.expectEqual(@as(i64, 5), sess.responseById(10).?.get("result").?.object.get("range").?.object.get("start").?.object.get("line").?.integer);
-    try std.testing.expectEqual(@as(i64, 9), sess.responseById(11).?.get("result").?.object.get("range").?.object.get("start").?.object.get("line").?.integer);
+    try std.testing.expectEqual(@as(i64, 5), sess.responseById(10).?.get("result").?.array.items[0].object.get("range").?.object.get("start").?.object.get("line").?.integer);
+    try std.testing.expectEqual(@as(i64, 9), sess.responseById(11).?.get("result").?.array.items[0].object.get("range").?.object.get("start").?.object.get("line").?.integer);
     try std.testing.expect(sess.responseById(12).?.get("result").?.object.get("data").?.array.items.len >= 10);
     try std.testing.expectEqual(@as(i64, 9), sess.responseById(13).?.get("result").?.object.get("data").?.array.items[0].integer);
     try std.testing.expect(sess.responseById(14).?.get("result").?.array.items[0].object.get("parent") != null);
@@ -3232,4 +3306,121 @@ test "Server workspace management: didChangeWatchedFiles reload, multi-root work
     srv.transport.in = &rem_r;
     try srv.run();
     try std.testing.expectEqual(@as(usize, 1), srv.workspace_folders.items.len);
+}
+
+test "Server: definition/declaration/typeDefinition honor linkSupport with LocationLink[] and always return arrays" {
+    const gpa = std.testing.allocator;
+    var sess = LspTestSession.init(gpa);
+    defer sess.deinit();
+
+    try sess.sendRaw(
+        \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///tmp","capabilities":{"textDocument":{"definition":{"linkSupport":true},"declaration":{"linkSupport":false},"typeDefinition":{"linkSupport":true}}}}}
+    );
+    try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try sess.sendRaw(
+        \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///tmp/links.zig","languageId":"zig","version":1,"text":"pub const Box = struct {\n    v: i32,\n};\npub fn make() Box {\n    const b: Box = .{ .v = 1 };\n    return b;\n}\n"}}}
+    );
+    // id=2: definition with linkSupport=true on `Box` return type (line 3, char 15) -> LocationLink[]
+    try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/links.zig\"},\"position\":{\"line\":3,\"character\":15}}}");
+    // id=3: declaration with linkSupport=false on `Box` return type -> Location[]
+    try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/declaration\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/links.zig\"},\"position\":{\"line\":3,\"character\":15}}}");
+    // id=4: typeDefinition with linkSupport=true on `b` (line 5, char 11) -> LocationLink[]
+    try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/typeDefinition\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/links.zig\"},\"position\":{\"line\":5,\"character\":11}}}");
+    // id=5: unresolved position -> empty JSON array []
+    try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/links.zig\"},\"position\":{\"line\":1,\"character\":0}}}");
+    try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"shutdown\",\"params\":null}");
+    try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+    try sess.run(null, .{ .enable_bsp_on_save = false });
+    try std.testing.expectEqual(@as(u8, 0), sess.exit_code);
+
+    const def_links = sess.responseById(2).?.get("result").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), def_links.len);
+    const link = def_links[0].object;
+    try std.testing.expectEqualStrings("file:///tmp/links.zig", link.get("targetUri").?.string);
+    try std.testing.expectEqual(@as(i64, 3), link.get("originSelectionRange").?.object.get("start").?.object.get("line").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), link.get("targetRange").?.object.get("start").?.object.get("line").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), link.get("targetRange").?.object.get("end").?.object.get("line").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), link.get("targetSelectionRange").?.object.get("start").?.object.get("line").?.integer);
+    try std.testing.expectEqual(@as(i64, 10), link.get("targetSelectionRange").?.object.get("start").?.object.get("character").?.integer);
+
+    const decl_locs = sess.responseById(3).?.get("result").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), decl_locs.len);
+    try std.testing.expectEqualStrings("file:///tmp/links.zig", decl_locs[0].object.get("uri").?.string);
+    try std.testing.expectEqual(@as(i64, 0), decl_locs[0].object.get("range").?.object.get("start").?.object.get("line").?.integer);
+
+    const tdef_links = sess.responseById(4).?.get("result").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), tdef_links.len);
+    try std.testing.expectEqual(@as(i64, 5), tdef_links[0].object.get("originSelectionRange").?.object.get("start").?.object.get("line").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), tdef_links[0].object.get("targetSelectionRange").?.object.get("start").?.object.get("line").?.integer);
+
+    try std.testing.expectEqual(@as(usize, 0), sess.responseById(5).?.get("result").?.array.items.len);
+}
+
+test "Server: textDocument/documentSymbol negotiates hierarchicalDocumentSymbolSupport, symbolKind.valueSet, and tagSupport" {
+    const gpa = std.testing.allocator;
+    const sample_text =
+        \\const std = @import(\"std\");\npub const Box = struct {\n    v: i32,\n};\n/// Deprecated: use Box.\npub fn old() void {}\n
+    ;
+
+    // 1. Modern client (VS Code / CLion): hierarchical=true, full valueSet (1..26), tagSupport=[1].
+    {
+        var sess = LspTestSession.init(gpa);
+        defer sess.deinit();
+
+        try sess.sendRaw(
+            \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///tmp","capabilities":{"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":true,"symbolKind":{"valueSet":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26]},"tagSupport":{"valueSet":[1]}}}}}}
+        );
+        try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+        try sess.sendRaw(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/cap.zig\",\"languageId\":\"zig\",\"version\":1,\"text\":\"" ++ sample_text ++ "\"}}}",
+        );
+        try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/cap.zig\"}}}");
+        try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}");
+        try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+        try sess.run(null, .{ .enable_bsp_on_save = false });
+        try std.testing.expectEqual(@as(u8, 0), sess.exit_code);
+
+        const items = sess.responseById(2).?.get("result").?.array.items;
+        try std.testing.expectEqual(@as(usize, 3), items.len);
+        // `std` -> Package (4)
+        try std.testing.expectEqual(@as(i64, 4), items[0].object.get("kind").?.integer);
+        // `Box` -> Struct (23) with nested child `v`
+        try std.testing.expectEqual(@as(i64, 23), items[1].object.get("kind").?.integer);
+        try std.testing.expectEqualStrings("v", items[1].object.get("children").?.array.items[0].object.get("name").?.string);
+        // `old` -> Deprecated tag [1]
+        try std.testing.expectEqual(@as(i64, 1), items[2].object.get("tags").?.array.items[0].integer);
+    }
+
+    // 2. Legacy client: hierarchical=false, omitted symbolKind.valueSet (baseline 1..18), no tagSupport.
+    {
+        var sess = LspTestSession.init(gpa);
+        defer sess.deinit();
+
+        try sess.sendRaw(
+            \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":"file:///tmp","capabilities":{"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":false}}}}}
+        );
+        try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+        try sess.sendRaw(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/cap_flat.zig\",\"languageId\":\"zig\",\"version\":1,\"text\":\"" ++ sample_text ++ "\"}}}",
+        );
+        try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/cap_flat.zig\"}}}");
+        try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":null}");
+        try sess.sendRaw("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
+
+        try sess.run(null, .{ .enable_bsp_on_save = false });
+        try std.testing.expectEqual(@as(u8, 0), sess.exit_code);
+
+        const items = sess.responseById(2).?.get("result").?.array.items;
+        // Flat SymbolInformation[]: `std`, `Box`, `v` (with containerName="Box"), `old`
+        try std.testing.expectEqual(@as(usize, 4), items.len);
+        // `Box` downgraded from Struct (23) -> Class (5) under baseline 1..18
+        try std.testing.expectEqual(@as(i64, 5), items[1].object.get("kind").?.integer);
+        try std.testing.expect(items[1].object.get("location") != null);
+        try std.testing.expectEqualStrings("v", items[2].object.get("name").?.string);
+        try std.testing.expectEqualStrings("Box", items[2].object.get("containerName").?.string);
+        // No `tags` when client doesn't advertise `tagSupport`
+        try std.testing.expect(items[3].object.get("tags") == null);
+    }
 }

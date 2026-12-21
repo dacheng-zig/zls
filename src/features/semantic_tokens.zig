@@ -390,7 +390,7 @@ fn classifyDeclUncached(
         .variable => .{ .kind = .variable, .modifiers = def_lib },
         .capture => .{ .kind = .variable, .modifiers = ro | def_lib },
         .constant => try classifyConstantDecl(ws, doc_id, tree, decl_idx, decl),
-        .test_block => .{ .kind = .function, .modifiers = def_lib },
+        .test_block, .comptime_block => .{ .kind = .function, .modifiers = def_lib },
     };
 }
 

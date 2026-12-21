@@ -518,7 +518,7 @@ fn computeContainerLayout(
 
             for (decls) |d| {
                 if (d.kind != .container_field) {
-                    if (d.kind != .test_block) non_field_decls += 1;
+                    if (d.kind.isLookupable()) non_field_decls += 1;
                     continue;
                 }
                 var explicit_align: u64 = 1;

@@ -1894,10 +1894,10 @@ pub fn lookupMemberForEnumTarget(index: *const DocumentIndex, target: ExpectedEn
     for (decls, 0..) |d, off| {
         if (!std.mem.eql(u8, d.name, name)) continue;
         const ok = switch (target.kind) {
-            .enum_or_union => d.kind != .test_block,
-            .container_decl => d.kind != .container_field and d.kind != .enum_field and d.kind != .test_block,
+            .enum_or_union => d.kind.isLookupable(),
+            .container_decl => d.kind != .container_field and d.kind != .enum_field and d.kind.isLookupable(),
             .field_enum => d.kind == .container_field,
-            .decl_enum => d.kind != .container_field and d.kind != .enum_field and d.kind != .test_block,
+            .decl_enum => d.kind != .container_field and d.kind != .enum_field and d.kind.isLookupable(),
         };
         if (ok) return @fromBackingInt(sc.decls_start + @as(u32, @intCast(off)));
     }

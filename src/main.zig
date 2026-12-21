@@ -2,7 +2,7 @@
 //!
 //! Modes:
 //!   zls [--config-path <file>] Run LSP server over stdio
-//!   zls --version              Print zls and discovered Zig version
+//!   zls --version              Print zls version (SemVer)
 //!   zls --check [dir]          Inspect Zig 0.17 BSP build graph & run check diagnostics
 //!   zls --test [dir]           Run project tests natively via Zig 0.17 BSP
 //!   zls --watch [dir]          Stream live Zig 0.17 BSP incremental rebuilds (`watch: true`)
@@ -124,7 +124,7 @@ pub fn main(init: std.process.Init) !u8 {
     switch (parseCliArgs(cli_args)) {
         .ok => |cmd| switch (cmd) {
             .version => {
-                try runVersion(gpa, io);
+                try runVersion(io);
                 return 0;
             },
             .help => {
@@ -217,16 +217,14 @@ fn runLspServer(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: Io, flags:
     return server.exitCode();
 }
 
-fn runVersion(gpa: std.mem.Allocator, io: Io) !void {
-    var stdout_buf: [1024]u8 = undefined;
+fn writeVersion(w: *Io.Writer) !void {
+    try w.print("{s}\n", .{zls.version});
+}
+
+fn runVersion(io: Io) !void {
+    var stdout_buf: [256]u8 = undefined;
     var w = Io.File.stdout().writer(io, &stdout_buf);
-    if (zls.BuildHost.discoverZigEnv(gpa, io, null)) |env_val| {
-        var env = env_val;
-        defer env.deinit(gpa);
-        try w.interface.print("zls {s} (zig {s}, std: {s})\n", .{ zls.version, env.version, env.std_dir });
-    } else |_| {
-        try w.interface.print("zls {s}\n", .{zls.version});
-    }
+    try writeVersion(&w.interface);
     try w.interface.flush();
 }
 
@@ -236,7 +234,7 @@ fn printUsage(io: Io) !void {
         \\
         \\Usage:
         \\  zls [--config-path <file>]  Start LSP server over stdio (accepts --log-level, --log-file, --enable-debug-log)
-        \\  zls --version               Show zls & discovered Zig toolchain versions
+        \\  zls --version               Print zls version (SemVer)
         \\  zls --check [dir]     Connect via Zig 0.17 BSP (--listen=-), print module graph & diagnostics
         \\  zls --test [dir]      Run project tests natively via Zig 0.17 BSP (exit 0 pass / 1 fail)
         \\  zls --watch [dir]     Stream live incremental rebuilds via Zig 0.17 BSP watch mode
@@ -766,6 +764,21 @@ test "parseCliArgs dispatches all subcommands, LSP flags, and error cases" {
     }
 
     try std.testing.expectEqualStrings("--nope", parseCliArgs(&.{"--nope"}).unknown_arg);
+}
+
+test "writeVersion emits a single-line valid SemVer string" {
+    const gpa = std.testing.allocator;
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    try writeVersion(&out.writer);
+    const raw = out.written();
+    try std.testing.expectEqualStrings(zls.version ++ "\n", raw);
+
+    const trimmed = std.mem.trimEnd(u8, raw, "\r\n");
+    const parsed = try std.SemanticVersion.parse(trimmed);
+    try std.testing.expectEqualStrings(zls.version, trimmed);
+    _ = parsed;
 }
 
 test "writeDiagnostics formats single-point, span, and note entries as 1-based" {

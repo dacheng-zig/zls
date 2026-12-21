@@ -12,6 +12,25 @@ const common = @import("common.zig");
 // Go to Definition & Type Definition
 // -----------------------------------------------------------------------------
 
+fn originTokenRangeAtOffset(
+    ws: *Workspace,
+    doc_id: Workspace.DocId,
+    offset: u32,
+) !?Transport.Range {
+    const doc = ws.getDoc(doc_id);
+    const tree = try ws.ensureAst(doc_id);
+    const index = try ws.ensureIndex(doc_id);
+    for (index.imports) |imp| {
+        const start = tree.tokenStart(imp.token);
+        const end = start + @as(u32, @intCast(tree.tokenSlice(imp.token).len));
+        if (offset >= start and offset <= end) {
+            return doc.tokenRange(imp.token);
+        }
+    }
+    const tok = Workspace.findTokenAtOffset(tree, offset) orelse return null;
+    return doc.tokenRange(tok);
+}
+
 pub fn definition(
     ws: *Workspace,
     doc_id: Workspace.DocId,
@@ -22,6 +41,19 @@ pub fn definition(
 
     const target = (try ws.resolveSymbolAt(doc_id, offset)) orelse return null;
     return try common.cursorTargetToLocation(ws, target);
+}
+
+pub fn definitionLink(
+    ws: *Workspace,
+    doc_id: Workspace.DocId,
+    pos: Transport.Position,
+) !?Transport.LocationLink {
+    const doc = ws.getDoc(doc_id);
+    const offset = doc.line_index.positionToByteOffset(doc.source, pos);
+
+    const target = (try ws.resolveSymbolAt(doc_id, offset)) orelse return null;
+    const origin_range = try originTokenRangeAtOffset(ws, doc_id, offset);
+    return try common.cursorTargetToLocationLink(ws, target, origin_range);
 }
 
 pub fn typeDefinition(
@@ -36,62 +68,677 @@ pub fn typeDefinition(
     return try common.cursorTargetToLocation(ws, target);
 }
 
+pub fn typeDefinitionLink(
+    ws: *Workspace,
+    doc_id: Workspace.DocId,
+    pos: Transport.Position,
+) !?Transport.LocationLink {
+    const doc = ws.getDoc(doc_id);
+    const offset = doc.line_index.positionToByteOffset(doc.source, pos);
+
+    const target = (try ws.resolveTypeDefinitionAt(doc_id, offset)) orelse return null;
+    const origin_range = try originTokenRangeAtOffset(ws, doc_id, offset);
+    return try common.cursorTargetToLocationLink(ws, target, origin_range);
+}
+
 // -----------------------------------------------------------------------------
 // Document Symbols & Workspace Symbols
 // -----------------------------------------------------------------------------
+
+/// LSP 3.17 baseline `SymbolKind` mask (kinds 1..18: `File`..`Array`) assumed when a client
+/// omits `capabilities.textDocument.documentSymbol.symbolKind.valueSet`.
+pub const lsp_baseline_symbol_kind_mask: u32 = (@as(u32, 1) << 19) - 2;
+
+pub const DocumentSymbolOptions = struct {
+    /// Bitmask of supported LSP `SymbolKind` values (`1 << @backingInt(kind)`).
+    /// `0` means unrestricted (all LSP 3.17 kinds 1..26 enabled).
+    supported_kinds_mask: u32 = 0,
+    /// True when the client advertises `tagSupport.valueSet` containing `SymbolTag.Deprecated` (1).
+    support_deprecated_tag: bool = false,
+};
+
+const deprecated_symbol_tags = [_]Transport.SymbolTag{.deprecated};
 
 pub fn documentSymbols(
     arena: Allocator,
     ws: *Workspace,
     doc_id: Workspace.DocId,
 ) ![]Transport.DocumentSymbol {
-    const doc = ws.getDoc(doc_id);
-    _ = try ws.ensureAst(doc_id);
-    const index = try ws.ensureIndex(doc_id);
-    return try collectScopeSymbols(arena, doc, index, .root);
+    return try documentSymbolsWithOptions(arena, ws, doc_id, .{});
 }
 
-fn declKindToSymbolKind(kind: Workspace.DeclKind) Transport.SymbolKind {
-    return switch (kind) {
-        .function => .function,
-        .constant => .constant,
-        .variable, .parameter, .capture => .variable,
-        .container_field => .field,
-        .enum_field => .enum_member,
-        .type_struct => .@"struct",
-        .type_enum => .@"enum",
-        .type_union => .interface,
-        .type_opaque => .class,
-        .import_alias => .namespace,
-        .test_block => .event,
+pub fn documentSymbolsWithOptions(
+    arena: Allocator,
+    ws: *Workspace,
+    doc_id: Workspace.DocId,
+    opts: DocumentSymbolOptions,
+) ![]Transport.DocumentSymbol {
+    const prev_disk = ws.setAllowDiskLoad(false);
+    defer _ = ws.setAllowDiskLoad(prev_disk);
+
+    const doc = ws.getDoc(doc_id);
+    const tree = try ws.ensureAst(doc_id);
+    const index = try ws.ensureIndex(doc_id);
+    return try collectScopeSymbols(arena, ws, doc_id, doc, tree, index, .root, opts);
+}
+
+/// Flattens hierarchical document symbols into LSP `SymbolInformation[]` for clients that do
+/// not advertise `hierarchicalDocumentSymbolSupport: true`.
+pub fn documentSymbolsFlat(
+    arena: Allocator,
+    ws: *Workspace,
+    doc_id: Workspace.DocId,
+    opts: DocumentSymbolOptions,
+) ![]Transport.SymbolInformation {
+    const tree_syms = try documentSymbolsWithOptions(arena, ws, doc_id, opts);
+    const doc = ws.getDoc(doc_id);
+    var out: std.ArrayList(Transport.SymbolInformation) = .empty;
+    try flattenDocumentSymbols(arena, doc.uri, tree_syms, null, &out);
+    return out.items;
+}
+
+fn flattenDocumentSymbols(
+    arena: Allocator,
+    uri: []const u8,
+    syms: []const Transport.DocumentSymbol,
+    container_name: ?[]const u8,
+    out: *std.ArrayList(Transport.SymbolInformation),
+) Allocator.Error!void {
+    for (syms) |s| {
+        try out.append(arena, .{
+            .name = s.name,
+            .kind = s.kind,
+            .tags = s.tags,
+            .location = .{
+                .uri = uri,
+                .range = s.range,
+            },
+            .containerName = container_name,
+        });
+        if (s.children) |children| {
+            const next_container: []const u8 = if (container_name) |cn|
+                try arena.print("{s}.{s}", .{ cn, s.name })
+            else
+                s.name;
+            try flattenDocumentSymbols(arena, uri, children, next_container, out);
+        }
+    }
+}
+
+fn supportsSymbolKind(mask: u32, kind: Transport.SymbolKind) bool {
+    if (mask == 0) return true;
+    const bit: u5 = @intCast(@backingInt(kind));
+    return (mask & (@as(u32, 1) << bit)) != 0;
+}
+
+fn downgradeSymbolKind(kind: Transport.SymbolKind, mask: u32) Transport.SymbolKind {
+    if (supportsSymbolKind(mask, kind)) return kind;
+    const fallbacks: []const Transport.SymbolKind = switch (kind) {
+        .@"struct" => &.{ .class, .namespace, .variable },
+        .enum_member => &.{ .constant, .field, .variable },
+        .object => &.{ .module, .class, .variable },
+        .package => &.{ .module, .namespace, .constant },
+        .property => &.{ .field, .variable },
+        .null_kind, .key => &.{ .constant, .variable },
+        .event, .operator => &.{ .function, .variable },
+        .type_parameter => &.{ .class, .constant, .variable },
+        .method => &.{ .function, .variable },
+        .string, .number, .boolean, .array => &.{ .constant, .variable },
+        else => &.{ .variable, .constant, .function, .file },
     };
+    for (fallbacks) |cand| {
+        if (supportsSymbolKind(mask, cand)) return cand;
+    }
+    var k: u8 = 1;
+    while (k <= 26) : (k += 1) {
+        const cand: Transport.SymbolKind = @fromBackingInt(k);
+        if (supportsSymbolKind(mask, cand)) return cand;
+    }
+    return kind;
+}
+
+fn declHasDeprecatedDoc(tree: *const Ast, decl: Workspace.Decl) bool {
+    const first_tok = if (Workspace.isErrorSetMember(tree, decl)) decl.name_token else tree.firstToken(decl.node);
+    if (first_tok == 0) return false;
+    var tok = first_tok;
+    while (tok > 0 and tree.tokenTag(tok - 1) == .doc_comment) {
+        tok -= 1;
+        const raw = tree.tokenSlice(tok);
+        const clean = std.mem.trim(u8, std.mem.trimStart(u8, raw, "/"), " \t\r\n");
+        if (std.ascii.startsWithIgnoreCase(clean, "deprecated:") or
+            std.ascii.startsWithIgnoreCase(clean, "@deprecated") or
+            std.ascii.startsWithIgnoreCase(clean, "deprecated ") or
+            std.ascii.eqlIgnoreCase(clean, "deprecated"))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn zonFieldSymbolKind(tree: *const Ast, decl: Workspace.Decl) Transport.SymbolKind {
+    if (decl.body_scope != .none) return .object;
+    const vn = decl.init_node.unwrap() orelse return .field;
+    return switch (tree.nodeTag(vn)) {
+        .struct_init_one,
+        .struct_init_one_comma,
+        .struct_init_dot_two,
+        .struct_init_dot_two_comma,
+        .struct_init_dot,
+        .struct_init_dot_comma,
+        .struct_init,
+        .struct_init_comma,
+        => .object,
+        .array_init_one,
+        .array_init_one_comma,
+        .array_init_dot_two,
+        .array_init_dot_two_comma,
+        .array_init_dot,
+        .array_init_dot_comma,
+        .array_init,
+        .array_init_comma,
+        => .array,
+        .string_literal, .multiline_string_literal => .string,
+        .number_literal, .negation => .number,
+        .enum_literal => .enum_member,
+        .identifier => blk: {
+            const slice = tree.tokenSlice(tree.nodeMainToken(vn));
+            if (std.mem.eql(u8, slice, "true") or std.mem.eql(u8, slice, "false")) break :blk .boolean;
+            if (std.mem.eql(u8, slice, "null")) break :blk .null_kind;
+            break :blk .property;
+        },
+        else => .field,
+    };
+}
+
+fn enclosingContainerSymbolKind(
+    tree: *const Ast,
+    index: *const Workspace.DocumentIndex,
+    scope_idx: Workspace.ScopeIndex,
+) Transport.SymbolKind {
+    const sc = index.scopes[@backingInt(scope_idx)];
+    return switch (sc.kind) {
+        .container_enum, .error_set => .@"enum",
+        .container_union => if (sc.node.unwrap()) |n|
+            (if (common.isTaggedUnionNode(tree, n)) .@"enum" else .@"struct")
+        else
+            .@"struct",
+        else => .@"struct",
+    };
+}
+
+/// Fast local AST/index classification shared by `documentSymbols`, `workspaceSymbols`, and `callHierarchy`.
+fn localSymbolKindForDecl(
+    doc: *const Workspace.Document,
+    tree: *const Ast,
+    index: *const Workspace.DocumentIndex,
+    scope_idx: Workspace.ScopeIndex,
+    decl: Workspace.Decl,
+) Transport.SymbolKind {
+    return switch (decl.kind) {
+        .function => if (common.isInstanceMethod(tree, index, doc, scope_idx, decl)) .method else .function,
+        .test_block, .comptime_block => .function,
+        .import_alias => .package,
+        .constant => blk: {
+            if (common.isErrorSetDecl(index, decl)) break :blk .@"enum";
+            if (decl.init_node.unwrap()) |init_n| {
+                if (common.isThisBuiltin(tree, init_n)) {
+                    break :blk if (decl.is_pub) enclosingContainerSymbolKind(tree, index, scope_idx) else .constant;
+                }
+                if (tree.nodeTag(init_n) == .merge_error_sets) break :blk .@"enum";
+            }
+            break :blk .constant;
+        },
+        .variable, .parameter, .capture => .variable,
+        .container_field => if (tree.mode == .zon) zonFieldSymbolKind(tree, decl) else .field,
+        .enum_field => .enum_member,
+        .type_struct, .type_opaque => .@"struct",
+        .type_enum => .@"enum",
+        .type_union => if (common.isTaggedUnionDecl(tree, decl)) .@"enum" else .@"struct",
+    };
+}
+
+fn classifyDocumentSymbolKind(
+    ws: *Workspace,
+    doc_id: Workspace.DocId,
+    doc: *const Workspace.Document,
+    tree: *const Ast,
+    index: *const Workspace.DocumentIndex,
+    scope_idx: Workspace.ScopeIndex,
+    decl_idx: Workspace.DeclIndex,
+    decl: Workspace.Decl,
+) Allocator.Error!Transport.SymbolKind {
+    const local_kind = localSymbolKindForDecl(doc, tree, index, scope_idx, decl);
+    if (decl.kind != .constant or local_kind != .constant) return local_kind;
+    if (decl.init_node == .none) return .constant;
+    // Private local aliases (`const Allocator = std.mem.Allocator;`, `const Self = @This();`)
+    // stay `.constant` so `.struct`/`.enum` icons visually highlight types defined or publicly
+    // re-exported by this file.
+    if (!decl.is_pub) return .constant;
+
+    const resolved_ty = try ws.resolveDeclType(doc_id, decl_idx);
+    if (resolved_ty == .function) return .function;
+
+    if (try ws.isDeclTypeOrNamespace(doc_id, decl_idx)) {
+        switch (resolved_ty) {
+            .container => |c| {
+                const cidx = try ws.ensureIndex(c.doc_id);
+                const ctree = try ws.ensureAst(c.doc_id);
+                const cscope = cidx.scopes[@backingInt(c.scope)];
+                return switch (cscope.kind) {
+                    .container_enum, .error_set => .@"enum",
+                    .container_union => if (cscope.node.unwrap()) |cn|
+                        (if (common.isTaggedUnionNode(ctree, cn)) .@"enum" else .@"struct")
+                    else
+                        .@"struct",
+                    .container_struct, .container_opaque => .@"struct",
+                    .file_root => if (common.scopeHasContainerFields(cidx, .root)) .@"struct" else .constant,
+                    else => .constant,
+                };
+            },
+            .unknown => {
+                // Unresolved PascalCase public type alias (e.g. `pub const Allocator = std.mem.Allocator;`).
+                if (decl.name.len > 0 and std.ascii.isUpper(decl.name[0])) return .@"struct";
+            },
+            else => {},
+        }
+    }
+    return .constant;
+}
+
+fn formatDocumentSymbolName(
+    arena: Allocator,
+    tree: *const Ast,
+    decl: Workspace.Decl,
+) Allocator.Error![]const u8 {
+    if (decl.kind == .test_block and tree.nodeTag(decl.node) == .test_decl) {
+        if (tree.nodeData(decl.node).opt_token_and_node[0].unwrap()) |opt_tok| {
+            return try arena.print("test {s}", .{tree.tokenSlice(opt_tok)});
+        }
+        return "test";
+    }
+    return decl.name;
+}
+
+fn formatContainerHeader(
+    arena: Allocator,
+    tree: *const Ast,
+    init_node: Ast.Node.Index,
+) Allocator.Error!?[]const u8 {
+    const first_tok = tree.firstToken(init_node);
+    const start_off = tree.tokenStart(first_tok);
+    var tok = first_tok;
+    var steps: usize = 0;
+    while (tok < tree.tokens.len and steps < 24) : ({
+        tok += 1;
+        steps += 1;
+    }) {
+        if (tree.tokenTag(tok) == .l_brace) {
+            const end_off = tree.tokenStart(tok);
+            if (end_off <= start_off or end_off > tree.source.len) return null;
+            return try common.compactSourceSnippet(arena, tree.source[start_off..end_off], 48);
+        }
+    }
+    return null;
+}
+
+fn formatFnDetail(
+    arena: Allocator,
+    tree: *const Ast,
+    decl: Workspace.Decl,
+) Allocator.Error!?[]const u8 {
+    var pbuf: [1]Ast.Node.Index = undefined;
+    const proto = Workspace.declFnProto(tree, decl, &pbuf) orelse return null;
+
+    const ret_str: ?[]const u8 = if (proto.ast.return_type.unwrap()) |rt| blk: {
+        const first_rt = tree.firstToken(rt);
+        const has_inferred_err = first_rt > 0 and tree.tokenTag(first_rt - 1) == .bang;
+        const base_ret = (try common.compactSourceSnippet(arena, tree.getNodeSource(rt), if (has_inferred_err) 27 else 28)) orelse break :blk null;
+        break :blk if (has_inferred_err)
+            try arena.print("!{s}", .{base_ret})
+        else
+            base_ret;
+    } else null;
+
+    // Reserve budget for `()` and optional ` <ret_str>` so long parameter lists never chop the return type.
+    const max_total: usize = 64;
+    const suffix_len: usize = 2 + if (ret_str) |r| 1 + r.len else 0;
+    const param_budget: usize = if (max_total > suffix_len) max_total - suffix_len else 0;
+
+    var params_buf: std.ArrayList(u8) = .empty;
+    var it = proto.iterate(tree);
+    var count: usize = 0;
+    while (it.next()) |param| {
+        var one: std.ArrayList(u8) = .empty;
+        if (param.comptime_noalias) |cn| {
+            try one.appendSlice(arena, tree.tokenSlice(cn));
+            try one.append(arena, ' ');
+        }
+        if (param.name_token) |nt| {
+            try one.appendSlice(arena, tree.tokenSlice(nt));
+            try one.appendSlice(arena, ": ");
+        }
+        if (param.type_expr) |te| {
+            const ty = (try common.compactSourceSnippet(arena, tree.getNodeSource(te), 24)) orelse "...";
+            try one.appendSlice(arena, ty);
+        } else if (param.anytype_ellipsis3) |at| {
+            try one.appendSlice(arena, tree.tokenSlice(at));
+        }
+
+        const sep_len: usize = if (count > 0) 2 else 0;
+        const needed = params_buf.items.len + sep_len + one.items.len;
+        if (needed > param_budget) {
+            try params_buf.appendSlice(arena, if (count > 0) ", ..." else "...");
+            break;
+        }
+        if (count > 0) try params_buf.appendSlice(arena, ", ");
+        try params_buf.appendSlice(arena, one.items);
+        count += 1;
+    }
+
+    if (ret_str) |r| {
+        return try arena.print("({s}) {s}", .{ params_buf.items, r });
+    }
+    return try arena.print("({s})", .{params_buf.items});
+}
+
+fn formatContainerFieldDetail(
+    arena: Allocator,
+    tree: *const Ast,
+    index: *const Workspace.DocumentIndex,
+    decl: Workspace.Decl,
+) Allocator.Error!?[]const u8 {
+    if (tree.mode == .zon) {
+        if (decl.body_scope.unwrap()) |bs| {
+            if (index.scopeDecls(bs).len > 0) return null;
+        }
+        const vn = decl.init_node.unwrap() orelse return null;
+        return switch (tree.nodeTag(vn)) {
+            .array_init_one,
+            .array_init_one_comma,
+            .array_init_dot_two,
+            .array_init_dot_two_comma,
+            .array_init_dot,
+            .array_init_dot_comma,
+            .array_init,
+            .array_init_comma,
+            => blk: {
+                var abuf: [2]Ast.Node.Index = undefined;
+                if (tree.fullArrayInit(&abuf, vn)) |ai| {
+                    break :blk try arena.print("[{d}]", .{ai.ast.elements.len});
+                }
+                break :blk "[]";
+            },
+            .struct_init_one,
+            .struct_init_one_comma,
+            .struct_init_dot_two,
+            .struct_init_dot_two_comma,
+            .struct_init_dot,
+            .struct_init_dot_comma,
+            .struct_init,
+            .struct_init_comma,
+            => "{}",
+            .string_literal,
+            .number_literal,
+            .enum_literal,
+            .identifier,
+            .char_literal,
+            .negation,
+            => try common.compactSourceSnippet(arena, tree.getNodeSource(vn), 32),
+            else => null,
+        };
+    }
+
+    const is_comptime = if (tree.fullContainerField(decl.node)) |cf| cf.comptime_token != null else false;
+    const ty_str: ?[]const u8 = if (decl.type_node.unwrap()) |tn| blk: {
+        const tn_tag = tree.nodeTag(tn);
+        if (Workspace.isContainerDeclTag(tn_tag)) {
+            break :blk (try formatContainerHeader(arena, tree, tn)) orelse "struct";
+        }
+        if (tn_tag == .error_set_decl) break :blk "error set";
+        break :blk try common.compactSourceSnippet(arena, tree.getNodeSource(tn), 40);
+    } else null;
+    const def_str: ?[]const u8 = if (decl.init_node.unwrap()) |vn|
+        try common.compactSourceSnippet(arena, tree.getNodeSource(vn), 20)
+    else
+        null;
+
+    if (ty_str == null and def_str == null) return if (is_comptime) "comptime" else null;
+    var buf: std.ArrayList(u8) = .empty;
+    if (is_comptime) try buf.appendSlice(arena, "comptime ");
+    if (ty_str) |ty| try buf.appendSlice(arena, ty);
+    if (def_str) |def| {
+        if (buf.items.len > 0) try buf.appendSlice(arena, " = ") else try buf.appendSlice(arena, "= ");
+        try buf.appendSlice(arena, def);
+    }
+    return try common.compactSourceSnippet(arena, buf.items, 56);
+}
+
+fn formatInitTypeOrScalarDetail(
+    arena: Allocator,
+    tree: *const Ast,
+    init_n: Ast.Node.Index,
+) Allocator.Error!?[]const u8 {
+    return switch (tree.nodeTag(init_n)) {
+        .array_init, .array_init_comma, .array_init_one, .array_init_one_comma => blk: {
+            var abuf: [2]Ast.Node.Index = undefined;
+            const ai = tree.fullArrayInit(&abuf, init_n) orelse break :blk null;
+            const te = ai.ast.type_expr.unwrap() orelse break :blk null;
+            break :blk try common.compactSourceSnippet(arena, tree.getNodeSource(te), 48);
+        },
+        .struct_init, .struct_init_comma, .struct_init_one, .struct_init_one_comma => blk: {
+            var sbuf: [2]Ast.Node.Index = undefined;
+            const si = tree.fullStructInit(&sbuf, init_n) orelse break :blk null;
+            const te = si.ast.type_expr.unwrap() orelse break :blk null;
+            break :blk try common.compactSourceSnippet(arena, tree.getNodeSource(te), 48);
+        },
+        .number_literal, .string_literal, .char_literal, .enum_literal, .negation => blk: {
+            const val = (try common.compactSourceSnippet(arena, tree.getNodeSource(init_n), 32)) orelse break :blk null;
+            break :blk try arena.print("= {s}", .{val});
+        },
+        else => null,
+    };
+}
+
+fn formatDocumentSymbolDetail(
+    arena: Allocator,
+    tree: *const Ast,
+    index: *const Workspace.DocumentIndex,
+    decl: Workspace.Decl,
+) Allocator.Error!?[]const u8 {
+    return switch (decl.kind) {
+        .function => try formatFnDetail(arena, tree, decl),
+        .test_block, .comptime_block, .parameter, .capture => null,
+        .enum_field => blk: {
+            if (Workspace.isErrorSetMember(tree, decl)) break :blk null;
+            const vn = decl.init_node.unwrap() orelse break :blk null;
+            const val_str = (try common.compactSourceSnippet(arena, tree.getNodeSource(vn), 24)) orelse break :blk null;
+            break :blk try arena.print("= {s}", .{val_str});
+        },
+        .import_alias => blk: {
+            const init_n = decl.init_node.unwrap() orelse break :blk null;
+            const imp = Workspace.extractImportSpecifier(tree, init_n) orelse break :blk null;
+            break :blk try arena.print("@import(\"{s}\")", .{imp.specifier});
+        },
+        .type_struct => blk: {
+            const init_n = decl.init_node.unwrap() orelse break :blk null;
+            const hdr = (try formatContainerHeader(arena, tree, init_n)) orelse break :blk null;
+            if (std.mem.eql(u8, hdr, "struct")) break :blk null;
+            break :blk hdr;
+        },
+        .type_enum => blk: {
+            const init_n = decl.init_node.unwrap() orelse break :blk null;
+            const hdr = (try formatContainerHeader(arena, tree, init_n)) orelse break :blk null;
+            if (std.mem.eql(u8, hdr, "enum")) break :blk null;
+            break :blk hdr;
+        },
+        .type_union => blk: {
+            const init_n = decl.init_node.unwrap() orelse break :blk "union";
+            break :blk (try formatContainerHeader(arena, tree, init_n)) orelse "union";
+        },
+        .type_opaque => "opaque",
+        .container_field => try formatContainerFieldDetail(arena, tree, index, decl),
+        .variable => blk: {
+            if (decl.type_node.unwrap()) |tn| {
+                break :blk try common.compactSourceSnippet(arena, tree.getNodeSource(tn), 48);
+            }
+            const init_n = decl.init_node.unwrap() orelse break :blk null;
+            break :blk try formatInitTypeOrScalarDetail(arena, tree, init_n);
+        },
+        .constant => blk: {
+            if (common.isErrorSetDecl(index, decl)) break :blk "error set";
+            if (decl.type_node.unwrap()) |tn| {
+                break :blk try common.compactSourceSnippet(arena, tree.getNodeSource(tn), 48);
+            }
+            const init_n = decl.init_node.unwrap() orelse break :blk null;
+            if (common.isThisBuiltin(tree, init_n)) break :blk "@This()";
+            switch (tree.nodeTag(init_n)) {
+                .identifier,
+                .field_access,
+                .merge_error_sets,
+                .optional_type,
+                .ptr_type,
+                .ptr_type_aligned,
+                .ptr_type_sentinel,
+                .ptr_type_bit_range,
+                .array_type,
+                .array_type_sentinel,
+                .error_union,
+                .call_one,
+                .call_one_comma,
+                .call,
+                .call_comma,
+                .builtin_call_two,
+                .builtin_call_two_comma,
+                .builtin_call,
+                .builtin_call_comma,
+                => break :blk try common.compactSourceSnippet(arena, tree.getNodeSource(init_n), 48),
+                else => break :blk try formatInitTypeOrScalarDetail(arena, tree, init_n),
+            }
+        },
+    };
+}
+
+fn findScopeByNode(
+    index: *const Workspace.DocumentIndex,
+    root: Workspace.ScopeIndex,
+    target_node: Ast.Node.Index,
+    depth: u8,
+) ?Workspace.ScopeIndex {
+    if (depth > 3) return null;
+    const sc = index.scopes[@backingInt(root)];
+    if (sc.node.unwrap()) |n| {
+        if (n == target_node) return root;
+    }
+    const children = index.scope_children[sc.children_start..][0..sc.children_len];
+    for (children) |ch| {
+        if (findScopeByNode(index, ch, target_node, depth + 1)) |found| return found;
+    }
+    return null;
+}
+
+/// For generic type constructors (`fn Box(comptime T: type) type { return struct { ... }; }`
+/// or `const Impl = struct { ... }; return Impl;`), returns the returned container's scope
+/// so its fields and methods appear as outline children of the constructor.
+fn findGenericReturnedContainerScope(
+    tree: *const Ast,
+    index: *const Workspace.DocumentIndex,
+    decl: Workspace.Decl,
+) ?Workspace.ScopeIndex {
+    if (decl.kind != .function) return null;
+    const ret_ty = decl.type_node.unwrap() orelse return null;
+    if (tree.nodeTag(ret_ty) != .identifier) return null;
+    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(ret_ty)), "type")) return null;
+    const fn_scope = decl.body_scope.unwrap() orelse return null;
+    const body_node = decl.init_node.unwrap() orelse return null;
+
+    var sbuf: [2]Ast.Node.Index = undefined;
+    const stmts = tree.blockStatements(&sbuf, body_node) orelse return null;
+    // Scan from the end so the primary trailing `return` takes precedence over early guards.
+    var i: usize = stmts.len;
+    while (i > 0) {
+        i -= 1;
+        const s = stmts[i];
+        if (tree.nodeTag(s) != .@"return") continue;
+        const rv = tree.nodeData(s).opt_node.unwrap() orelse continue;
+        if (Workspace.isContainerDeclTag(tree.nodeTag(rv))) {
+            return findScopeByNode(index, fn_scope, rv, 0);
+        }
+        if (tree.nodeTag(rv) == .identifier) {
+            const ret_name = Workspace.stripQuotedIdent(tree.tokenSlice(tree.nodeMainToken(rv)));
+            if (findScopeByNode(index, fn_scope, body_node, 0)) |blk_scope| {
+                if (Workspace.lookupMember(index, blk_scope, ret_name)) |didx| {
+                    const local_d = index.decls[@backingInt(didx)];
+                    switch (local_d.kind) {
+                        .type_struct, .type_enum, .type_union, .type_opaque => return local_d.body_scope.unwrap(),
+                        else => {},
+                    }
+                }
+            }
+        }
+    }
+    return null;
 }
 
 fn collectScopeSymbols(
     arena: Allocator,
+    ws: *Workspace,
+    doc_id: Workspace.DocId,
     doc: *const Workspace.Document,
+    tree: *const Ast,
     index: *const Workspace.DocumentIndex,
     scope_idx: Workspace.ScopeIndex,
+    opts: DocumentSymbolOptions,
 ) Allocator.Error![]Transport.DocumentSymbol {
     var out: std.ArrayList(Transport.DocumentSymbol) = .empty;
-    for (index.scopeDecls(scope_idx)) |decl| {
-        const children: ?[]const Transport.DocumentSymbol = switch (decl.kind) {
-            .type_struct, .type_enum, .type_union, .type_opaque, .container_field => if (decl.body_scope.unwrap()) |bs|
-                try collectScopeSymbols(arena, doc, index, bs)
-            else
-                null,
+    const scope_meta = index.scopes[@backingInt(scope_idx)];
+    for (index.scopeDecls(scope_idx), 0..) |decl, local_idx| {
+        const decl_idx: Workspace.DeclIndex = @fromBackingInt(scope_meta.decls_start + @as(u32, @intCast(local_idx)));
+        const child_scope: ?Workspace.ScopeIndex = switch (decl.kind) {
+            .type_struct, .type_enum, .type_union, .type_opaque, .container_field => decl.body_scope.unwrap(),
+            .constant => if (common.isErrorSetDecl(index, decl)) decl.body_scope.unwrap() else null,
+            .function => findGenericReturnedContainerScope(tree, index, decl),
             else => null,
         };
+        const children: ?[]const Transport.DocumentSymbol = if (child_scope) |bs|
+            try collectScopeSymbols(arena, ws, doc_id, doc, tree, index, bs, opts)
+        else
+            null;
         const sel_range = doc.tokenRange(decl.name_token);
-        const raw_range = doc.nodeRange(decl.node);
-        // Ensure `range` always encloses `selectionRange` (required by LSP, especially for `.zon` fields).
-        const range: Transport.Range = .{
-            .start = minPos(raw_range.start, sel_range.start),
-            .end = maxPos(raw_range.end, sel_range.end),
+        var range: Transport.Range = if (Workspace.isErrorSetMember(tree, decl))
+            sel_range
+        else blk: {
+            const raw_range = doc.nodeRange(decl.node);
+            // Ensure `range` always encloses `selectionRange` and any syntax-error-recovered
+            // `body_scope` (keeps VS Code Sticky Scroll & Breadcrumbs stable while typing).
+            var r: Transport.Range = .{
+                .start = common.minPos(raw_range.start, sel_range.start),
+                .end = common.maxPos(raw_range.end, sel_range.end),
+            };
+            if (decl.body_scope.unwrap()) |bs| {
+                const sc = index.scopes[@backingInt(bs)];
+                const sc_range = doc.byteRange(sc.start_byte, sc.end_byte);
+                r.start = common.minPos(r.start, sc_range.start);
+                r.end = common.maxPos(r.end, sc_range.end);
+            }
+            break :blk r;
         };
+        if (children) |ch| {
+            for (ch) |c| {
+                range.start = common.minPos(range.start, c.range.start);
+                range.end = common.maxPos(range.end, c.range.end);
+            }
+        }
+        const raw_kind = try classifyDocumentSymbolKind(ws, doc_id, doc, tree, index, scope_idx, decl_idx, decl);
+        const tags: ?[]const Transport.SymbolTag = if (opts.support_deprecated_tag and declHasDeprecatedDoc(tree, decl))
+            &deprecated_symbol_tags
+        else
+            null;
         try out.append(arena, .{
-            .name = decl.name,
-            .kind = declKindToSymbolKind(decl.kind),
+            .name = try formatDocumentSymbolName(arena, tree, decl),
+            .detail = try formatDocumentSymbolDetail(arena, tree, index, decl),
+            .kind = downgradeSymbolKind(raw_kind, opts.supported_kinds_mask),
+            .tags = tags,
             .range = range,
             .selectionRange = sel_range,
             .children = if (children) |ch| (if (ch.len > 0) ch else null) else null,
@@ -100,23 +747,52 @@ fn collectScopeSymbols(
     return out.items;
 }
 
-fn minPos(a: Transport.Position, b: Transport.Position) Transport.Position {
-    if (a.line < b.line or (a.line == b.line and a.character <= b.character)) return a;
-    return b;
-}
-
-fn maxPos(a: Transport.Position, b: Transport.Position) Transport.Position {
-    if (a.line > b.line or (a.line == b.line and a.character >= b.character)) return a;
-    return b;
+fn buildWorkspaceContainerName(
+    arena: Allocator,
+    doc: *const Workspace.Document,
+    index: *const Workspace.DocumentIndex,
+    scope_idx: Workspace.ScopeIndex,
+) Allocator.Error!?[]const u8 {
+    var parts: [16][]const u8 = undefined;
+    var count: usize = 0;
+    var cur: ?Workspace.ScopeIndex = scope_idx;
+    while (cur) |sidx| {
+        if (sidx == .root) break;
+        if (Workspace.findDeclOwningScope(index, sidx)) |oidx| {
+            if (count < parts.len) {
+                parts[count] = index.decls[@backingInt(oidx)].name;
+                count += 1;
+            }
+        }
+        cur = index.scopes[@backingInt(sidx)].parent.unwrap();
+    }
+    if (count > 0) {
+        var buf: std.ArrayList(u8) = .empty;
+        var i: usize = count;
+        while (i > 0) {
+            i -= 1;
+            if (buf.items.len > 0) try buf.append(arena, '.');
+            try buf.appendSlice(arena, parts[i]);
+        }
+        return buf.items;
+    }
+    const base = std.Io.Dir.path.basename(doc.path);
+    if (std.mem.endsWith(u8, base, ".zig") and base.len > ".zig".len) {
+        return base[0 .. base.len - ".zig".len];
+    }
+    return if (base.len > 0) base else null;
 }
 
 /// Case- and underscore-insensitive workspace symbol search across loaded documents.
-/// Ranks matches (Exact > Prefix > Subsequence), skips function-local variables, and caps cold AST parsing.
+/// Ranks matches (Exact > Prefix > Subsequence), skips function-local variables and tests, and caps cold AST parsing.
 pub fn workspaceSymbols(
     arena: Allocator,
     ws: *Workspace,
     query: []const u8,
 ) ![]Transport.SymbolInformation {
+    const prev_disk = ws.setAllowDiskLoad(false);
+    defer _ = ws.setAllowDiskLoad(prev_disk);
+
     const RankedSym = struct {
         rank: u8,
         info: Transport.SymbolInformation,
@@ -141,23 +817,26 @@ pub fn workspaceSymbols(
                 if (want_std or cold_budget == 0) continue;
                 cold_budget -= 1;
             }
+            const tree = try ws.ensureAst(doc.id);
             const index = try ws.ensureIndex(doc.id);
-            for (index.decls) |decl| {
-                if (decl.kind == .parameter or decl.kind == .capture) continue;
+            for (index.decls, 0..) |decl, raw_idx| {
+                if (!decl.kind.isLookupable() or decl.kind == .parameter or decl.kind == .capture) continue;
                 const sc_kind = index.scopes[@backingInt(decl.scope)].kind;
                 // Exclude function/block/test-local declarations from global workspace symbols.
                 if (sc_kind == .function or sc_kind == .block or sc_kind == .test_decl) continue;
                 const match_rank = fuzzyMatchRankIgnoreUnderscore(decl.name, query) orelse continue;
                 const rank: u8 = match_rank + (if (want_std) @as(u8, 4) else 0);
+                const decl_idx: Workspace.DeclIndex = @fromBackingInt(@as(u32, @intCast(raw_idx)));
                 try ranked.append(arena, .{
                     .rank = rank,
                     .info = .{
                         .name = decl.name,
-                        .kind = declKindToSymbolKind(decl.kind),
+                        .kind = try classifyDocumentSymbolKind(ws, doc.id, doc, tree, index, decl.scope, decl_idx, decl),
                         .location = .{
                             .uri = doc.uri,
                             .range = doc.tokenRange(decl.name_token),
                         },
+                        .containerName = try buildWorkspaceContainerName(arena, doc, index, decl.scope),
                     },
                 });
                 if (ranked.items.len >= 1000) break;
@@ -960,7 +1639,7 @@ fn declToCallHierarchyItem(
 
     return .{
         .name = decl.name,
-        .kind = if (decl.kind == .function) .function else .event,
+        .kind = localSymbolKindForDecl(tdoc, ttree, tidx, decl.scope, decl),
         .detail = try common.formatDeclSignature(arena, ttree, decl),
         .uri = tdoc.uri,
         .range = tdoc.nodeRange(decl.node),
@@ -1190,7 +1869,7 @@ test "features.navigation: outgoingCalls excludes nested fns and test block call
         try std.testing.expectEqual(@as(u32, 4), (try definition(&ws, dt_id, dt_pos)).?.range.start.line);
         const dt_items = try prepareCallHierarchy(arena, &ws, dt_id, dt_pos);
         try std.testing.expectEqual(@as(usize, 1), dt_items.len);
-        try std.testing.expectEqual(Transport.SymbolKind.event, dt_items[0].kind);
+        try std.testing.expectEqual(Transport.SymbolKind.function, dt_items[0].kind);
         const dt_out = try outgoingCalls(arena, &ws, dt_id, dt_items[0].selectionRange.start);
         try std.testing.expectEqual(@as(usize, 1), dt_out.len);
         try std.testing.expectEqualStrings("run", dt_out[0].to.name);
@@ -1463,5 +2142,509 @@ test "features.navigation: documentLink (@embedFile only), callHierarchy incomin
 
         const locs = try references(arena, &ws, target_id, .{ .line = 0, .character = 7 }, true);
         try std.testing.expect(locs.len >= 3);
+    }
+}
+
+test "features.navigation: documentSymbols classifies imports, tests, methods, error sets, unions, opaques, aliases, and details" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const src =
+        \\const std = @import("std");
+        \\const Allocator = std.mem.Allocator;
+        \\const Self = @This();
+        \\const max_bytes: usize = 1024;
+        \\gpa: Allocator,
+        \\pub fn init(gpa: Allocator) Self {
+        \\    return .{ .gpa = gpa };
+        \\}
+        \\pub fn deinit(self: *Self) void {
+        \\    _ = self;
+        \\}
+        \\pub const ReadError = error{
+        \\    InvalidHeader,
+        \\    EndOfStream,
+        \\};
+        \\pub const AnyError = ReadError || error{Other};
+        \\pub const Tagged = union(enum) {
+        \\    int: i64,
+        \\    str: []const u8,
+        \\};
+        \\pub const Bare = union {
+        \\    raw: u32,
+        \\};
+        \\pub const Handle = opaque {};
+        \\pub const Flags = packed struct(u8) {
+        \\    ok: bool,
+        \\    _pad: u7 = 0,
+        \\};
+        \\pub const Code = enum(u8) {
+        \\    ok = 0,
+        \\};
+        \\pub const CodeAlias = Code;
+        \\pub const PubSelf = @This();
+        \\pub const PubAllocator = std.mem.Allocator;
+        \\pub const InitAlias = init;
+        \\test "named case" {}
+        \\test Self {}
+        \\test {}
+    ;
+
+    const doc_id = try ws.openDocument("file:///tmp/Transport.zig", 1, src);
+    const syms = try documentSymbols(arena, &ws, doc_id);
+
+    const findSym = struct {
+        fn byName(list: []const Transport.DocumentSymbol, name: []const u8) ?Transport.DocumentSymbol {
+            for (list) |s| {
+                if (std.mem.eql(u8, s.name, name)) return s;
+            }
+            return null;
+        }
+    }.byName;
+
+    // 1. Imports -> package with `@import("...")` detail so IDEs can filter imports separately from constants.
+    const s_std = findSym(syms, "std").?;
+    try std.testing.expectEqual(Transport.SymbolKind.package, s_std.kind);
+    try std.testing.expectEqualStrings("@import(\"std\")", s_std.detail.?);
+
+    // 2. Private aliases (`Allocator`, `Self`) stay constant; public re-exports get semantic struct/enum/function kinds.
+    const s_alloc = findSym(syms, "Allocator").?;
+    try std.testing.expectEqual(Transport.SymbolKind.constant, s_alloc.kind);
+    try std.testing.expectEqualStrings("std.mem.Allocator", s_alloc.detail.?);
+
+    const s_self = findSym(syms, "Self").?;
+    try std.testing.expectEqual(Transport.SymbolKind.constant, s_self.kind);
+    try std.testing.expectEqualStrings("@This()", s_self.detail.?);
+
+    const s_pub_alloc = findSym(syms, "PubAllocator").?;
+    try std.testing.expectEqual(Transport.SymbolKind.@"struct", s_pub_alloc.kind);
+    try std.testing.expectEqualStrings("std.mem.Allocator", s_pub_alloc.detail.?);
+
+    const s_pub_self = findSym(syms, "PubSelf").?;
+    try std.testing.expectEqual(Transport.SymbolKind.@"struct", s_pub_self.kind);
+    try std.testing.expectEqualStrings("@This()", s_pub_self.detail.?);
+
+    const s_init_alias = findSym(syms, "InitAlias").?;
+    try std.testing.expectEqual(Transport.SymbolKind.function, s_init_alias.kind);
+    try std.testing.expectEqualStrings("init", s_init_alias.detail.?);
+
+    const s_max = findSym(syms, "max_bytes").?;
+    try std.testing.expectEqual(Transport.SymbolKind.constant, s_max.kind);
+    try std.testing.expectEqualStrings("usize", s_max.detail.?);
+
+    const s_code_alias = findSym(syms, "CodeAlias").?;
+    try std.testing.expectEqual(Transport.SymbolKind.@"enum", s_code_alias.kind);
+    try std.testing.expectEqualStrings("Code", s_code_alias.detail.?);
+
+    // 3. Field detail + function vs instance method distinction.
+    const s_gpa = findSym(syms, "gpa").?;
+    try std.testing.expectEqual(Transport.SymbolKind.field, s_gpa.kind);
+    try std.testing.expectEqualStrings("Allocator", s_gpa.detail.?);
+
+    const s_init = findSym(syms, "init").?;
+    try std.testing.expectEqual(Transport.SymbolKind.function, s_init.kind);
+    try std.testing.expectEqualStrings("(gpa: Allocator) Self", s_init.detail.?);
+
+    const s_deinit = findSym(syms, "deinit").?;
+    try std.testing.expectEqual(Transport.SymbolKind.method, s_deinit.kind);
+    try std.testing.expectEqualStrings("(self: *Self) void", s_deinit.detail.?);
+
+    // 4. Error sets -> enum + expanded enum_member children with exact token ranges.
+    const s_err = findSym(syms, "ReadError").?;
+    try std.testing.expectEqual(Transport.SymbolKind.@"enum", s_err.kind);
+    try std.testing.expectEqualStrings("error set", s_err.detail.?);
+    const err_children = s_err.children.?;
+    try std.testing.expectEqual(@as(usize, 2), err_children.len);
+    try std.testing.expectEqualStrings("InvalidHeader", err_children[0].name);
+    try std.testing.expectEqual(Transport.SymbolKind.enum_member, err_children[0].kind);
+    try std.testing.expectEqual(err_children[0].selectionRange, err_children[0].range);
+    try std.testing.expectEqualStrings("EndOfStream", err_children[1].name);
+
+    const s_any_err = findSym(syms, "AnyError").?;
+    try std.testing.expectEqual(Transport.SymbolKind.@"enum", s_any_err.kind);
+
+    // 5. Tagged union -> enum, bare union / opaque -> struct, container headers in detail.
+    const s_tagged = findSym(syms, "Tagged").?;
+    try std.testing.expectEqual(Transport.SymbolKind.@"enum", s_tagged.kind);
+    try std.testing.expectEqualStrings("union(enum)", s_tagged.detail.?);
+
+    const s_bare = findSym(syms, "Bare").?;
+    try std.testing.expectEqual(Transport.SymbolKind.@"struct", s_bare.kind);
+    try std.testing.expectEqualStrings("union", s_bare.detail.?);
+
+    const s_handle = findSym(syms, "Handle").?;
+    try std.testing.expectEqual(Transport.SymbolKind.@"struct", s_handle.kind);
+    try std.testing.expectEqualStrings("opaque", s_handle.detail.?);
+
+    const s_flags = findSym(syms, "Flags").?;
+    try std.testing.expectEqual(Transport.SymbolKind.@"struct", s_flags.kind);
+    try std.testing.expectEqualStrings("packed struct(u8)", s_flags.detail.?);
+
+    const s_code = findSym(syms, "Code").?;
+    try std.testing.expectEqual(Transport.SymbolKind.@"enum", s_code.kind);
+    try std.testing.expectEqualStrings("enum(u8)", s_code.detail.?);
+
+    // 6. Test blocks -> function kind + explicit `test` prefix in display name (no missing Event icon).
+    const s_test_named = findSym(syms, "test \"named case\"").?;
+    try std.testing.expectEqual(Transport.SymbolKind.function, s_test_named.kind);
+    try std.testing.expect(s_test_named.detail == null);
+
+    const s_test_decl = findSym(syms, "test Self").?;
+    try std.testing.expectEqual(Transport.SymbolKind.function, s_test_decl.kind);
+
+    const s_test_anon = findSym(syms, "test").?;
+    try std.testing.expectEqual(Transport.SymbolKind.function, s_test_anon.kind);
+}
+
+test "features.navigation: P0-P2 method accuracy, AST fn details, field/enum/zon details, and generic container children" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    const findSym = struct {
+        fn byName(list: []const Transport.DocumentSymbol, name: []const u8) ?Transport.DocumentSymbol {
+            for (list) |s| {
+                if (std.mem.eql(u8, s.name, name)) return s;
+            }
+            return null;
+        }
+    }.byName;
+
+    // 1. P0: Pure namespace file (`sema_helper.zig`) with `self: *Store` & `anytype` must NOT be misclassified as method.
+    {
+        const ns_src =
+            \\const Store = @import("store.zig");
+            \\pub fn resolve(self: *Store) void { _ = self; }
+            \\pub fn dump(self: anytype) void { _ = self; }
+            \\pub fn chained(
+            \\    // allocator comment must not leak
+            \\    gpa: Store,
+            \\    extra_arg_one: u64,
+            \\    extra_arg_two: u64,
+            \\    extra_arg_three: u64,
+            \\) !u32 {
+            \\    _ = .{ gpa, extra_arg_one, extra_arg_two, extra_arg_three };
+            \\    return 0;
+            \\}
+        ;
+        const ns_id = try ws.openDocument("file:///tmp/sema_helper.zig", 1, ns_src);
+        const syms = try documentSymbols(arena, &ws, ns_id);
+
+        try std.testing.expectEqual(Transport.SymbolKind.function, findSym(syms, "resolve").?.kind);
+        try std.testing.expectEqual(Transport.SymbolKind.function, findSym(syms, "dump").?.kind);
+
+        const s_chained = findSym(syms, "chained").?;
+        try std.testing.expectEqual(Transport.SymbolKind.function, s_chained.kind);
+        const det = s_chained.detail.?;
+        try std.testing.expect(std.mem.find(u8, det, "comment") == null);
+        try std.testing.expect(std.mem.endsWith(u8, det, ") !u32"));
+        try std.testing.expect(std.mem.find(u8, det, "...") != null);
+    }
+
+    // 2. P0: Nested struct referencing outer `Self`, shadowed file stem (`Point.zig`), and qualified/chained receivers.
+    {
+        const pt_src =
+            \\pub const Point = struct {
+            \\    const Self = @This();
+            \\    const Alias = Self;
+            \\    x: i32 = 0,
+            \\    comptime tag: u8 = 1,
+            \\    pub fn move(self: *Alias) void { _ = self; }
+            \\    pub const Inner = struct {
+            \\        pub fn fromOuter(parent: *Self) Inner { _ = parent; return .{}; }
+            \\        pub fn touch(self: *Point.Inner) void { _ = self; }
+            \\    };
+            \\};
+            \\pub fn distance(p: Point) i32 { return p.x; }
+        ;
+        const pt_id = try ws.openDocument("file:///tmp/Point.zig", 1, pt_src);
+        const syms = try documentSymbols(arena, &ws, pt_id);
+
+        // `Point.zig` defines nested `pub const Point`, so top-level `distance(p: Point)` is a function, not a file method.
+        try std.testing.expectEqual(Transport.SymbolKind.function, findSym(syms, "distance").?.kind);
+
+        const pt_children = findSym(syms, "Point").?.children.?;
+        try std.testing.expectEqual(Transport.SymbolKind.method, findSym(pt_children, "move").?.kind);
+        try std.testing.expectEqualStrings("i32 = 0", findSym(pt_children, "x").?.detail.?);
+        try std.testing.expectEqualStrings("comptime u8 = 1", findSym(pt_children, "tag").?.detail.?);
+
+        const inner_children = findSym(pt_children, "Inner").?.children.?;
+        // `fromOuter(parent: *Self)` takes outer `Point` (`Self`), NOT `Inner` -> function.
+        try std.testing.expectEqual(Transport.SymbolKind.function, findSym(inner_children, "fromOuter").?.kind);
+        // `touch(self: *Point.Inner)` takes qualified `Inner` -> method.
+        try std.testing.expectEqual(Transport.SymbolKind.method, findSym(inner_children, "touch").?.kind);
+    }
+
+    // 3. P1 + P2: Enum explicit values, `.zon` scalar details, and generic type constructor container children.
+    {
+        const gen_src =
+            \\pub const ErrCode = enum(i32) {
+            \\    parse_error = -32700,
+            \\    ok,
+            \\};
+            \\pub fn Box(comptime T: type) type {
+            \\    return struct {
+            \\        const Self = @This();
+            \\        value: T,
+            \\        pub fn init(v: T) Self { return .{ .value = v }; }
+            \\        pub fn get(self: *const Box(T)) T { return self.value; }
+            \\    };
+            \\}
+            \\pub fn NamedBox(comptime T: type) type {
+            \\    const Impl = struct {
+            \\        item: T,
+            \\        pub fn peek(self: Impl) T { return self.item; }
+            \\    };
+            \\    return Impl;
+            \\}
+        ;
+        const gen_id = try ws.openDocument("file:///tmp/generics.zig", 1, gen_src);
+        const syms = try documentSymbols(arena, &ws, gen_id);
+
+        const ec_children = findSym(syms, "ErrCode").?.children.?;
+        try std.testing.expectEqualStrings("= -32700", findSym(ec_children, "parse_error").?.detail.?);
+        try std.testing.expect(findSym(ec_children, "ok").?.detail == null);
+
+        const box_sym = findSym(syms, "Box").?;
+        try std.testing.expectEqual(Transport.SymbolKind.function, box_sym.kind);
+        const box_children = box_sym.children.?;
+        try std.testing.expectEqual(Transport.SymbolKind.field, findSym(box_children, "value").?.kind);
+        try std.testing.expectEqual(Transport.SymbolKind.function, findSym(box_children, "init").?.kind);
+        try std.testing.expectEqual(Transport.SymbolKind.method, findSym(box_children, "get").?.kind);
+
+        const nbox_children = findSym(syms, "NamedBox").?.children.?;
+        try std.testing.expectEqual(Transport.SymbolKind.field, findSym(nbox_children, "item").?.kind);
+        try std.testing.expectEqual(Transport.SymbolKind.method, findSym(nbox_children, "peek").?.kind);
+
+        const zon_src =
+            \\.{
+            \\    .name = .demo,
+            \\    .version = "0.1.0",
+            \\    .dependencies = .{
+            \\        .foo = .{
+            \\            .path = "../foo",
+            \\        },
+            \\    },
+            \\}
+        ;
+        const zon_id = try ws.openDocument("file:///tmp/detail_check.zig.zon", 1, zon_src);
+        const zon_syms = try documentSymbols(arena, &ws, zon_id);
+        try std.testing.expectEqualStrings(".demo", findSym(zon_syms, "name").?.detail.?);
+        try std.testing.expectEqualStrings("\"0.1.0\"", findSym(zon_syms, "version").?.detail.?);
+        try std.testing.expect(findSym(zon_syms, "dependencies").?.detail == null);
+    }
+}
+
+test "features.navigation: inline container fields, error-recovered ranges, comptime, ZON kinds, capabilities, and workspaceSymbols" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const findSym = struct {
+        fn byName(list: []const Transport.DocumentSymbol, name: []const u8) ?Transport.DocumentSymbol {
+            for (list) |s| {
+                if (std.mem.eql(u8, s.name, name)) return s;
+            }
+            return null;
+        }
+    }.byName;
+
+    var ws = Workspace.init(gpa, null);
+    defer ws.deinit();
+
+    // 1. P0-1 + P1-3: Inline struct/packed-struct/error-set fields, constant/var details, comptime block, deprecated doc tag.
+    {
+        const src =
+            \\const std = @import("std");
+            \\const MyList = std.ArrayList(u8);
+            \\const tags = [_][]const u8{ "a", "b" };
+            \\const retries = 3;
+            \\var counter = 0;
+            \\pub const Report = union(enum) {
+            \\    full: struct {
+            \\        resultId: []const u8,
+            \\        items: []const u8,
+            \\    },
+            \\    bits: packed struct(u16) {
+            \\        lo: u8,
+            \\        hi: u8,
+            \\    },
+            \\    err: error{ A, B },
+            \\};
+            \\/// Deprecated: use `newApi` instead.
+            \\pub fn oldApi() void {}
+            \\comptime {
+            \\    _ = retries;
+            \\}
+            \\test "hidden from workspaceSymbols" {}
+        ;
+        const doc_id = try ws.openDocument("file:///tmp/outline_ext.zig", 1, src);
+        const syms = try documentSymbolsWithOptions(arena, &ws, doc_id, .{
+            .support_deprecated_tag = true,
+        });
+
+        // Inline container fields expose clean header detail + nested children (no body dump).
+        const rep = findSym(syms, "Report").?;
+        const rep_children = rep.children.?;
+        const full = findSym(rep_children, "full").?;
+        try std.testing.expectEqual(Transport.SymbolKind.field, full.kind);
+        try std.testing.expectEqualStrings("struct", full.detail.?);
+        const full_children = full.children.?;
+        try std.testing.expectEqual(@as(usize, 2), full_children.len);
+        try std.testing.expectEqualStrings("resultId", full_children[0].name);
+        try std.testing.expectEqualStrings("items", full_children[1].name);
+
+        const bits = findSym(rep_children, "bits").?;
+        try std.testing.expectEqualStrings("packed struct(u16)", bits.detail.?);
+        try std.testing.expectEqual(@as(usize, 2), bits.children.?.len);
+
+        const err_f = findSym(rep_children, "err").?;
+        try std.testing.expectEqualStrings("error set", err_f.detail.?);
+        try std.testing.expectEqual(@as(usize, 2), err_f.children.?.len);
+        try std.testing.expectEqual(Transport.SymbolKind.enum_member, err_f.children.?[0].kind);
+
+        // Constant / generic alias / array init / scalar details.
+        try std.testing.expectEqualStrings("std.ArrayList(u8)", findSym(syms, "MyList").?.detail.?);
+        try std.testing.expectEqualStrings("[_][]const u8", findSym(syms, "tags").?.detail.?);
+        try std.testing.expectEqualStrings("= 3", findSym(syms, "retries").?.detail.?);
+        try std.testing.expectEqualStrings("= 0", findSym(syms, "counter").?.detail.?);
+
+        // Top-level comptime block appears in outline.
+        const s_ct = findSym(syms, "comptime").?;
+        try std.testing.expectEqual(Transport.SymbolKind.function, s_ct.kind);
+
+        // Deprecated tag emitted only when client supports it.
+        const s_old = findSym(syms, "oldApi").?;
+        try std.testing.expectEqual(@as(usize, 1), s_old.tags.?.len);
+        try std.testing.expectEqual(Transport.SymbolTag.deprecated, s_old.tags.?[0]);
+        const syms_no_tags = try documentSymbolsWithOptions(arena, &ws, doc_id, .{
+            .support_deprecated_tag = false,
+        });
+        try std.testing.expect(findSym(syms_no_tags, "oldApi").?.tags == null);
+
+        // P2-1: LSP 3.17 baseline symbolKind downgrade & flat SymbolInformation[].
+        const flat_syms = try documentSymbolsFlat(arena, &ws, doc_id, .{
+            .supported_kinds_mask = lsp_baseline_symbol_kind_mask,
+            .support_deprecated_tag = true,
+        });
+        var saw_full_nested = false;
+        var saw_result_id_nested = false;
+        var saw_err_member_downgraded = false;
+        for (flat_syms) |fs| {
+            try std.testing.expect(@backingInt(fs.kind) <= 18);
+            if (std.mem.eql(u8, fs.name, "full") and fs.containerName != null and std.mem.eql(u8, fs.containerName.?, "Report")) {
+                saw_full_nested = true;
+            }
+            if (std.mem.eql(u8, fs.name, "resultId") and fs.containerName != null and std.mem.eql(u8, fs.containerName.?, "Report.full")) {
+                saw_result_id_nested = true;
+            }
+            if (std.mem.eql(u8, fs.name, "A")) {
+                try std.testing.expectEqual(Transport.SymbolKind.constant, fs.kind);
+                saw_err_member_downgraded = true;
+            }
+        }
+        try std.testing.expect(saw_full_nested and saw_result_id_nested and saw_err_member_downgraded);
+
+        // P2-2: workspaceSymbols excludes tests and comptime blocks and populates containerName.
+        const ws_test_hits = try workspaceSymbols(arena, &ws, "hidden");
+        try std.testing.expectEqual(@as(usize, 0), ws_test_hits.len);
+        const ws_ct_hits = try workspaceSymbols(arena, &ws, "comptime");
+        try std.testing.expectEqual(@as(usize, 0), ws_ct_hits.len);
+
+        const ws_old_hits = try workspaceSymbols(arena, &ws, "oldApi");
+        try std.testing.expectEqual(@as(usize, 1), ws_old_hits.len);
+        try std.testing.expectEqualStrings("outline_ext", ws_old_hits[0].containerName.?);
+
+        const ws_res_hits = try workspaceSymbols(arena, &ws, "resultId");
+        try std.testing.expectEqual(@as(usize, 1), ws_res_hits.len);
+        try std.testing.expectEqualStrings("Report.full", ws_res_hits[0].containerName.?);
+    }
+
+    // 2. P0-2: Syntax-error resilient `range` for incomplete functions keeps Sticky Scroll range multi-line.
+    {
+        const broken_src =
+            \\pub fn editing(x: i32) i32 {
+            \\    const a = x.
+            \\    return a;
+            \\}
+        ;
+        const broken_id = try ws.openDocument("file:///tmp/broken_range.zig", 1, broken_src);
+        const syms = try documentSymbols(arena, &ws, broken_id);
+        const s_edit = findSym(syms, "editing").?;
+        try std.testing.expectEqual(@as(u32, 0), s_edit.range.start.line);
+        try std.testing.expectEqual(@as(u32, 3), s_edit.range.end.line);
+        try std.testing.expectEqual(@as(u32, 0), s_edit.selectionRange.start.line);
+    }
+
+    // 3. P1-3: `.zon` semantic SymbolKind (object/array/string/number/boolean/null/enum_member) & array/empty-object details.
+    {
+        const zon_src =
+            \\.{
+            \\    .name = .zls,
+            \\    .version = "0.1.0",
+            \\    .port = 8080,
+            \\    .enabled = true,
+            \\    .extra = null,
+            \\    .dependencies = .{},
+            \\    .paths = .{
+            \\        "build.zig",
+            \\        "src",
+            \\    },
+            \\    .nested = .{
+            \\        .path = "../foo",
+            \\    },
+            \\}
+        ;
+        const zon_id = try ws.openDocument("file:///tmp/kinds_check.zig.zon", 1, zon_src);
+        const zsyms = try documentSymbols(arena, &ws, zon_id);
+        try std.testing.expectEqual(Transport.SymbolKind.enum_member, findSym(zsyms, "name").?.kind);
+        try std.testing.expectEqual(Transport.SymbolKind.string, findSym(zsyms, "version").?.kind);
+        try std.testing.expectEqual(Transport.SymbolKind.number, findSym(zsyms, "port").?.kind);
+        try std.testing.expectEqual(Transport.SymbolKind.boolean, findSym(zsyms, "enabled").?.kind);
+        try std.testing.expectEqual(Transport.SymbolKind.null_kind, findSym(zsyms, "extra").?.kind);
+        try std.testing.expectEqual(Transport.SymbolKind.object, findSym(zsyms, "dependencies").?.kind);
+        try std.testing.expectEqualStrings("{}", findSym(zsyms, "dependencies").?.detail.?);
+        try std.testing.expectEqual(Transport.SymbolKind.array, findSym(zsyms, "paths").?.kind);
+        try std.testing.expectEqualStrings("[2]", findSym(zsyms, "paths").?.detail.?);
+        const nested = findSym(zsyms, "nested").?;
+        try std.testing.expectEqual(Transport.SymbolKind.object, nested.kind);
+        try std.testing.expectEqual(Transport.SymbolKind.string, findSym(nested.children.?, "path").?.kind);
+    }
+
+    // 4. P2-3: Cold-start disk I/O guard prevents `documentSymbols` from synchronously loading uncached files from disk.
+    {
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "dep.zig", .data = "pub const Exported = enum { a, b };\n" });
+        const dep_abs = try tmp.dir.realPathFileAlloc(io, "dep.zig", gpa);
+        defer gpa.free(dep_abs);
+        const dir_abs = std.Io.Dir.path.dirname(dep_abs).?;
+        const main_path = try std.Io.Dir.path.join(gpa, &.{ dir_abs, "main.zig" });
+        defer gpa.free(main_path);
+        const main_uri = try Transport.pathToUri(gpa, main_path);
+        defer gpa.free(main_uri);
+
+        var disk_ws = Workspace.init(gpa, io);
+        defer disk_ws.deinit();
+        const main_id = try disk_ws.openDocument(main_uri, 1,
+            \\const dep = @import("dep.zig");
+            \\pub const Alias = dep.Exported;
+        );
+        const count_before = disk_ws.docCount();
+        const syms = try documentSymbols(arena, &disk_ws, main_id);
+        try std.testing.expectEqual(count_before, disk_ws.docCount());
+        // Unloaded PascalCase public alias falls back cleanly to `.struct` without touching disk.
+        try std.testing.expectEqual(Transport.SymbolKind.@"struct", findSym(syms, "Alias").?.kind);
     }
 }

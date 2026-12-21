@@ -238,6 +238,13 @@ pub const Location = struct {
     range: Range,
 };
 
+pub const LocationLink = struct {
+    originSelectionRange: ?Range = null,
+    targetUri: []const u8,
+    targetRange: Range,
+    targetSelectionRange: Range,
+};
+
 pub const DiagnosticSeverity = enum(u8) {
     @"error" = 1,
     warning = 2,
@@ -484,10 +491,19 @@ pub const SymbolKind = enum(u8) {
     }
 };
 
+pub const SymbolTag = enum(u8) {
+    deprecated = 1,
+
+    pub fn jsonStringify(self: SymbolTag, jw: anytype) !void {
+        try jw.write(@backingInt(self));
+    }
+};
+
 pub const DocumentSymbol = struct {
     name: []const u8,
     detail: ?[]const u8 = null,
     kind: SymbolKind,
+    tags: ?[]const SymbolTag = null,
     range: Range,
     selectionRange: Range,
     children: ?[]const DocumentSymbol = null,
@@ -496,6 +512,7 @@ pub const DocumentSymbol = struct {
 pub const SymbolInformation = struct {
     name: []const u8,
     kind: SymbolKind,
+    tags: ?[]const SymbolTag = null,
     location: Location,
     containerName: ?[]const u8 = null,
 };

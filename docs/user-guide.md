@@ -42,11 +42,11 @@ Install the compiled binary onto your `PATH` (for example `/usr/local/bin` or `~
 cp zig-out/bin/zls ~/.local/bin/zls
 ```
 
-Verify installation and Zig toolchain discovery:
+Verify installation:
 
 ```bash
 zls --version
-# Expected: zls 0.1.0-zig0.17 (zig 0.17.1, std: /path/to/lib/zig/std)
+# Expected: 0.1.0-zig0.17
 ```
 
 ## 3. Enabling Fast On-Save Compiler Checks (`check` Step & Monorepo Support)
@@ -157,7 +157,7 @@ Install the official Zig Language extension (`ziglang.vscode-zig`) and point it 
 | Command | Behavior |
 | --- | --- |
 | `zls [--config-path <file>]` | Start the LSP server over stdio (`Content-Length` framed JSON-RPC 2.0, background BSP worker enabled); loads ZLS JSON config when `--config-path` is given and accepts `--log-level`, `--log-file`, and `--enable-debug-log` for editor client compatibility; exits `0` after clean `shutdown`/`exit`, `1` otherwise (unknown CLI flags exit `2` with an error on stderr) |
-| `zls --version` (or `zls version`) | Print `zls` version (`0.1.0-zig0.17`) and discovered Zig executable / `std` directory |
+| `zls --version` (or `zls version`) | Print `zls` version as a standard SemVer string (e.g., `0.1.0-zig0.17`) for editor/tooling compatibility |
 | `zls --check [dir]` | Connect to `zig build --listen=-` in `[dir]` (default `.`), print BSP watch support, steps, discovered `@import` module graph, scoped import edges, cold-start `in_memory` `Step.Options` count, `-D` `available_options` summary, generated file count, check status/duration, and compiler diagnostic spans + notes (exits `0` on ok, `1` on failure) |
 | `zls --test [dir]` | Run project tests natively via Zig 0.17 BSP (`BuildHost.runOnce(..., .@"test")`), printing per-step status, duration, and compiler/test diagnostics (exits `0` on pass, `1` on fail) |
 | `zls --watch [dir]` | Stream live incremental Zig 0.17 BSP rebuilds (`watch: true` via `PersistentSession.startWatch(.check)`), printing build status, duration, and diagnostics on every file change |
@@ -166,9 +166,9 @@ Install the official Zig Language extension (`ziglang.vscode-zig`) and point it 
 
 ## 6. Troubleshooting
 
-### `zls --version` does not show `(zig 0.17.x, std: ...)`
+### `@import("std")` does not resolve
 
-- **Symptom**: Only `zls 0.1.0-zig0.17` is printed, and `@import("std")` does not resolve.
+- **Symptom**: Hover or go-to-definition fails on `@import("std")` symbols.
 - **Check**: Run `zig env` in the same shell/environment your editor uses.
 - **Fix**: Ensure the directory containing Zig 0.17.1+ is in your editor's `PATH`.
 
