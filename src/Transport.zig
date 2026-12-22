@@ -1,23 +1,28 @@
-//! Deep module: JSON-RPC 2.0 over LSP Content-Length framing and wire types.
+//! Deep module: LSP transport over `jsonrpc` (`protocol` + `framing.ContentLength`) and LSP wire types.
 //!
-//! Hides all HTTP-style header parsing, framing limits, JSON encoding/decoding,
-//! and LSP wire representations behind a narrow interface over
-//! `std.Io.Reader` / `std.Io.Writer` (works identically on stdio and in-memory).
+//! Hides buffer reuse, framing options, JSON-RPC encoding/decoding, and LSP wire
+//! representations behind a narrow interface over `std.Io.Reader` / `std.Io.Writer`
+//! (works identically on stdio and in-memory).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
+pub const jsonrpc = @import("jsonrpc/root.zig");
+const protocol = jsonrpc.protocol;
+const ContentLength = jsonrpc.framing.ContentLength;
 const uri_mod = @import("uri.zig");
 
 const Transport = @This();
 
-/// Hard cap to prevent OOM from corrupted or hostile Content-Length headers (64 MiB).
-const max_message_bytes: usize = 64 * 1024 * 1024;
-/// Maximum HTTP header lines (including stray blank lines) tolerated per frame.
-const max_header_lines: usize = 64;
 /// High-water mark above which reusable read/write buffers shrink back to avoid permanent pinning.
 const scratch_shrink_threshold: usize = 1024 * 1024;
+const framing_options: ContentLength.Options = .{
+    .max_message_bytes = 64 * 1024 * 1024,
+    .max_header_lines = 64,
+    .shrink_threshold = scratch_shrink_threshold,
+};
+const max_header_lines: usize = framing_options.max_header_lines;
 
 gpa: Allocator,
 in: *Reader,
@@ -41,158 +46,59 @@ pub fn deinit(self: *Transport) void {
     self.read_buf.deinit(self.gpa);
 }
 
-pub const ReadError = error{
-    InvalidHeader,
-    MissingContentLength,
-    MessageTooLarge,
-    ReadFailed,
-    StreamTooLong,
-    EndOfStream,
-    OutOfMemory,
-};
-
-fn readContentLength(in: *Reader) ReadError!?usize {
-    var content_length: ?usize = null;
-    var saw_any_header = false;
-    var lines_read: usize = 0;
-
-    while (true) {
-        lines_read += 1;
-        if (lines_read > max_header_lines) return error.InvalidHeader;
-
-        const line = in.takeDelimiterInclusive('\n') catch |err| switch (err) {
-            error.EndOfStream => {
-                if (!saw_any_header and in.bufferedLen() == 0) return null;
-                return error.EndOfStream;
-            },
-            error.StreamTooLong => return error.StreamTooLong,
-            error.ReadFailed => return error.ReadFailed,
-        };
-
-        const trimmed = std.mem.trimEnd(u8, line, "\r\n");
-        if (trimmed.len == 0) {
-            if (!saw_any_header) continue; // tolerate stray blank lines between frames
-            break;
-        }
-        saw_any_header = true;
-
-        const colon = std.mem.findScalar(u8, trimmed, ':') orelse return error.InvalidHeader;
-        const name = std.mem.trim(u8, trimmed[0..colon], " \t");
-        const value = std.mem.trim(u8, trimmed[colon + 1 ..], " \t");
-
-        if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
-            const parsed = std.fmt.parseInt(usize, value, 10) catch return error.InvalidHeader;
-            if (parsed > max_message_bytes) return error.MessageTooLarge;
-            content_length = parsed;
-        }
-    }
-
-    return content_length orelse return error.MissingContentLength;
-}
+pub const ReadError = ContentLength.ReadError;
 
 /// Reads the next framed LSP JSON payload into `self.read_buf` (zero per-message heap churn).
 /// Returned slice is valid until the next `readRawMessage()` or `deinit()`.
 /// Returns `null` on clean EOF before any header bytes are read.
 pub fn readRawMessage(self: *Transport) ReadError!?[]const u8 {
-    const len = (try readContentLength(self.in)) orelse return null;
-    if (self.read_buf.capacity > scratch_shrink_threshold and len <= scratch_shrink_threshold / 4) {
-        self.read_buf.clearAndFree(self.gpa);
-    }
-    try self.read_buf.resize(self.gpa, len);
-    self.in.readSliceAll(self.read_buf.items) catch |err| switch (err) {
-        error.EndOfStream => return error.EndOfStream,
-        error.ReadFailed => return error.ReadFailed,
-    };
-    return self.read_buf.items;
+    return ContentLength.readMessageInto(self.in, self.gpa, &self.read_buf, framing_options);
 }
 
 /// Reads the next framed LSP JSON payload into caller-owned `gpa` memory (for cross-thread handoff).
 pub fn readMessageAlloc(in: *Reader, gpa: Allocator) ReadError!?[]u8 {
-    const len = (try readContentLength(in)) orelse return null;
-    const payload = try gpa.alloc(u8, len);
-    errdefer gpa.free(payload);
-    in.readSliceAll(payload) catch |err| switch (err) {
-        error.EndOfStream => return error.EndOfStream,
-        error.ReadFailed => return error.ReadFailed,
-    };
-    return payload;
+    return ContentLength.readMessageAlloc(in, gpa, framing_options);
 }
 
 fn finishScratchWrite(self: *Transport) Writer.Error!void {
-    try self.writeRawMessage(self.scratch.written());
+    try ContentLength.writeMessage(self.out, self.scratch.written());
     if (self.scratch.writer.buffer.len > scratch_shrink_threshold) {
         self.scratch.deinit();
         self.scratch = .init(self.gpa);
     }
 }
 
-/// Writes a pre-serialized JSON payload with LSP `Content-Length` framing.
-fn writeRawMessage(self: *Transport, payload: []const u8) Writer.Error!void {
-    try self.out.print("Content-Length: {d}\r\n\r\n", .{payload.len});
-    try self.out.writeAll(payload);
-    try self.out.flush();
-}
-
-fn beginScratchJson(self: *Transport) !std.json.Stringify {
-    self.scratch.clearRetainingCapacity();
-    var jw: std.json.Stringify = .{
-        .writer = &self.scratch.writer,
-        .options = .{ .emit_null_optional_fields = false },
-    };
-    try jw.beginObject();
-    try jw.objectField("jsonrpc");
-    try jw.write("2.0");
-    return jw;
-}
-
 /// Serializes and sends a JSON-RPC 2.0 success response.
 pub fn writeResponse(self: *Transport, id: RequestId, result: anytype) !void {
-    var jw = try self.beginScratchJson();
-    try jw.objectField("id");
-    try jw.write(id);
-    try jw.objectField("result");
-    try jw.write(result);
-    try jw.endObject();
+    self.scratch.clearRetainingCapacity();
+    try protocol.writeResponse(&self.scratch.writer, id, result, protocol.default_stringify_options);
     try self.finishScratchWrite();
 }
 
 /// Serializes and sends a JSON-RPC 2.0 error response.
 pub fn writeError(self: *Transport, id: ?RequestId, code: ErrorCode, message: []const u8) !void {
-    var jw = try self.beginScratchJson();
-    try jw.objectField("id");
-    if (id) |req_id| try jw.write(req_id) else try jw.write(null);
-    try jw.objectField("error");
-    try jw.beginObject();
-    try jw.objectField("code");
-    try jw.write(@backingInt(code));
-    try jw.objectField("message");
-    try jw.write(message);
-    try jw.endObject();
-    try jw.endObject();
+    self.scratch.clearRetainingCapacity();
+    try protocol.writeError(
+        &self.scratch.writer,
+        id,
+        protocol.ErrorCode.fromInt(@backingInt(code)),
+        message,
+        protocol.default_stringify_options,
+    );
     try self.finishScratchWrite();
 }
 
 /// Serializes and sends a JSON-RPC 2.0 server notification.
 pub fn writeNotification(self: *Transport, method: []const u8, params: anytype) !void {
-    var jw = try self.beginScratchJson();
-    try jw.objectField("method");
-    try jw.write(method);
-    try jw.objectField("params");
-    try jw.write(params);
-    try jw.endObject();
+    self.scratch.clearRetainingCapacity();
+    try protocol.writeNotification(&self.scratch.writer, method, params, protocol.default_stringify_options);
     try self.finishScratchWrite();
 }
 
 /// Serializes and sends a JSON-RPC 2.0 server-to-client request (e.g. `workspace/diagnostic/refresh`).
 pub fn writeRequest(self: *Transport, id: RequestId, method: []const u8, params: anytype) !void {
-    var jw = try self.beginScratchJson();
-    try jw.objectField("id");
-    try jw.write(id);
-    try jw.objectField("method");
-    try jw.write(method);
-    try jw.objectField("params");
-    try jw.write(params);
-    try jw.endObject();
+    self.scratch.clearRetainingCapacity();
+    try protocol.writeRequest(&self.scratch.writer, id, method, params, protocol.default_stringify_options);
     try self.finishScratchWrite();
 }
 
@@ -200,32 +106,15 @@ pub fn writeRequest(self: *Transport, id: RequestId, method: []const u8, params:
 // LSP / JSON-RPC 2.0 Wire Types
 // -----------------------------------------------------------------------------
 
-pub const RequestId = union(enum) {
-    integer: i64,
-    string: []const u8,
+pub const RequestId = protocol.RequestId;
 
-    pub fn fromJson(value: std.json.Value) ?RequestId {
-        return switch (value) {
-            .integer => |n| .{ .integer = n },
-            .string => |s| .{ .string = s },
-            else => null,
-        };
-    }
-
-    pub fn jsonStringify(self: RequestId, jw: anytype) !void {
-        switch (self) {
-            .integer => |n| try jw.write(n),
-            .string => |s| try jw.write(s),
-        }
-    }
-};
-
+/// LSP error codes: standard JSON-RPC 2.0 codes plus LSP-defined codes.
 pub const ErrorCode = enum(i32) {
-    parse_error = -32700,
-    invalid_request = -32600,
-    method_not_found = -32601,
-    invalid_params = -32602,
-    internal_error = -32603,
+    parse_error = protocol.ErrorCode.parse_error.toInt(),
+    invalid_request = protocol.ErrorCode.invalid_request.toInt(),
+    method_not_found = protocol.ErrorCode.method_not_found.toInt(),
+    invalid_params = protocol.ErrorCode.invalid_params.toInt(),
+    internal_error = protocol.ErrorCode.internal_error.toInt(),
     server_not_initialized = -32002,
     request_cancelled = -32800,
 };
