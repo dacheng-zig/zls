@@ -1,6 +1,6 @@
 # Architecture & Deep-Module Design
 
-> **Document type**: Explanation / Design Record (status: reflects current `src/` implementation for `zls` 0.1.0-zig0.17).
+> **Document type**: Explanation / Design Record (status: reflects current `src/` implementation for `zls` 0.17.0).
 > **Audience**: Contributors, Zig systems programmers, and reviewers evaluating design boundaries and tradeoffs.
 
 ## 1. Design Philosophy

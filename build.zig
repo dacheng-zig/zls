@@ -5,6 +5,7 @@ fn createLibModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    strip: ?bool,
     run_live_tests: bool,
 ) *std.Build.Module {
     const opts = b.addOptions();
@@ -15,6 +16,7 @@ fn createLibModule(
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
     });
     mod.addOptions("build_options", opts);
     return mod;
@@ -23,6 +25,7 @@ fn createLibModule(
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const strip = b.option(bool, "strip", "Omit debug information");
 
     const test_filters = b.option(
         []const []const u8,
@@ -30,13 +33,14 @@ pub fn build(b: *std.Build) void {
         "Skip tests that do not match any filter",
     ) orelse &.{};
 
-    const lib_mod = createLibModule(b, target, optimize, true);
-    const lib_unit_mod = createLibModule(b, target, optimize, false);
+    const lib_mod = createLibModule(b, target, optimize, strip, true);
+    const lib_unit_mod = createLibModule(b, target, optimize, strip, false);
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .imports = &.{
             .{ .name = "zls", .module = lib_mod },
         },
@@ -89,7 +93,7 @@ pub fn build(b: *std.Build) void {
 
     const fmt_step = b.step("fmt", "Format Zig source files");
     const fmt = b.addFmt(.{
-        .paths = b.pathList(&.{ "src", "build.zig", "build.zig.zon" }),
+        .paths = b.pathList(&.{ "src", "build.zig", "build.zig.zon", "rig.zon" }),
     });
     fmt_step.dependOn(&fmt.step);
 }

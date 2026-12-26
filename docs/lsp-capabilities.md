@@ -18,7 +18,7 @@
 
 | Method | Kind | Behavior |
 | --- | --- | --- |
-| `initialize` | Request | Records `rootUri` (falling back cleanly to `rootPath` and `workspaceFolders[0].uri` when `rootUri` is `null`), negotiates `snippetSupport` & `textDocument.diagnostic` (pull mode), applies `initializationOptions` (`Server.Config`), returns `serverInfo` (`zls 0.1.0-zig0.17`) and full server capabilities |
+| `initialize` | Request | Records `rootUri` (falling back cleanly to `rootPath` and `workspaceFolders[0].uri` when `rootUri` is `null`), negotiates `snippetSupport` & `textDocument.diagnostic` (pull mode), applies `initializationOptions` (`Server.Config`), returns `serverInfo` (`zls 0.17.0`) and full server capabilities |
 | `initialized` | Notification | Transitions `Lifecycle` to `.running` (ignoring duplicate `initialized`), loads `@import("builtin")` and discovers the initial Zig 0.17 BSP module graph (offloaded to the background BSP worker in stdio mode), and runs `workspace.indexWorkspaceDir(root, 512)` (pruning `.zig-cache`, `zig-pkg`, `zig-out`, `.git`, `.hg`, `node_modules`) |
 | `shutdown` | Request | Transitions `Lifecycle` to `.shutting_down` and responds `null` (rejects duplicate `shutdown` with `-32600`) |
 | `exit` | Notification | Terminates the server loop; process exits with code `0` if `shutdown` was received, `1` otherwise |

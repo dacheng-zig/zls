@@ -1,0 +1,20 @@
+.{
+    .schema = 1,
+    .name = .zls,
+    .version = "0.17.0",
+    .fingerprint = 0xa66330b94907e69b, // Changing this has security and trust implications.
+    .zig_version = ">=0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "rig.zon",
+        "src",
+        "LICENSE",
+    },
+    .description = "Small, zero-dependency Language Server for Zig 0.17+ built on std and Zig's native Build System Protocol",
+    .license = "MIT",
+    .keywords = .{ "zig", "lsp", "language-server", "zls", "bsp" },
+    .repository = "https://github.com/getzig/zls",
+    .homepage = "https://github.com/getzig/zls",
+    .dependencies = .{},
+}
